@@ -312,6 +312,30 @@ var _ = Describe("Local-mode read endpoints", func() {
 		Expect(all["total"]).To(BeNumerically("==", 2))
 	})
 
+	It("filters goals by status so a completed goal is not returned to the flagged tick", func() {
+		goalsDir := filepath.Join(vaultPath, "24 Goals")
+		write(goalsDir, "Active Goal", "status: in_progress\n")
+		write(goalsDir, "Done Goal", "status: completed\n")
+		Expect(index.Build(ctx, store())).To(Succeed())
+
+		// The widening drops `flag=true` so the flagged tick can see an unflagged
+		// in_progress goal. Without the `status` guard the same request would also
+		// return the completed goal — resurrecting the very manager this task keeps
+		// down. This assertion fails on a tree without the status filter.
+		inProgress := decode(call("/api/v1/goals?status=in_progress"))
+		Expect(inProgress["total"]).To(BeNumerically("==", 1))
+		items, ok := inProgress["items"].([]any)
+		Expect(ok).To(BeTrue())
+		Expect(items).To(HaveLen(1))
+		first, isMap := items[0].(map[string]any)
+		Expect(isMap).To(BeTrue())
+		Expect(first["title"]).To(Equal("Active Goal"))
+
+		// No filter still returns every goal, so the guard narrows rather than hides.
+		all := decode(call("/api/v1/goals"))
+		Expect(all["total"]).To(BeNumerically("==", 2))
+	})
+
 	It("serves the flag filter on /api/v1/topics and one topic by id", func() {
 		write(topicsDir, "Flagged Topic", "page_type: topic\nstatus: in_progress\nflag: true\n"+
 			"claude_session_id: 22222222-2222-2222-2222-222222222222\njira: BRO-22051\n")
@@ -345,12 +369,20 @@ var _ = Describe("Local-mode read endpoints", func() {
 	It("refuses an unsupported filter on the goal and topic lists", func() {
 		Expect(index.Build(ctx, store())).To(Succeed())
 
-		unknownGoal := call("/api/v1/goals?status=in_progress")
+		unknownGoal := call("/api/v1/goals?bogus=1")
 		Expect(unknownGoal.Code).To(Equal(http.StatusBadRequest))
 		Expect(decode(unknownGoal)["error"]).To(Equal("unknown_filter"))
 
 		emptyTopic := call("/api/v1/topics?flag=")
 		Expect(emptyTopic.Code).To(Equal(http.StatusBadRequest))
 		Expect(decode(emptyTopic)["error"]).To(Equal("invalid_filter"))
+
+		// A whitespace-only value must be refused, not trimmed into "no filter":
+		// ?status=%20 would otherwise pass the emptiness check, trim to "", and
+		// silently return every goal including completed ones — the resurrection
+		// the status guard exists to prevent.
+		blankStatus := call("/api/v1/goals?status=%20")
+		Expect(blankStatus.Code).To(Equal(http.StatusBadRequest))
+		Expect(decode(blankStatus)["error"]).To(Equal("invalid_filter"))
 	})
 })

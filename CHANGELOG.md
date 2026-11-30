@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **the goal and topic lists accept a `status` filter, so a consumer can select `in_progress` rows server-side.** `GET /api/v1/goals` and `/api/v1/topics` now honour `?status=<value>` alongside `?flag=`: `goalTopicQuery` (formerly `flagOnlyQuery`) parses both, and each list filters on them. This lets the flagged tick's eligibility widening fetch only `in_progress` goals rather than every goal and discarding the rest — and, load-bearing, it is the guard that keeps a completed or backlog goal from being returned and its manager resurrected on ABSENT. An unknown filter still reads `unknown_filter`; an empty value still reads `invalid_filter`. Tests: `pkg/handler/local_mode_test.go` — `?status=in_progress` excludes a completed goal (the test fails on the pre-change tree), and no filter still returns every row.
+
 ## v0.41.0
 
 - feat: **`GoalItem` carries `stopped` and `stop_date`.** `GET /api/v1/goals` and `/api/v1/goals/{id}` now serve the goal page's `stopped:` flag and `stop_date:` timestamp, so a consumer selecting flagged rows can honour a deliberate goal stand-down from the list projection alone. The wrapper's flagged tick populated `Stopped` only for `kind == "task"`, so a stood-down goal manager was resumed on ABSENT; this is the input it lacked. `Stopped` is the operative flag (the tick reopens only when a flag is strictly newer than `StopDate`); `StopDate` is informational. Tests: `pkg/index_test.go` — the marker is carried, and false/nil when the page declares none.

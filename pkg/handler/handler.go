@@ -294,7 +294,11 @@ func parseUpdatedSince(w http.ResponseWriter, raw string) (*time.Time, bool) {
 	return &parsed, true
 }
 
-// flagOnlyQuery parses the one filter the goal and topic lists honour.
+// goalTopicQuery parses the filters the goal and topic lists honour: `flag`
+// (bool) and `status` (string). An omitted filter is left unset; a `status`
+// filter lets a consumer select in_progress rows server-side, so a widening that
+// wants an unflagged topic-declared goal does not have to fetch and discard every
+// completed and backlog row client-side.
 //
 // A parameter this endpoint does not implement is refused rather than ignored,
 // for the same reason /tasks refuses one: a caller that believes it narrowed a
@@ -302,40 +306,49 @@ func parseUpdatedSince(w http.ResponseWriter, raw string) (*time.Time, bool) {
 // Before this existed the goal and topic lists read no query at all, so
 // `?flag=true` silently returned every row — which is how the flagged tick came
 // to parse goal pages itself.
-func flagOnlyQuery(w http.ResponseWriter, r *http.Request) (*bool, bool) {
+func goalTopicQuery(w http.ResponseWriter, r *http.Request) (flag *bool, status string, ok bool) {
 	query := r.URL.Query()
 	for name := range query {
-		if name != "flag" {
+		if name != "flag" && name != "status" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{
 				"error":  "unknown_filter",
 				"filter": name,
 			})
-			return nil, false
+			return nil, "", false
 		}
-		if query.Get(name) == "" {
+		if strings.TrimSpace(query.Get(name)) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{
 				"error":  "invalid_filter",
 				"filter": name,
 				"reason": "a filter must carry a value; omit the parameter to leave it unset",
 			})
-			return nil, false
+			return nil, "", false
 		}
 	}
-	return parseBoolFilter(w, query, "flag")
+	flag, ok = parseBoolFilter(w, query, "flag")
+	if !ok {
+		return nil, "", false
+	}
+	status = strings.TrimSpace(query.Get("status"))
+	return flag, status, true
 }
 
 func handleListGoals(index *vaultapi.Index) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		flag, ok := flagOnlyQuery(w, r)
+		flag, status, ok := goalTopicQuery(w, r)
 		if !ok {
 			return
 		}
 		items, warnings, age := index.QueryGoals()
 		filtered := make([]vaultapi.GoalItem, 0, len(items))
 		for _, item := range items {
-			if flag == nil || item.Flag == *flag {
-				filtered = append(filtered, item)
+			if flag != nil && item.Flag != *flag {
+				continue
 			}
+			if status != "" && item.Status != status {
+				continue
+			}
+			filtered = append(filtered, item)
 		}
 		writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.GoalItem]{
 			Items:           filtered,
@@ -369,16 +382,20 @@ func handleGetGoal(index *vaultapi.Index) http.HandlerFunc {
 
 func handleListTopics(index *vaultapi.Index) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		flag, ok := flagOnlyQuery(w, r)
+		flag, status, ok := goalTopicQuery(w, r)
 		if !ok {
 			return
 		}
 		items, warnings, age := index.QueryTopics()
 		filtered := make([]vaultapi.TopicItem, 0, len(items))
 		for _, item := range items {
-			if flag == nil || item.Flag == *flag {
-				filtered = append(filtered, item)
+			if flag != nil && item.Flag != *flag {
+				continue
 			}
+			if status != "" && item.Status != status {
+				continue
+			}
+			filtered = append(filtered, item)
 		}
 		writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TopicItem]{
 			Items:           filtered,
