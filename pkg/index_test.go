@@ -334,6 +334,35 @@ var _ = Describe("Index", func() {
 		Expect(goal.ID).To(Equal("a-goal"))
 	})
 
+	It("carries a goal's stopped marker and stop_date", func() {
+		writeFile(
+			goalsDir,
+			"Stopped Goal",
+			"---\npage_type: goal\nstatus: in_progress\nstopped: true\nstop_date: 2026-11-29T12:00:00+01:00\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		goal, found, _ := index.GetGoal("Stopped Goal")
+		Expect(found).To(BeTrue())
+		Expect(goal.Stopped).To(BeTrue())
+		Expect(goal.StopDate).NotTo(BeNil())
+		Expect(goal.StopDate.Format("2006-01-02")).To(Equal("2026-11-29"))
+	})
+
+	It("leaves a goal's stopped marker false when the page declares none", func() {
+		writeFile(
+			goalsDir,
+			"Open Goal",
+			"---\npage_type: goal\nstatus: in_progress\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		goal, found, _ := index.GetGoal("Open Goal")
+		Expect(found).To(BeTrue())
+		Expect(goal.Stopped).To(BeFalse())
+		Expect(goal.StopDate).To(BeNil())
+	})
+
 	It("carries a goal's jira key and leaves it nil when the page declares none", func() {
 		writeFile(
 			goalsDir,
