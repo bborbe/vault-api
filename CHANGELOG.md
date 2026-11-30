@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **the task projection carries `role`.** `GET /api/v1/tasks` and `/api/v1/tasks/{id}` now serve the page's own `role:` value — `human`, `agent` or `manager` — as a nullable field, mirroring the goal and topic projections. It is what lets a consumer tell a human's task from one a fleet worker holds: `assignee` cannot, because `vault-cli task work-on` writes `current_user` onto a task a headless worker then works. Null is a real value — 96 of the 365 open tasks in the primary vault declare no role — so the field is a pointer, never a default.
+
 ## v0.39.2
 
 - chore: **the repository is public.** The in-cluster release build clones the tagged commit over plain HTTPS with no git credential, so a private repository could be dispatched but never cloned (`fatal: could not read Username for 'https://github.com'` in the build Job's init container). Public, the release path can build the image it already tags.

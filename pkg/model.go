@@ -80,6 +80,12 @@ type TaskItem struct {
 	// null when absent. It is carried verbatim because the field is free-form on
 	// disk.
 	Mode *string `json:"mode"`
+	// Role is the page's own `role:` value — who the session behind the row is for:
+	// `human`, `agent` or `manager`. Null when the page declares none, which is a
+	// real state: 96 of the 365 open tasks in the primary vault carry no role, so a
+	// default here would report an owner the page never named. A pointer rather than
+	// GoalItem's plain string for exactly that reason.
+	Role *string `json:"role"`
 	// OpenQuestions is the task's Open Questions section in section order, always
 	// non-nil so a task with none serialises as [] rather than null.
 	OpenQuestions []domain.OpenQuestion `json:"open_questions"`
