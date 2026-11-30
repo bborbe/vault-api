@@ -150,6 +150,15 @@ type GoalItem struct {
 	// card has to guess it from the title — and a title that does not lead with
 	// the key then shows no ticket at all.
 	Jira *string `json:"jira"`
+	// Stopped and StopDate are the operator's deliberate stand-down of the goal,
+	// served so the wrapper's flagged tick can honour it for a goal the way it
+	// already does for a task. Without them the tick had no input for a goal —
+	// `flagged_rows_vaultapi.go` populated Stopped only for `kind == "task"` — so a
+	// deliberately stood-down goal manager was resumed on ABSENT. Stopped is the
+	// operative flag (the tick reopens only when a flag is strictly newer than
+	// StopDate); StopDate is informational.
+	Stopped  bool       `json:"stopped"`
+	StopDate *time.Time `json:"stop_date,omitempty"`
 }
 
 // TopicItem is the typed projection of one topic page. It is served by

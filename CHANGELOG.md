@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`GoalItem` carries `stopped` and `stop_date`.** `GET /api/v1/goals` and `/api/v1/goals/{id}` now serve the goal page's `stopped:` flag and `stop_date:` timestamp, so a consumer selecting flagged rows can honour a deliberate goal stand-down from the list projection alone. The wrapper's flagged tick populated `Stopped` only for `kind == "task"`, so a stood-down goal manager was resumed on ABSENT; this is the input it lacked. `Stopped` is the operative flag (the tick reopens only when a flag is strictly newer than `StopDate`); `StopDate` is informational. Tests: `pkg/index_test.go` — the marker is carried, and false/nil when the page declares none.
+
 ## v0.40.0
 
 - feat: **the task projection carries `role`.** `GET /api/v1/tasks` and `/api/v1/tasks/{id}` now serve the page's own `role:` value — `human`, `agent` or `manager` — as a nullable field, mirroring the goal and topic projections. It is what lets a consumer tell a human's task from one a fleet worker holds: `assignee` cannot, because `vault-cli task work-on` writes `current_user` onto a task a headless worker then works. Null is a real value — 96 of the 365 open tasks in the primary vault declare no role — so the field is a pointer, never a default.

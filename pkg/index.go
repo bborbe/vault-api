@@ -723,6 +723,8 @@ func (i *Index) goalItem(page *domain.Page) GoalItem {
 		BlockedBy: page.BlockedBy(),
 		FlagSetBy: page.GetString("flag_set_by"),
 		Jira:      optionalString(page.GetString("jira")),
+		Stopped:   page.GetBool("stopped"),
+		StopDate:  page.GetTime("stop_date"),
 	}
 }
 
