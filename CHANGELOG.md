@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.42.0
 
 - feat: **the goal and topic lists accept a `status` filter, so a consumer can select `in_progress` rows server-side.** `GET /api/v1/goals` and `/api/v1/topics` now honour `?status=<value>` alongside `?flag=`: `goalTopicQuery` (formerly `flagOnlyQuery`) parses both, and each list filters on them. This lets the flagged tick's eligibility widening fetch only `in_progress` goals rather than every goal and discarding the rest — and, load-bearing, it is the guard that keeps a completed or backlog goal from being returned and its manager resurrected on ABSENT. An unknown filter still reads `unknown_filter`; an empty value still reads `invalid_filter`. Tests: `pkg/handler/local_mode_test.go` — `?status=in_progress` excludes a completed goal (the test fails on the pre-change tree), and no filter still returns every row.
 
