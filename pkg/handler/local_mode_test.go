@@ -376,5 +376,13 @@ var _ = Describe("Local-mode read endpoints", func() {
 		emptyTopic := call("/api/v1/topics?flag=")
 		Expect(emptyTopic.Code).To(Equal(http.StatusBadRequest))
 		Expect(decode(emptyTopic)["error"]).To(Equal("invalid_filter"))
+
+		// A whitespace-only value must be refused, not trimmed into "no filter":
+		// ?status=%20 would otherwise pass the emptiness check, trim to "", and
+		// silently return every goal including completed ones — the resurrection
+		// the status guard exists to prevent.
+		blankStatus := call("/api/v1/goals?status=%20")
+		Expect(blankStatus.Code).To(Equal(http.StatusBadRequest))
+		Expect(decode(blankStatus)["error"]).To(Equal("invalid_filter"))
 	})
 })

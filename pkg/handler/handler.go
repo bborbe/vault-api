@@ -316,7 +316,7 @@ func goalTopicQuery(w http.ResponseWriter, r *http.Request) (flag *bool, status 
 			})
 			return nil, "", false
 		}
-		if query.Get(name) == "" {
+		if strings.TrimSpace(query.Get(name)) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{
 				"error":  "invalid_filter",
 				"filter": name,
