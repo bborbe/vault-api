@@ -134,6 +134,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 			"claude_session_id: 78027d5c-e97e-466d-a653-38b3d644ee18\n" +
 			"jira: BRO-123\n" +
 			"mode: local\n" +
+			"role: human\n" +
 			"---\n\n" +
 			"## Open Questions\n\n" +
 			"1. Which vault?\n"
@@ -166,6 +167,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 			To(Equal("78027d5c-e97e-466d-a653-38b3d644ee18"))
 		Expect(board["jira"]).To(Equal("BRO-123"))
 		Expect(board["mode"]).To(Equal("local"))
+		Expect(board["role"]).To(Equal("human"))
 		Expect(board["open_questions"]).To(Equal([]any{
 			map[string]any{"index": float64(1), "text": "Which vault?"},
 		}))
@@ -176,7 +178,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 		bare := byTitle["Bare"]
 		for _, key := range []string{
 			"blocked_by", "priority", "due_date", "planned_date",
-			"claude_session_id", "jira", "mode", "open_questions",
+			"claude_session_id", "jira", "mode", "role", "open_questions",
 		} {
 			Expect(bare).To(HaveKey(key))
 		}

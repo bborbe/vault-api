@@ -580,6 +580,7 @@ func (i *Index) taskItem(
 		ClaudeSessionID: optionalString(task.ClaudeSessionID()),
 		Jira:            optionalString(task.GetString("jira")),
 		Mode:            optionalString(task.GetString("mode")),
+		Role:            optionalString(task.GetString("role")),
 		OpenQuestions:   nonNilOpenQuestions(openQuestions),
 	}, "", true
 }
