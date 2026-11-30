@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.40.0
 
 - feat: **the task projection carries `role`.** `GET /api/v1/tasks` and `/api/v1/tasks/{id}` now serve the page's own `role:` value — `human`, `agent` or `manager` — as a nullable field, mirroring the goal and topic projections. It is what lets a consumer tell a human's task from one a fleet worker holds: `assignee` cannot, because `vault-cli task work-on` writes `current_user` onto a task a headless worker then works. Null is a real value — 96 of the 365 open tasks in the primary vault declare no role — so the field is a pointer, never a default.
 
