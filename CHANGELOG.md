@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.41.0
 
 - feat: **`GoalItem` carries `stopped` and `stop_date`.** `GET /api/v1/goals` and `/api/v1/goals/{id}` now serve the goal page's `stopped:` flag and `stop_date:` timestamp, so a consumer selecting flagged rows can honour a deliberate goal stand-down from the list projection alone. The wrapper's flagged tick populated `Stopped` only for `kind == "task"`, so a stood-down goal manager was resumed on ABSENT; this is the input it lacked. `Stopped` is the operative flag (the tick reopens only when a flag is strictly newer than `StopDate`); `StopDate` is informational. Tests: `pkg/index_test.go` — the marker is carried, and false/nil when the page declares none.
 
