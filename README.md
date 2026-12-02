@@ -6,7 +6,7 @@ Typed read API over an Obsidian vault working tree. It serves typed tasks and go
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/v1/tasks` | List tasks; filters `assignee`, `status`, `phase`, `goal`, `cluster` |
+| `GET /api/v1/tasks` | List tasks; filters `vault`, `assignee`, `status`, `phase`, `goal`, `cluster`, `task_type`, `short_id`, `updated_since`, `flag`, `due` — `status`, `phase` and `task_type` accept repeated or CSV values, unioned |
 | `GET /api/v1/tasks/{id}` | One task by `task_identifier` or filename slug; 422 when its frontmatter is invalid |
 | `GET /api/v1/goals` | List goals |
 | `GET /api/v1/goals/{id}` | One goal by `goal_identifier` or filename slug |

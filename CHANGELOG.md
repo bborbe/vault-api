@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`GET /api/v1/tasks` accepts a `vault` filter and multiple `status` / `phase` values.** `?vault=<name>` narrows to one vault; `?status=a&status=b` (or `?status=a,b`) and the same for `phase` return the union of the named values, while every other filter still intersects. This is what lets the board fetch only the rows a view needs instead of the whole 35 MB corpus every 10 s. An unknown filter still reads `unknown_filter`; a declared-but-empty or ambiguous filter (including `?status=,` and `?vault=a&vault=b`) still reads `invalid_filter`. Go API: `TaskFilter.Status` and `TaskFilter.Phase` are replaced by `Statuses []string` and `Phases []string` — pass a one-element slice for the old single-value behaviour. Tests: `pkg/handler/task_filters_test.go` — vault scoping, repeated and CSV unions, intersection with the other filters, and the refusals.
+
 ## v0.42.0
 
 - feat: **the goal and topic lists accept a `status` filter, so a consumer can select `in_progress` rows server-side.** `GET /api/v1/goals` and `/api/v1/topics` now honour `?status=<value>` alongside `?flag=`: `goalTopicQuery` (formerly `flagOnlyQuery`) parses both, and each list filters on them. This lets the flagged tick's eligibility widening fetch only `in_progress` goals rather than every goal and discarding the rest — and, load-bearing, it is the guard that keeps a completed or backlog goal from being returned and its manager resurrected on ABSENT. An unknown filter still reads `unknown_filter`; an empty value still reads `invalid_filter`. Tests: `pkg/handler/local_mode_test.go` — `?status=in_progress` excludes a completed goal (the test fails on the pre-change tree), and no filter still returns every row.

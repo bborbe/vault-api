@@ -239,7 +239,9 @@ var _ = Describe("Index.UpsertTask", func() {
 			every, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
 			Expect(every).To(HaveLen(1), "the same page must not be indexed twice")
 
-			stillOpen, _, _ := index.QueryTasks(vaultapi.TaskFilter{Status: "in_progress"})
+			stillOpen, _, _ := index.QueryTasks(
+				vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
+			)
 			Expect(stillOpen).To(BeEmpty(),
 				"the replaced entry's old status must leave the filter set")
 		},

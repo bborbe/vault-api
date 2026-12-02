@@ -98,7 +98,9 @@ var _ = Describe("Index with attached vaults", func() {
 		primary.Attach(extra)
 
 		flag := true
-		tasks, _, _ := primary.QueryTasks(vaultapi.TaskFilter{Flag: &flag, Status: "in_progress"})
+		tasks, _, _ := primary.QueryTasks(
+			vaultapi.TaskFilter{Flag: &flag, Statuses: []string{"in_progress"}},
+		)
 		Expect(taskVaults(tasks)).To(ConsistOf("private-personal", "seibert-brogrammers"))
 
 		goals, _, _ := primary.QueryGoals()
