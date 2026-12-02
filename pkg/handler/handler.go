@@ -175,6 +175,7 @@ func handleReadiness(index *vaultapi.Index) http.HandlerFunc {
 // silent-wrongness this surface exists to remove.
 var taskListFilters = map[string]bool{
 	"assignee":      true,
+	"vault":         true,
 	"status":        true,
 	"phase":         true,
 	"goal":          true,
@@ -210,18 +211,22 @@ func handleListTasks(index *vaultapi.Index, clock libtime.CurrentDateTime) http.
 				return
 			}
 		}
-		// A task_type that survives the empty check above but yields no values —
-		// `?task_type=,` or `?task_type=,,` — would otherwise apply no filter at all
-		// and return the whole vault, which is the silent widening the empty check
-		// exists to prevent. Splitting happens here so the refusal can name it.
-		taskTypes := taskTypeValues(query)
-		if _, present := query["task_type"]; present && len(taskTypes) == 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error":  "invalid_filter",
-				"filter": "task_type",
-				"reason": "a filter must name at least one type; omit the parameter to leave it unset",
-			})
-			return
+		// A multi-value filter that survives the empty check above but yields no
+		// values — `?status=,` or `?task_type=,,` — would otherwise apply no filter
+		// at all and return the whole vault, which is the silent widening the empty
+		// check exists to prevent. Splitting happens here so the refusal can name it.
+		multi := make(map[string][]string, 3)
+		for _, name := range []string{"task_type", "status", "phase"} {
+			values := multiValues(query, name)
+			if _, present := query[name]; present && len(values) == 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error":  "invalid_filter",
+					"filter": name,
+					"reason": "a filter must name at least one value; omit the parameter to leave it unset",
+				})
+				return
+			}
+			multi[name] = values
 		}
 		updatedSince, ok := parseUpdatedSince(w, query.Get("updated_since"))
 		if !ok {
@@ -237,11 +242,12 @@ func handleListTasks(index *vaultapi.Index, clock libtime.CurrentDateTime) http.
 		}
 		items, warnings, age := index.QueryTasks(vaultapi.TaskFilter{
 			Assignee:     query.Get("assignee"),
-			Status:       query.Get("status"),
-			Phase:        query.Get("phase"),
+			Vault:        query.Get("vault"),
+			Statuses:     multi["status"],
+			Phases:       multi["phase"],
 			Goal:         query.Get("goal"),
 			Cluster:      query.Get("cluster"),
-			TaskTypes:    taskTypes,
+			TaskTypes:    multi["task_type"],
 			ShortID:      query.Get("short_id"),
 			UpdatedSince: updatedSince,
 			Flag:         flag,
@@ -258,13 +264,13 @@ func handleListTasks(index *vaultapi.Index, clock libtime.CurrentDateTime) http.
 	}
 }
 
-// taskTypeValues collects every task_type value a query carries, so a caller can
-// name several in one request — repeated (?task_type=a&task_type=b) or
-// comma-separated (?task_type=a,b). Empty segments are dropped here; a parameter
-// carrying no value at all is refused before this runs.
-func taskTypeValues(query url.Values) []string {
+// multiValues collects every value a repeated or comma-separated query parameter
+// carries, so a caller can name several in one request — repeated
+// (?status=a&status=b) or comma-separated (?status=a,b). Empty segments are
+// dropped here; a parameter carrying no value at all is refused before this runs.
+func multiValues(query url.Values, key string) []string {
 	var values []string
-	for _, raw := range query["task_type"] {
+	for _, raw := range query[key] {
 		for _, part := range strings.Split(raw, ",") {
 			part = strings.TrimSpace(part)
 			if part != "" {

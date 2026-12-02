@@ -40,10 +40,18 @@ type Config struct {
 // fields returns every indexed task.
 type TaskFilter struct {
 	Assignee string
-	Status   string
-	Phase    string
-	Goal     string
-	Cluster  string
+	// Vault keeps only tasks from the named vault. In multi-vault mode a row's
+	// vault is what tells the board which source it came from, and a view scoped
+	// to one vault should not pay for the other vaults' rows.
+	Vault string
+	// Statuses is a set: a task matches when its status is any one of them, with
+	// the same union semantics as TaskTypes. A caller asking for two statuses wants
+	// both populations, while the other filters still narrow by intersection.
+	Statuses []string
+	// Phases is a set, with the same union semantics as Statuses.
+	Phases  []string
+	Goal    string
+	Cluster string
 	// TaskTypes is a set: a task matches when its type is any one of them, so a
 	// caller whose population spans several types asks once instead of issuing a
 	// query per type. A single-value filter is the one-element case.
@@ -142,6 +150,7 @@ type taskSets struct {
 	goal     indexSet
 	taskType indexSet
 	shortID  indexSet
+	vault    indexSet
 }
 
 func newTaskSets() taskSets {
@@ -153,6 +162,7 @@ func newTaskSets() taskSets {
 		goal:     indexSet{},
 		taskType: indexSet{},
 		shortID:  indexSet{},
+		vault:    indexSet{},
 	}
 }
 
@@ -386,6 +396,7 @@ func registerTask(byID map[string]int, sets taskSets, item TaskItem, idx int) {
 	sets.assignee.add(item.Assignee, idx)
 	sets.status.add(item.Status, idx)
 	sets.phase.add(item.Phase, idx)
+	sets.vault.add(item.Vault, idx)
 	if item.Cluster != nil {
 		sets.cluster.add(*item.Cluster, idx)
 	}
@@ -887,11 +898,14 @@ func (i *Index) filterTasks(filter TaskFilter) []TaskItem {
 	if filter.Assignee != "" {
 		sets = append(sets, i.taskSets.assignee[filter.Assignee])
 	}
-	if filter.Status != "" {
-		sets = append(sets, i.taskSets.status[filter.Status])
+	if filter.Vault != "" {
+		sets = append(sets, i.taskSets.vault[filter.Vault])
 	}
-	if filter.Phase != "" {
-		sets = append(sets, i.taskSets.phase[filter.Phase])
+	if len(filter.Statuses) > 0 {
+		sets = append(sets, i.unionStatuses(filter.Statuses))
+	}
+	if len(filter.Phases) > 0 {
+		sets = append(sets, i.unionPhases(filter.Phases))
 	}
 	if filter.Goal != "" {
 		sets = append(sets, i.taskSets.goal[goalKey(filter.Goal)])
@@ -947,9 +961,26 @@ func deferDate(task *domain.Task) *time.Time {
 // constraints: a caller asking for two types wants both populations, while the
 // other filters still narrow by intersection.
 func (i *Index) unionTaskTypes(types []string) map[int]struct{} {
+	return unionIndexSets(types, i.taskSets.taskType)
+}
+
+// unionStatuses returns every task whose status is any one of statuses.
+func (i *Index) unionStatuses(statuses []string) map[int]struct{} {
+	return unionIndexSets(statuses, i.taskSets.status)
+}
+
+// unionPhases returns every task whose phase is any one of phases.
+func (i *Index) unionPhases(phases []string) map[int]struct{} {
+	return unionIndexSets(phases, i.taskSets.phase)
+}
+
+// unionIndexSets returns every task index present under any of values. It is the
+// union the multi-value filters share, so status, phase and task_type cannot
+// disagree about what "several values" means.
+func unionIndexSets(values []string, sets indexSet) map[int]struct{} {
 	combined := make(map[int]struct{})
-	for _, taskType := range types {
-		for idx := range i.taskSets.taskType[taskType] {
+	for _, value := range values {
+		for idx := range sets[value] {
 			combined[idx] = struct{}{}
 		}
 	}

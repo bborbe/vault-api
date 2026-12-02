@@ -71,7 +71,7 @@ var _ = Describe("Index", func() {
 
 		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{
 			Assignee: "bborbe",
-			Phase:    "execution",
+			Phases:   []string{"execution"},
 		})
 		Expect(warnings).To(Equal(0))
 		Expect(items).To(HaveLen(1))
@@ -136,12 +136,12 @@ var _ = Describe("Index", func() {
 		// The union still intersects with the other filters rather than widening them.
 		unionFiltered, _, _ := index.QueryTasks(vaultapi.TaskFilter{
 			TaskTypes: []string{"sentry-deep-analyzer", "build-fix"},
-			Status:    "in_progress",
+			Statuses:  []string{"in_progress"},
 		})
 		Expect(unionFiltered).To(HaveLen(2), "both seeded tasks are in_progress")
 		unionMiss, _, _ := index.QueryTasks(vaultapi.TaskFilter{
 			TaskTypes: []string{"sentry-deep-analyzer", "build-fix"},
-			Status:    "completed",
+			Statuses:  []string{"completed"},
 		})
 		Expect(unionMiss).To(BeEmpty())
 	})
@@ -182,7 +182,7 @@ var _ = Describe("Index", func() {
 		Expect(afterBuild).To(BeNumerically(">", 0))
 
 		index.QueryTasks(vaultapi.TaskFilter{Assignee: "bborbe"})
-		index.QueryTasks(vaultapi.TaskFilter{Phase: "execution"})
+		index.QueryTasks(vaultapi.TaskFilter{Phases: []string{"execution"}})
 		index.QueryGoals()
 		Expect(metrics.reads[vaultapi.FileReadKindRead]).To(Equal(afterBuild))
 	})
