@@ -111,4 +111,23 @@ var _ = Describe("GET /api/v1/assignees", func() {
 		Expect(body.Named).To(Equal([]string{"alice", "bob", "carol"}))
 		Expect(body.HasUnassigned).To(BeTrue())
 	})
+
+	It("narrows to the requested vaults", func() {
+		var body struct {
+			Named []string `json:"named"`
+		}
+
+		recorder := call("/api/v1/assignees?vault=seibert-brogrammers")
+		Expect(recorder.Code).To(Equal(http.StatusOK), recorder.Body.String())
+		Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+		Expect(body.Named).To(Equal([]string{"alice"}))
+
+		recorder = call("/api/v1/assignees?vault=private-personal")
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+		Expect(body.Named).To(Equal([]string{"alice", "bob", "carol"}))
+
+		recorder = call("/api/v1/assignees?vault=")
+		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
+	})
 })

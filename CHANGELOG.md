@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
-- feat: **`GET /api/v1/assignees` lists every distinct assignee across the served vaults.** It returns `{"named": [...], "has_unassigned": bool}` from the in-memory index, so a consumer can build an assignee dropdown without holding every task row. Names that appear only on completed or aborted rows are included — the failure a cache-derived dropdown has, where such an assignee silently drops out. Tests: `pkg/handler/assignees_test.go` — distinct names across a primary and an attached vault, a name present only on a completed row, and the unassigned flag.
+- feat: **`GET /api/v1/assignees` lists every distinct assignee across the served vaults.** It returns `{"named": [...], "has_unassigned": bool}` from the in-memory index, so a consumer can build an assignee dropdown without holding every task row. Names that appear only on completed or aborted rows are included — the failure a cache-derived dropdown has, where such an assignee silently drops out. A repeated or CSV `vault` filter narrows the set to the named vaults (case-insensitive), and an empty `vault` is refused with 400. Tests: `pkg/handler/assignees_test.go` — distinct names across a primary and an attached vault, a name present only on a completed row, the unassigned flag, and vault scoping.
 
 ## v0.42.0
 

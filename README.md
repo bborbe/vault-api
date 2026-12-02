@@ -8,7 +8,7 @@ Typed read API over an Obsidian vault working tree. It serves typed tasks and go
 |---|---|
 | `GET /api/v1/tasks` | List tasks; filters `assignee`, `status`, `phase`, `goal`, `cluster` |
 | `GET /api/v1/tasks/{id}` | One task by `task_identifier` or filename slug; 422 when its frontmatter is invalid |
-| `GET /api/v1/assignees` | Every distinct assignee across the served vaults, plus whether any task is unassigned |
+| `GET /api/v1/assignees` | Every distinct assignee across the served vaults, plus whether any task is unassigned; filter `vault` (repeated or CSV) |
 | `GET /api/v1/goals` | List goals |
 | `GET /api/v1/goals/{id}` | One goal by `goal_identifier` or filename slug |
 | `GET /api/v1/claims` | List claims; filter `holder` |

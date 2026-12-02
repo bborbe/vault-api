@@ -1192,12 +1192,12 @@ func (i *Index) IndexedVaults() []string {
 // rows the task list does, so the board's assignee dropdown can be built without
 // holding every row: a name a `?assignee=` filter could match is a name this
 // returns, including names that appear only on completed or aborted rows.
-func (i *Index) Assignees() ([]string, bool) {
+func (i *Index) Assignees(vaults []string) ([]string, bool) {
 	seen := map[string]struct{}{}
 	hasUnassigned := false
-	i.collectAssignees(seen, &hasUnassigned)
+	i.collectAssignees(seen, &hasUnassigned, vaults)
 	for _, extra := range i.attachedIndexes() {
-		extra.collectAssignees(seen, &hasUnassigned)
+		extra.collectAssignees(seen, &hasUnassigned, vaults)
 	}
 	names := make([]string, 0, len(seen))
 	for name := range seen {
@@ -1207,19 +1207,37 @@ func (i *Index) Assignees() ([]string, bool) {
 	return names, hasUnassigned
 }
 
-// collectAssignees adds one index's assignees to seen. The empty assignee is
-// reported through hasUnassigned rather than as a name, because it is not a
-// person a filter can select.
-func (i *Index) collectAssignees(seen map[string]struct{}, hasUnassigned *bool) {
+// collectAssignees adds one index's assignees to seen, narrowed to vaults when
+// the caller named any. The empty assignee is reported through hasUnassigned
+// rather than as a name, because it is not a person a filter can select.
+func (i *Index) collectAssignees(seen map[string]struct{}, hasUnassigned *bool, vaults []string) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	for _, task := range i.tasks {
+		if !matchesAnyVault(task.Vault, vaults) {
+			continue
+		}
 		if task.Assignee == "" {
 			*hasUnassigned = true
 			continue
 		}
 		seen[task.Assignee] = struct{}{}
 	}
+}
+
+// matchesAnyVault reports whether v is one of vaults, case-insensitively, or
+// whether vaults is empty. The folding matches how the board's display names
+// relate to vault-api's raw vault names.
+func matchesAnyVault(v string, vaults []string) bool {
+	if len(vaults) == 0 {
+		return true
+	}
+	for _, want := range vaults {
+		if strings.EqualFold(v, want) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetAttachedTask resolves id in the attached vaults, in attach order, and

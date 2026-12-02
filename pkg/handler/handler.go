@@ -263,13 +263,39 @@ func handleListTasks(index *vaultapi.Index, clock libtime.CurrentDateTime) http.
 // assignee dropdown is built from the index rather than from a full task list:
 // a name that appears only on completed or aborted rows still appears here.
 func handleListAssignees(index *vaultapi.Index) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		named, hasUnassigned := index.Assignees()
+	return func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		vaults := vaultValues(query)
+		if _, present := query["vault"]; present && len(vaults) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error":  "invalid_filter",
+				"filter": "vault",
+				"reason": "a filter must name at least one vault; omit the parameter to leave it unset",
+			})
+			return
+		}
+		named, hasUnassigned := index.Assignees(vaults)
 		writeJSON(w, http.StatusOK, vaultapi.AssigneeList{
 			Named:         named,
 			HasUnassigned: hasUnassigned,
 		})
 	}
+}
+
+// vaultValues collects every vault value a query carries — repeated
+// (?vault=a&vault=b) or comma-separated (?vault=a,b). Empty segments are dropped
+// here; a parameter carrying no value at all is refused before this runs.
+func vaultValues(query url.Values) []string {
+	var values []string
+	for _, raw := range query["vault"] {
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				values = append(values, part)
+			}
+		}
+	}
+	return values
 }
 
 // taskTypeValues collects every task_type value a query carries, so a caller can
