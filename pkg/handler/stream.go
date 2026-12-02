@@ -77,8 +77,12 @@ func writeReplay(
 	since uint64,
 ) uint64 {
 	if truncated {
-		writeResync(w, flusher, hub.CurrentSeq())
-		return hub.CurrentSeq()
+		// One read, so the resync cursor and the caller's watermark agree. Two
+		// reads let an event published between them land on the live channel with
+		// Seq <= the second read, which would look like a gap.
+		seq := hub.CurrentSeq()
+		writeResync(w, flusher, seq)
+		return seq
 	}
 	last := since
 	for _, ev := range replay {
@@ -110,6 +114,12 @@ func pumpEvents(
 			if !open {
 				return
 			}
+			// An event at or below the watermark is already covered by the replay
+			// (it was published between Subscribe and the cursor read). Dropping it
+			// here is what keeps that race from looking like a gap.
+			if ev.Seq <= last {
+				continue
+			}
 			if last != 0 && ev.Seq != last+1 {
 				writeResync(w, flusher, hub.CurrentSeq())
 			}
@@ -138,6 +148,11 @@ func handleEventSeq(hub *stream.Hub) http.HandlerFunc {
 // client that asked for a delta.
 func parseSince(w http.ResponseWriter, r *http.Request, hub *stream.Hub) (uint64, bool) {
 	raw := r.URL.Query().Get("since")
+	if raw == "" {
+		// A browser EventSource reconnects with Last-Event-ID, not with a query
+		// parameter, so the standard header is the resume cursor on that path.
+		raw = r.Header.Get("Last-Event-ID")
+	}
 	if raw == "" {
 		return hub.CurrentSeq(), true
 	}

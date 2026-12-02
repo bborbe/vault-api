@@ -28,31 +28,44 @@ type pageStamp struct {
 // with tens of thousands of pages costs a directory walk rather than an index
 // build. A directory that cannot be read contributes nothing: Build reports that
 // failure itself.
-func ScanPageStamps(cfg Config) map[string]pageStamp {
+func ScanPageStamps(ctx context.Context, cfg Config) map[string]pageStamp {
 	stamps := make(map[string]pageStamp)
 	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
-		if dir == "" {
+		scanPageDir(ctx, cfg.VaultPath, dir, stamps)
+	}
+	return stamps
+}
+
+// scanPageDir records one directory's page stamps. A full-vault walk can take
+// seconds, so the context is checked periodically rather than once per file.
+func scanPageDir(ctx context.Context, vaultPath, dir string, stamps map[string]pageStamp) {
+	if dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(filepath.Join(vaultPath, dir))
+	if err != nil {
+		return
+	}
+	for n, entry := range entries {
+		if n%1024 == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			continue
 		}
-		entries, err := os.ReadDir(filepath.Join(cfg.VaultPath, dir))
+		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil {
-				continue
-			}
-			stamps[filepath.Join(dir, entry.Name())] = pageStamp{
-				ModTime: info.ModTime(),
-				Size:    info.Size(),
-			}
+		stamps[filepath.Join(dir, entry.Name())] = pageStamp{
+			ModTime: info.ModTime(),
+			Size:    info.Size(),
 		}
 	}
-	return stamps
 }
 
 // DiffPageStamps returns the paths created or changed between old and next, and
@@ -77,19 +90,23 @@ func DiffPageStamps(old, next map[string]pageStamp) (changed, removed []string) 
 // filesystem watch for an attached vault whose page count makes a per-file watch
 // too expensive — the local watch holds one descriptor per watched file, so a
 // 31k-page vault cannot use it.
+// It returns the paths whose read failed. The caller must keep their previous
+// stamp so the next tick retries them; advancing the stamp past a failed read
+// would drop that page until the next full rebuild.
 func ApplyPageStamps(
 	ctx context.Context,
 	index *Index,
 	store storage.PageStorage,
 	cfg Config,
 	changed, removed []string,
-) {
+) (failed []string) {
 	for _, path := range changed {
 		dir := filepath.Dir(path)
 		name := strings.TrimSuffix(filepath.Base(path), ".md")
 		page, err := store.ReadPage(ctx, cfg.VaultPath, dir, name)
 		if err != nil {
 			glog.Warningf("attached watch: reading %q failed: %v", path, err)
+			failed = append(failed, path)
 			continue
 		}
 		switch dir {
@@ -111,6 +128,7 @@ func ApplyPageStamps(
 			index.RemoveTopic(path)
 		}
 	}
+	return failed
 }
 
 // hasDirPrefix reports whether path sits directly in dir. It compares the whole

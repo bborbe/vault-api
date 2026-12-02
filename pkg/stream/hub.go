@@ -29,6 +29,8 @@ type Event struct {
 // Sink is what the index calls after a change has been applied. It exists so the
 // index depends on a one-method interface rather than on the Hub, which keeps the
 // index testable with a recording fake.
+//
+//counterfeiter:generate -o ../../mocks/change_sink.go --fake-name ChangeSink . Sink
 type Sink interface {
 	Publish(Event) uint64
 }
@@ -38,9 +40,13 @@ type Sink interface {
 // new event to every subscriber. A subscriber that falls behind loses events;
 // the gap is visible in Seq, which is what tells its consumer to resync.
 type Hub struct {
-	mu       sync.Mutex
-	next     uint64
-	buffer   []Event
+	mu     sync.Mutex
+	next   uint64
+	buffer []Event
+	// start is the index of the oldest buffered event once the ring is full. It
+	// stays 0 while the buffer is growing, so replay iterates from it in both
+	// states without a branch.
+	start    int
 	capacity int
 	subs     map[chan Event]struct{}
 }
@@ -67,11 +73,14 @@ func (h *Hub) Publish(ev Event) uint64 {
 	defer h.mu.Unlock()
 	h.next++
 	ev.Seq = h.next
-	if len(h.buffer) == h.capacity {
-		copy(h.buffer, h.buffer[1:])
-		h.buffer = h.buffer[:len(h.buffer)-1]
+	if len(h.buffer) < h.capacity {
+		h.buffer = append(h.buffer, ev)
+	} else {
+		// A ring overwrite is O(1); copying the slice on every event would make
+		// publishing O(capacity) for a buffer that is full most of the time.
+		h.buffer[h.start] = ev
+		h.start = (h.start + 1) % h.capacity
 	}
-	h.buffer = append(h.buffer, ev)
 	for ch := range h.subs {
 		select {
 		case ch <- ev:
@@ -103,15 +112,20 @@ func (h *Hub) Subscribe(
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	oldest := uint64(0)
+	if len(h.buffer) > 0 {
+		oldest = h.buffer[h.start].Seq
+	}
 	if since > h.next {
 		truncated = true
-	} else if len(h.buffer) > 0 && since+1 < h.buffer[0].Seq {
+	} else if len(h.buffer) > 0 && since+1 < oldest {
 		truncated = true
 	}
 
 	if !truncated {
 		replay = make([]Event, 0, len(h.buffer))
-		for _, ev := range h.buffer {
+		for n := 0; n < len(h.buffer); n++ {
+			ev := h.buffer[(h.start+n)%len(h.buffer)]
 			if ev.Seq > since {
 				replay = append(replay, ev)
 			}

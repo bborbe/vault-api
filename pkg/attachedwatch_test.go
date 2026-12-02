@@ -59,11 +59,11 @@ var _ = Describe("Attached stat-diff watch", func() {
 		writeFile(tasksDir, "One", taskFrontmatter("status: in_progress"))
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		stamps := vaultapi.ScanPageStamps(cfg)
+		stamps := vaultapi.ScanPageStamps(ctx, cfg)
 		Expect(stamps).To(HaveKey("25 Tasks/One.md"))
 
 		writeFile(tasksDir, "One", taskFrontmatter("status: in_progress", "priority: 4"))
-		next := vaultapi.ScanPageStamps(cfg)
+		next := vaultapi.ScanPageStamps(ctx, cfg)
 		changed, removed := vaultapi.DiffPageStamps(stamps, next)
 		Expect(changed).To(ConsistOf("25 Tasks/One.md"))
 		Expect(removed).To(BeEmpty())
@@ -79,9 +79,9 @@ var _ = Describe("Attached stat-diff watch", func() {
 		writeFile(tasksDir, "One", taskFrontmatter("status: in_progress"))
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		stamps := vaultapi.ScanPageStamps(cfg)
+		stamps := vaultapi.ScanPageStamps(ctx, cfg)
 		Expect(os.Remove(filepath.Join(tasksDir, "One.md"))).To(Succeed())
-		next := vaultapi.ScanPageStamps(cfg)
+		next := vaultapi.ScanPageStamps(ctx, cfg)
 		changed, removed := vaultapi.DiffPageStamps(stamps, next)
 		Expect(changed).To(BeEmpty())
 		Expect(removed).To(ConsistOf("25 Tasks/One.md"))

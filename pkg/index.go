@@ -483,7 +483,9 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 	item, _, ok := i.taskItem(page, openQuestions)
 	if !ok {
 		// A page the full build would exclude must not enter through the write
-		// path either: the two have to agree about what is indexed.
+		// path either, and a page that just became invalid must leave the index.
+		// RemoveTask publishes the delete so a consumer drops the stale row.
+		i.RemoveTask(relPath(i.cfg.VaultPath, page.FilePath))
 		return
 	}
 	i.mu.Lock()
@@ -571,6 +573,9 @@ func (i *Index) RemoveTask(path string) (TaskItem, bool) {
 	sets := newTaskSets()
 	for idx, task := range tasks {
 		registerTask(byID, sets, task, idx)
+	}
+	if clearInvalidEntry(i.invalidTasks, removed.Title) && i.taskWarnings > 0 {
+		i.taskWarnings--
 	}
 	i.generation++
 	i.tasks = tasks
@@ -922,9 +927,13 @@ func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
 	i.invalidGoals = invalid
 	i.mu.Unlock()
 
-	// A rejected page is excluded from the index, so announcing it would tell a
-	// consumer to render a row the index does not hold.
-	if !rejected {
+	// A rejected page is excluded from the index. When it replaced a previously
+	// indexed row, the row just left the index, so the consumer must be told to
+	// drop it; a rejected page that was never indexed announces nothing.
+	switch {
+	case rejected && replaced:
+		i.publishChange(stream.Event{Kind: "goal", ID: item.ID, Path: item.Path, Deleted: true})
+	case !rejected:
 		i.publishChange(stream.Event{Kind: "goal", ID: item.ID, Path: item.Path, Item: item})
 	}
 }
@@ -941,6 +950,9 @@ func (i *Index) RemoveGoal(path string) (GoalItem, bool) {
 	for idx, goal := range goals {
 		registerGoalKeys(byID, goal, idx)
 	}
+	if clearInvalidEntry(i.invalidGoals, removed.Title) && i.goalWarnings > 0 {
+		i.goalWarnings--
+	}
 	i.generation++
 	i.goals = goals
 	i.goalByID = byID
@@ -948,6 +960,40 @@ func (i *Index) RemoveGoal(path string) (GoalItem, bool) {
 
 	i.publishChange(stream.Event{Kind: "goal", ID: removed.ID, Path: removed.Path, Deleted: true})
 	return removed, true
+}
+
+// ClearInvalidTask drops the invalid-bookkeeping entry for a page that failed to
+// parse, so a deleted invalid page stops being counted as a warning. It is the
+// no-row counterpart of RemoveTask's own clearing.
+func (i *Index) ClearInvalidTask(name string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if clearInvalidEntry(i.invalidTasks, name) && i.taskWarnings > 0 {
+		i.taskWarnings--
+	}
+}
+
+// ClearInvalidGoal is ClearInvalidTask for goals.
+func (i *Index) ClearInvalidGoal(name string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if clearInvalidEntry(i.invalidGoals, name) && i.goalWarnings > 0 {
+		i.goalWarnings--
+	}
+}
+
+// clearInvalidEntry deletes the name and slug keys an invalid page was recorded
+// under and reports whether anything was removed. The count is incremented once
+// per page even though it records two keys, so the caller decrements once.
+func clearInvalidEntry(invalid map[string]string, name string) bool {
+	cleared := false
+	for _, key := range []string{name, slugify(name)} {
+		if _, present := invalid[key]; present {
+			delete(invalid, key)
+			cleared = true
+		}
+	}
+	return cleared
 }
 
 // UpsertTopic applies one edited topic page in place, replacing the entry at the

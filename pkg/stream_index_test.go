@@ -101,4 +101,39 @@ var _ = Describe("Index change stream", func() {
 		Expect(ok).To(BeFalse())
 		Expect(sink.events).To(BeEmpty())
 	})
+
+	It("publishes an upsert and a removal for a goal and a topic", func() {
+		goalsDir := filepath.Join(vaultPath, "24 Goals")
+		topicsDir := filepath.Join(vaultPath, "23 Topics")
+		writeFile(goalsDir, "Some Goal", taskFrontmatter("page_type: goal", "status: in_progress"))
+		writeFile(
+			topicsDir,
+			"Some Topic",
+			taskFrontmatter("page_type: topic", "status: in_progress"),
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		goalPage, err := store.ReadPage(ctx, vaultPath, "24 Goals", "Some Goal")
+		Expect(err).To(BeNil())
+		index.UpsertGoal(ctx, goalPage)
+		Expect(sink.events).To(HaveLen(1))
+		Expect(sink.events[0].Kind).To(Equal("goal"))
+		Expect(sink.events[0].Deleted).To(BeFalse())
+
+		_, ok := index.RemoveGoal("24 Goals/Some Goal.md")
+		Expect(ok).To(BeTrue())
+		Expect(sink.events[1].Kind).To(Equal("goal"))
+		Expect(sink.events[1].Deleted).To(BeTrue())
+
+		topicPage, err := store.ReadPage(ctx, vaultPath, "23 Topics", "Some Topic")
+		Expect(err).To(BeNil())
+		index.UpsertTopic(ctx, topicPage)
+		Expect(sink.events[2].Kind).To(Equal("topic"))
+		Expect(sink.events[2].Deleted).To(BeFalse())
+
+		_, ok = index.RemoveTopic("23 Topics/Some Topic.md")
+		Expect(ok).To(BeTrue())
+		Expect(sink.events[3].Kind).To(Equal("topic"))
+		Expect(sink.events[3].Deleted).To(BeTrue())
+	})
 })

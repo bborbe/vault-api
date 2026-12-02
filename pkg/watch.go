@@ -187,9 +187,13 @@ func applyOneEvent(
 func removeOneEvent(index *Index, ev ops.WatchEvent) bool {
 	switch ev.Type {
 	case "task":
+		// A page the index rejected has no row to remove, so the invalid
+		// bookkeeping is cleared independently of the Remove result.
 		index.RemoveTask(ev.Path)
+		index.ClearInvalidTask(ev.Name)
 	case "goal":
 		index.RemoveGoal(ev.Path)
+		index.ClearInvalidGoal(ev.Name)
 	case "topic":
 		index.RemoveTopic(ev.Path)
 	default:

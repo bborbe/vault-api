@@ -5,6 +5,7 @@
 package stream_test
 
 import (
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -78,5 +79,35 @@ var _ = Describe("Hub", func() {
 
 		_, open := <-ch
 		Expect(open).To(BeFalse())
+	})
+
+	It("keeps the newest events when the ring overflows", func() {
+		hub := stream.NewHub(2)
+		hub.Publish(stream.Event{ID: "a"})
+		hub.Publish(stream.Event{ID: "b"})
+		hub.Publish(stream.Event{ID: "c"})
+
+		_, _, cancelOld, truncated := hub.Subscribe(0)
+		defer cancelOld()
+		Expect(truncated).To(BeTrue())
+
+		replay, _, cancel, truncated := hub.Subscribe(2)
+		defer cancel()
+		Expect(truncated).To(BeFalse())
+		Expect(replay).To(HaveLen(1))
+		Expect(replay[0].ID).To(Equal("c"))
+	})
+
+	It("serializes concurrent publishes", func() {
+		hub := stream.NewHub(64)
+		var wg sync.WaitGroup
+		for range 100 {
+			wg.Go(func() {
+				hub.Publish(stream.Event{ID: "x"})
+			})
+		}
+		wg.Wait()
+
+		Expect(hub.CurrentSeq()).To(Equal(uint64(100)))
 	})
 })

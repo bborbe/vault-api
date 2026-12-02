@@ -237,7 +237,7 @@ const attachedWatchInterval = 2 * time.Second
 // modification time moved, so a change costs one file read, not an index rebuild.
 func (a *application) attachedWatch(extra attachedVault) run.Func {
 	return func(ctx context.Context) error {
-		stamps := vaultapi.ScanPageStamps(extra.cfg)
+		stamps := vaultapi.ScanPageStamps(ctx, extra.cfg)
 		ticker := time.NewTicker(attachedWatchInterval)
 		defer ticker.Stop()
 		for {
@@ -245,10 +245,10 @@ func (a *application) attachedWatch(extra attachedVault) run.Func {
 			case <-ctx.Done():
 				return nil
 			case <-ticker.C:
-				next := vaultapi.ScanPageStamps(extra.cfg)
+				next := vaultapi.ScanPageStamps(ctx, extra.cfg)
 				changed, removed := vaultapi.DiffPageStamps(stamps, next)
 				if len(changed) > 0 || len(removed) > 0 {
-					vaultapi.ApplyPageStamps(
+					failed := vaultapi.ApplyPageStamps(
 						ctx,
 						extra.index,
 						extra.store,
@@ -256,6 +256,11 @@ func (a *application) attachedWatch(extra attachedVault) run.Func {
 						changed,
 						removed,
 					)
+					// A failed read keeps its previous stamp so the next tick
+					// retries it; advancing past it would drop the page.
+					for _, path := range failed {
+						delete(next, path)
+					}
 				}
 				extra.index.Verify()
 				stamps = next
