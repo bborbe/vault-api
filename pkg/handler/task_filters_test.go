@@ -31,13 +31,11 @@ var _ = Describe("Task list filters", func() {
 
 	var (
 		ctx    context.Context
-		roots  []string
 		router http.Handler
 	)
 
 	newVault := func(name string, tasks map[string]string) (*vaultapi.Index, string) {
-		root, err := os.MkdirTemp("", "vault-api-filters-"+name)
-		Expect(err).To(BeNil())
+		root := GinkgoT().TempDir()
 		tasksDir := filepath.Join(root, "25 Tasks")
 		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
 		Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
@@ -111,10 +109,9 @@ var _ = Describe("Task list filters", func() {
 			"Bravo":   "status: completed\nphase: done\nassignee: bborbe\n",
 			"Charlie": "status: next\nphase: todo\n",
 		})
-		attached, attachedRoot := newVault("seibert-brogrammers", map[string]string{
+		attached, _ := newVault("seibert-brogrammers", map[string]string{
 			"Delta": "status: in_progress\nphase: execution\n",
 		})
-		roots = []string{primaryRoot, attachedRoot}
 		primary.Attach(attached)
 
 		clock := libtime.NewCurrentDateTime()
@@ -123,12 +120,6 @@ var _ = Describe("Task list filters", func() {
 			ctx, primary, newTestStore(), secret, primaryRoot, "25 Tasks", "private-personal",
 			&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
 		)
-	})
-
-	AfterEach(func() {
-		for _, root := range roots {
-			Expect(os.RemoveAll(root)).To(Succeed())
-		}
 	})
 
 	It("filters by vault", func() {
@@ -177,12 +168,15 @@ var _ = Describe("Task list filters", func() {
 		Expect(errorCode(recorder)).To(Equal("unknown_filter"))
 	})
 
-	It("refuses a declared but empty multi-value filter", func() {
+	It("refuses a declared but empty or ambiguous filter", func() {
 		for _, path := range []string{
 			"/api/v1/tasks?status=",
 			"/api/v1/tasks?status=,",
 			"/api/v1/tasks?phase=,",
 			"/api/v1/tasks?vault=",
+			"/api/v1/tasks?vault=,",
+			"/api/v1/tasks?vault=a&vault=b",
+			"/api/v1/tasks?vault=a,b",
 		} {
 			recorder := call(path)
 			Expect(recorder.Code).To(Equal(http.StatusBadRequest), path)

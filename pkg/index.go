@@ -894,7 +894,7 @@ func (i *Index) queryOwnTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 }
 
 func (i *Index) filterTasks(filter TaskFilter) []TaskItem {
-	sets := make([]map[int]struct{}, 0, 7)
+	sets := make([]map[int]struct{}, 0, 8)
 	if filter.Assignee != "" {
 		sets = append(sets, i.taskSets.assignee[filter.Assignee])
 	}
@@ -977,10 +977,10 @@ func (i *Index) unionPhases(phases []string) map[int]struct{} {
 // unionIndexSets returns every task index present under any of values. It is the
 // union the multi-value filters share, so status, phase and task_type cannot
 // disagree about what "several values" means.
-func unionIndexSets(values []string, sets indexSet) map[int]struct{} {
+func unionIndexSets(values []string, byValue indexSet) map[int]struct{} {
 	combined := make(map[int]struct{})
 	for _, value := range values {
-		for idx := range sets[value] {
+		for idx := range byValue[value] {
 			combined[idx] = struct{}{}
 		}
 	}
