@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **release the assignees endpoint merged after `v0.43.0`.** The `v0.43.0` tag predates PR #92, so its tree lacks `GET /api/v1/assignees` even though the CHANGELOG lists it under that version. This release carries the endpoint, so a consumer can rely on the tag actually containing it.
+
 ## v0.43.0
 
 - feat: **`GET /api/v1/tasks` accepts a `vault` filter and multiple `status` / `phase` values.** `?vault=<name>` narrows to one vault; `?status=a&status=b` (or `?status=a,b`) and the same for `phase` return the union of the named values, while every other filter still intersects. This is what lets the board fetch only the rows a view needs instead of the whole 35 MB corpus every 10 s. An unknown filter still reads `unknown_filter`; a declared-but-empty or ambiguous filter (including `?status=,` and `?vault=a&vault=b`) still reads `invalid_filter`. Go API: `TaskFilter.Status` and `TaskFilter.Phase` are replaced by `Statuses []string` and `Phases []string` — pass a one-element slice for the old single-value behaviour. Tests: `pkg/handler/task_filters_test.go` — vault scoping, repeated and CSV unions, intersection with the other filters, and the refusals.
