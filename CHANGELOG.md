@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.44.0
 
 - fix: **release the assignees endpoint merged after `v0.43.0`.** The `v0.43.0` tag predates PR #92, so its tree lacks `GET /api/v1/assignees` even though the CHANGELOG lists it under that version. This release carries the endpoint, so a consumer can rely on the tag actually containing it.
 
