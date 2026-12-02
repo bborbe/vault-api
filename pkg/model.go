@@ -218,6 +218,16 @@ type ListResponse[T any] struct {
 	Vaults []string `json:"vaults,omitempty"`
 }
 
+// AssigneeList is the body of GET /api/v1/assignees: every distinct assignee the
+// index holds across its vaults, sorted, plus whether any task is unassigned. The
+// board renders it as the assignee dropdown, so that dropdown does not depend on
+// the board holding every task row — a name that appears only on completed or
+// aborted rows is still a name a filter can select.
+type AssigneeList struct {
+	Named         []string `json:"named"`
+	HasUnassigned bool     `json:"has_unassigned"`
+}
+
 // Readiness is the body of GET /readiness.
 type Readiness struct {
 	Ready           bool   `json:"ready"`

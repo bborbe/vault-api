@@ -79,6 +79,7 @@ func NewHandler(
 		api.Use(gatewaySecretMiddleware(gatewaySecret))
 	}
 	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, clock))
+	api.Path("/assignees").Methods(http.MethodGet).HandlerFunc(handleListAssignees(index))
 	api.Path("/tasks").Methods(http.MethodPost).HandlerFunc(handleCreateTask(deps))
 	api.Path("/tasks/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTaskDocument(deps))
 	api.Path("/tasks/{id}").Methods(http.MethodPatch).HandlerFunc(handlePatchTask(deps))
@@ -202,6 +203,45 @@ func handleListTasks(index *vaultapi.Index, clock libtime.CurrentDateTime) http.
 			Vaults:          index.IndexedVaults(),
 		})
 	}
+}
+
+// handleListAssignees serves GET /api/v1/assignees. It exists so the board's
+// assignee dropdown is built from the index rather than from a full task list:
+// a name that appears only on completed or aborted rows still appears here.
+func handleListAssignees(index *vaultapi.Index) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		vaults := vaultValues(query)
+		if _, present := query["vault"]; present && len(vaults) == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error":  "invalid_filter",
+				"filter": "vault",
+				"reason": "a filter must name at least one vault; omit the parameter to leave it unset",
+			})
+			return
+		}
+		named, hasUnassigned := index.Assignees(vaults)
+		writeJSON(w, http.StatusOK, vaultapi.AssigneeList{
+			Named:         named,
+			HasUnassigned: hasUnassigned,
+		})
+	}
+}
+
+// vaultValues collects every vault value a query carries — repeated
+// (?vault=a&vault=b) or comma-separated (?vault=a,b). Empty segments are dropped
+// here; a parameter carrying no value at all is refused before this runs.
+func vaultValues(query url.Values) []string {
+	var values []string
+	for _, raw := range query["vault"] {
+		for part := range strings.SplitSeq(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				values = append(values, part)
+			}
+		}
+	}
+	return values
 }
 
 // parseTaskListFilter validates every parameter and builds the TaskFilter for one
