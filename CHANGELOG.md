@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- test: **a 100,000-task speed guard fails `make test` when the status-filtered task list, goals or topics exceed the pinned bound.** `pkg/handler/speed_guard_test.go` builds 100,000 task pages (5,000 `in_progress`, 95,000 `completed`) plus 200 goals and 200 topics, builds the index once, and times `GET /api/v1/tasks?status=in_progress`, `/api/v1/goals` and `/api/v1/topics` as the median of five warm runs. The bound is 500 ms, pinned from a 2026-12-02 measurement on an Apple M5 Max (18-core, arm64, macOS 26.7.3): 4.358 ms tasks, 157.5 µs goals, 172.8 µs topics — about 115x headroom over the tasks median, so a slower loaded CI runner does not flake, while a regression is still caught well before the 1 s contract. The status-filtered assertion requires exactly the 5,000 `in_progress` rows, so an empty filter cannot pass while guarding nothing.
+
 ## v0.44.0
 
 - fix: **release the assignees endpoint merged after `v0.43.0`.** The `v0.43.0` tag predates PR #92, so its tree lacks `GET /api/v1/assignees` even though the CHANGELOG lists it under that version. This release carries the endpoint, so a consumer can rely on the tag actually containing it.
