@@ -79,6 +79,7 @@ func NewHandler(
 		api.Use(gatewaySecretMiddleware(gatewaySecret))
 	}
 	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, clock))
+	api.Path("/assignees").Methods(http.MethodGet).HandlerFunc(handleListAssignees(index))
 	api.Path("/tasks").Methods(http.MethodPost).HandlerFunc(handleCreateTask(deps))
 	api.Path("/tasks/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTaskDocument(deps))
 	api.Path("/tasks/{id}").Methods(http.MethodPatch).HandlerFunc(handlePatchTask(deps))
@@ -254,6 +255,19 @@ func handleListTasks(index *vaultapi.Index, clock libtime.CurrentDateTime) http.
 			Warnings:        warnings,
 			IndexAgeSeconds: age,
 			Vaults:          index.IndexedVaults(),
+		})
+	}
+}
+
+// handleListAssignees serves GET /api/v1/assignees. It exists so the board's
+// assignee dropdown is built from the index rather than from a full task list:
+// a name that appears only on completed or aborted rows still appears here.
+func handleListAssignees(index *vaultapi.Index) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		named, hasUnassigned := index.Assignees()
+		writeJSON(w, http.StatusOK, vaultapi.AssigneeList{
+			Named:         named,
+			HasUnassigned: hasUnassigned,
 		})
 	}
 }

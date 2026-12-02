@@ -1187,6 +1187,41 @@ func (i *Index) IndexedVaults() []string {
 	return names
 }
 
+// Assignees returns every distinct assignee across this index and its attached
+// vaults, sorted, plus whether any task carries no assignee. It reads the same
+// rows the task list does, so the board's assignee dropdown can be built without
+// holding every row: a name a `?assignee=` filter could match is a name this
+// returns, including names that appear only on completed or aborted rows.
+func (i *Index) Assignees() ([]string, bool) {
+	seen := map[string]struct{}{}
+	hasUnassigned := false
+	i.collectAssignees(seen, &hasUnassigned)
+	for _, extra := range i.attachedIndexes() {
+		extra.collectAssignees(seen, &hasUnassigned)
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, hasUnassigned
+}
+
+// collectAssignees adds one index's assignees to seen. The empty assignee is
+// reported through hasUnassigned rather than as a name, because it is not a
+// person a filter can select.
+func (i *Index) collectAssignees(seen map[string]struct{}, hasUnassigned *bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	for _, task := range i.tasks {
+		if task.Assignee == "" {
+			*hasUnassigned = true
+			continue
+		}
+		seen[task.Assignee] = struct{}{}
+	}
+}
+
 // GetAttachedTask resolves id in the attached vaults, in attach order, and
 // returns the task with the config of the vault that holds it, so the caller can
 // read the page from that vault's own tree.

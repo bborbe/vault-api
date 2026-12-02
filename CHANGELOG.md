@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`GET /api/v1/assignees` lists every distinct assignee across the served vaults.** It returns `{"named": [...], "has_unassigned": bool}` from the in-memory index, so a consumer can build an assignee dropdown without holding every task row. Names that appear only on completed or aborted rows are included — the failure a cache-derived dropdown has, where such an assignee silently drops out. Tests: `pkg/handler/assignees_test.go` — distinct names across a primary and an attached vault, a name present only on a completed row, and the unassigned flag.
+
 ## v0.42.0
 
 - feat: **the goal and topic lists accept a `status` filter, so a consumer can select `in_progress` rows server-side.** `GET /api/v1/goals` and `/api/v1/topics` now honour `?status=<value>` alongside `?flag=`: `goalTopicQuery` (formerly `flagOnlyQuery`) parses both, and each list filters on them. This lets the flagged tick's eligibility widening fetch only `in_progress` goals rather than every goal and discarding the rest — and, load-bearing, it is the guard that keeps a completed or backlog goal from being returned and its manager resurrected on ABSENT. An unknown filter still reads `unknown_filter`; an empty value still reads `invalid_filter`. Tests: `pkg/handler/local_mode_test.go` — `?status=in_progress` excludes a completed goal (the test fails on the pre-change tree), and no filter still returns every row.
