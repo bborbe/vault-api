@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **the local change stream publishes one row event per change, with sequence-numbered catch-up.** `GET /api/v1/events` (SSE) streams `{seq, vault, kind, id, path, deleted, item}` frames; `?since=<seq>` replays the buffered events after it, and a buffer that no longer reaches back — or a `since` ahead of the server — yields a `resync` frame instead of a partial replay. `GET /api/v1/events/seq` returns the current sequence number so a consumer can full-load and then subscribe without re-reading. The index publishes on every upsert and on delete/rename; the watcher now removes a deleted page in place instead of rebuilding the whole index, and an attached vault is kept current by a 2 s stat-diff poll (one file read per change), so a 31k-page vault does not need a per-file watch. Tests: `pkg/stream/hub_test.go`, `pkg/handler/stream_internal_test.go`, `pkg/stream_index_test.go`, `pkg/attachedwatch_test.go`.
+
 ## v0.44.0
 
 - fix: **release the assignees endpoint merged after `v0.43.0`.** The `v0.43.0` tag predates PR #92, so its tree lacks `GET /api/v1/assignees` even though the CHANGELOG lists it under that version. This release carries the endpoint, so a consumer can rely on the tag actually containing it.

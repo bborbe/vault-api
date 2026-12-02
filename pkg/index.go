@@ -18,6 +18,8 @@ import (
 	pageindex "github.com/bborbe/vault-cli/pkg/index"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/golang/glog"
+
+	"github.com/bborbe/vault-api/pkg/stream"
 )
 
 // Config locates the vault working tree and the directories the index reads.
@@ -119,6 +121,32 @@ type Index struct {
 	// index's own. They are read-only from this index's point of view: lookups by
 	// id, writes and change events stay with this (the primary) vault.
 	attached []*Index
+	// sink receives one event per committed row change. It is nil until
+	// SetChangeSink is called, which keeps every test and every attached index
+	// that does not serve a stream free of it.
+	sink stream.Sink
+}
+
+// SetChangeSink installs the destination for row-change events. It is called once
+// at startup, before the first write or watch tick.
+func (i *Index) SetChangeSink(sink stream.Sink) {
+	i.mu.Lock()
+	i.sink = sink
+	i.mu.Unlock()
+}
+
+// publishChange announces one committed row change. It is called after the index
+// lock is released, never under it: a subscriber that blocks on its own channel
+// must not hold the index's lock. A nil sink is a no-op.
+func (i *Index) publishChange(ev stream.Event) {
+	i.mu.RLock()
+	sink := i.sink
+	i.mu.RUnlock()
+	if sink == nil {
+		return
+	}
+	ev.Vault = i.cfg.VaultName
+	sink.Publish(ev)
 }
 
 // currentGeneration reads the commit counter under the lock.
@@ -525,6 +553,57 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 	// Published after the swap, like Build, so a scrape never sees the new counts
 	// against the old index.
 	i.metrics.SetOpenTasks(counts)
+	i.publishChange(stream.Event{Kind: "task", ID: item.ID, Path: item.Path, Item: item})
+}
+
+// RemoveTask removes the task whose Path is path and announces the deletion. It
+// returns the removed row and whether one matched. It is the incremental
+// counterpart of a full rebuild: a deleted or renamed file is one removal, not a
+// re-read of the whole vault.
+func (i *Index) RemoveTask(path string) (TaskItem, bool) {
+	i.mu.Lock()
+	tasks, removed, at := removeByPath(i.tasks, func(t TaskItem) string { return t.Path }, path)
+	if at < 0 {
+		i.mu.Unlock()
+		return TaskItem{}, false
+	}
+	byID := make(map[string]int, len(tasks))
+	sets := newTaskSets()
+	for idx, task := range tasks {
+		registerTask(byID, sets, task, idx)
+	}
+	i.generation++
+	i.tasks = tasks
+	i.taskByID = byID
+	i.taskSets = sets
+	counts := openTasksByState(tasks)
+	i.mu.Unlock()
+
+	i.metrics.SetOpenTasks(counts)
+	i.publishChange(stream.Event{Kind: "task", ID: removed.ID, Path: removed.Path, Deleted: true})
+	return removed, true
+}
+
+// removeByPath removes the first item whose path equals path, returning the new
+// slice, the removed item and its index (-1 when nothing matched). The task, goal
+// and topic removals share it rather than carrying three copies that drift.
+func removeByPath[T any](items []T, pathOf func(T) string, path string) ([]T, T, int) {
+	at := -1
+	for idx, item := range items {
+		if pathOf(item) == path {
+			at = idx
+			break
+		}
+	}
+	if at < 0 {
+		var zero T
+		return items, zero, -1
+	}
+	removed := items[at]
+	out := make([]T, 0, len(items)-1)
+	out = append(out, items[:at]...)
+	out = append(out, items[at+1:]...)
+	return out, removed, at
 }
 
 // taskItem converts one page into a TaskItem. openQuestions is the page body's
@@ -798,7 +877,6 @@ func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
 		rejected = domain.GoalStatus(item.Status).Validate(ctx) != nil
 	}
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	goals := make([]GoalItem, 0, len(i.goals)+1)
 	replaced := false
 	for _, existing := range i.goals {
@@ -842,6 +920,34 @@ func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
 	i.goals = goals
 	i.goalByID = byID
 	i.invalidGoals = invalid
+	i.mu.Unlock()
+
+	// A rejected page is excluded from the index, so announcing it would tell a
+	// consumer to render a row the index does not hold.
+	if !rejected {
+		i.publishChange(stream.Event{Kind: "goal", ID: item.ID, Path: item.Path, Item: item})
+	}
+}
+
+// RemoveGoal removes the goal whose Path is path and announces the deletion.
+func (i *Index) RemoveGoal(path string) (GoalItem, bool) {
+	i.mu.Lock()
+	goals, removed, at := removeByPath(i.goals, func(g GoalItem) string { return g.Path }, path)
+	if at < 0 {
+		i.mu.Unlock()
+		return GoalItem{}, false
+	}
+	byID := make(map[string]int, len(goals)*3)
+	for idx, goal := range goals {
+		registerGoalKeys(byID, goal, idx)
+	}
+	i.generation++
+	i.goals = goals
+	i.goalByID = byID
+	i.mu.Unlock()
+
+	i.publishChange(stream.Event{Kind: "goal", ID: removed.ID, Path: removed.Path, Deleted: true})
+	return removed, true
 }
 
 // UpsertTopic applies one edited topic page in place, replacing the entry at the
@@ -849,7 +955,6 @@ func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
 func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {
 	item := i.topicItem(page)
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	topics := make([]TopicItem, 0, len(i.topics)+1)
 	replaced := false
 	for _, existing := range i.topics {
@@ -870,6 +975,30 @@ func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {
 	i.generation++
 	i.topics = topics
 	i.topicByID = byID
+	i.mu.Unlock()
+
+	i.publishChange(stream.Event{Kind: "topic", ID: item.ID, Path: item.Path, Item: item})
+}
+
+// RemoveTopic removes the topic whose Path is path and announces the deletion.
+func (i *Index) RemoveTopic(path string) (TopicItem, bool) {
+	i.mu.Lock()
+	topics, removed, at := removeByPath(i.topics, func(t TopicItem) string { return t.Path }, path)
+	if at < 0 {
+		i.mu.Unlock()
+		return TopicItem{}, false
+	}
+	byID := make(map[string]int, len(topics)*3)
+	for idx, topic := range topics {
+		registerTopicKeys(byID, topic, idx)
+	}
+	i.generation++
+	i.topics = topics
+	i.topicByID = byID
+	i.mu.Unlock()
+
+	i.publishChange(stream.Event{Kind: "topic", ID: removed.ID, Path: removed.Path, Deleted: true})
+	return removed, true
 }
 
 // QueryTasks returns the tasks matching filter, the current warning count and

@@ -25,6 +25,7 @@ import (
 	vaultapi "github.com/bborbe/vault-api/pkg"
 	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/publisher"
+	"github.com/bborbe/vault-api/pkg/stream"
 )
 
 // NewHandler builds the service router. When gatewaySecret is non-empty every
@@ -50,6 +51,7 @@ func NewHandler(
 	taskPublisher publisher.TaskPublisher,
 	refs gitrest.RefClient,
 	links *vaultapi.LinkRegistry,
+	changes ...*stream.Hub,
 ) http.Handler {
 	deps := writeDeps{
 		index:         index,
@@ -108,6 +110,13 @@ func NewHandler(
 
 	registerClaimRoutes(api, ClaimDeps{Refs: refs, Clock: clock}, index)
 	registerPageRoutes(api, PageDeps{Links: links})
+
+	// The stream is optional so a test or a read-only deployment keeps the read
+	// surface without a change hub behind it.
+	if len(changes) > 0 && changes[0] != nil {
+		api.Path("/events").Methods(http.MethodGet).HandlerFunc(handleEvents(changes[0]))
+		api.Path("/events/seq").Methods(http.MethodGet).HandlerFunc(handleEventSeq(changes[0]))
+	}
 
 	return router
 }

@@ -92,10 +92,10 @@ func WatchRefresh(
 				glog.Warningf("file watcher stopped, relying on periodic resync: %v", err)
 			}
 		case ev := <-changed:
-			// A task edit is applied to the one page, not the whole tree: a full
-			// rebuild over a 13k-page vault takes ~16s, which would blow the
-			// freshness budget. Anything else (a delete, or a goal/topic edit with no
-			// incremental path) falls through to a coalesced full rebuild.
+			// A task edit or a delete is applied to the one page, not the whole tree:
+			// a full rebuild over a 13k-page vault takes ~16s, which would blow the
+			// freshness budget. A rename arrives as a delete of the old path followed
+			// by a create of the new one, so it is two one-page operations too.
 			if applyOneEvent(ctx, index, store, ev) {
 				index.Verify()
 				continue
@@ -144,7 +144,7 @@ func applyOneEvent(
 	ev ops.WatchEvent,
 ) bool {
 	if ev.Event == "deleted" {
-		return false
+		return removeOneEvent(index, ev)
 	}
 	var dir string
 	switch ev.Type {
@@ -176,6 +176,24 @@ func applyOneEvent(
 		index.UpsertTopic(ctx, page)
 	default:
 		index.UpsertTask(ctx, page)
+	}
+	return true
+}
+
+// removeOneEvent removes the page a delete event names from the index and
+// returns true when it was handled incrementally. A rename reaches the watcher as
+// a delete of the old path plus a create of the new one, so this is what makes a
+// rename one removal and one upsert instead of a full rebuild.
+func removeOneEvent(index *Index, ev ops.WatchEvent) bool {
+	switch ev.Type {
+	case "task":
+		index.RemoveTask(ev.Path)
+	case "goal":
+		index.RemoveGoal(ev.Path)
+	case "topic":
+		index.RemoveTopic(ev.Path)
+	default:
+		return false
 	}
 	return true
 }

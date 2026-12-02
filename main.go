@@ -25,6 +25,7 @@ import (
 	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/handler"
 	"github.com/bborbe/vault-api/pkg/publisher"
+	"github.com/bborbe/vault-api/pkg/stream"
 )
 
 // publisherRetryInterval spaces attempts to build the change-event producer while
@@ -195,8 +196,11 @@ func (a *application) refreshLinks(links *vaultapi.LinkRegistry) run.Func {
 	}
 }
 
-// attachedRefresh keeps one attached vault's index current, and publishes no
-// change events: events stay with the primary.
+// attachedRefresh keeps one attached vault's index current. In -watch mode it
+// stat-diffs the page directories (attachedWatch); otherwise it checks the git
+// HEAD on the refresh interval (attachedPoll). Either path publishes to the local
+// change stream, so a change in an attached vault reaches the browser as a row
+// patch.
 //
 // ⚠️ It never uses the filesystem watch, even in -watch mode. On macOS the watch
 // holds one descriptor per watched file, so watching every configured vault
@@ -216,6 +220,51 @@ func (a *application) refreshLinks(links *vaultapi.LinkRegistry) run.Func {
 // interval forever. /readiness keeps naming it for as long as it stays down, and
 // recovery is logged once so the outage has a visible end.
 func (a *application) attachedRefresh(extra attachedVault) run.Func {
+	if a.Watch {
+		return a.attachedWatch(extra)
+	}
+	return a.attachedPoll(extra)
+}
+
+// attachedWatchInterval is how often an attached vault's page directories are
+// stat-diffed in watch mode. It is short enough to meet the five-second freshness
+// budget and long enough that the walk is a small share of a core.
+const attachedWatchInterval = 2 * time.Second
+
+// attachedWatch keeps an attached vault current with a stat-diff poll rather than
+// the filesystem watch: the watch holds one descriptor per watched file, so a
+// 31k-page vault cannot use it. Each tick reads only the pages whose size or
+// modification time moved, so a change costs one file read, not an index rebuild.
+func (a *application) attachedWatch(extra attachedVault) run.Func {
+	return func(ctx context.Context) error {
+		stamps := vaultapi.ScanPageStamps(extra.cfg)
+		ticker := time.NewTicker(attachedWatchInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				next := vaultapi.ScanPageStamps(extra.cfg)
+				changed, removed := vaultapi.DiffPageStamps(stamps, next)
+				if len(changed) > 0 || len(removed) > 0 {
+					vaultapi.ApplyPageStamps(
+						ctx,
+						extra.index,
+						extra.store,
+						extra.cfg,
+						changed,
+						removed,
+					)
+				}
+				extra.index.Verify()
+				stamps = next
+			}
+		}
+	}
+}
+
+func (a *application) attachedPoll(extra attachedVault) run.Func {
 	return func(ctx context.Context) error {
 		ticker := time.NewTicker(a.RefreshInterval.Duration())
 		defer ticker.Stop()
@@ -301,16 +350,14 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 		TopicsDir:  a.TopicsDir,
 		StaleAfter: a.StaleAfter.Duration(),
 	}, metrics)
+	changes := newChangeHub(index)
 	if err := index.Build(ctx, store); err != nil {
 		glog.Warningf("initial index build failed: %v", err)
 	}
 
-	attached, err := a.attachedVaults(ctx)
+	attached, err := a.attachVaults(ctx, index, changes)
 	if err != nil {
-		return errors.Wrap(ctx, err, "attach vaults")
-	}
-	for _, extra := range attached {
-		index.Attach(extra.index)
+		return err
 	}
 
 	// The page and backlink surface reads its own index, because the task index
@@ -391,13 +438,41 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 		a.refreshLinks(links),
 		libhttp.NewServer(a.Listen, handler.NewHandler(
 			ctx, index, store, a.GatewaySecret, a.VaultPath, a.TasksDir, a.eventVaultName(), writer,
-			libtime.NewCurrentDateTime(), taskPublisher, refs, links,
+			libtime.NewCurrentDateTime(), taskPublisher, refs, links, changes,
 		)),
 	}
 	for _, extra := range attached {
 		runners = append(runners, a.attachedRefresh(extra))
 	}
 	return run.CancelOnFirstFinish(ctx, runners...)
+}
+
+// attachVaults builds the secondary indexes and attaches them to the primary,
+// installing the local change stream on each so a change in an attached vault
+// reaches the browser as a row patch too.
+func (a *application) attachVaults(
+	ctx context.Context,
+	index *vaultapi.Index,
+	changes *stream.Hub,
+) ([]attachedVault, error) {
+	attached, err := a.attachedVaults(ctx)
+	if err != nil {
+		return nil, errors.Wrap(ctx, err, "attach vaults")
+	}
+	for _, extra := range attached {
+		index.Attach(extra.index)
+		extra.index.SetChangeSink(changes)
+	}
+	return attached, nil
+}
+
+// newChangeHub installs the local change stream on the primary index. The stream
+// is the broker-free counterpart of the Kafka publisher: one row per frame, with a
+// sequence number a browser resumes from.
+func newChangeHub(index *vaultapi.Index) *stream.Hub {
+	hub := stream.NewHub(4096)
+	index.SetChangeSink(hub)
+	return hub
 }
 
 // publishTaskEvents builds the change-event producer off the startup path and
