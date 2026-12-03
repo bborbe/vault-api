@@ -905,7 +905,7 @@ func (i *Index) buildGoals(
 				continue
 			}
 		}
-		item := i.goalItem(page, i.cfg.VaultPath)
+		item := i.goalItem(page, root)
 		idx := len(goals)
 		goals = append(goals, item)
 		registerGoalKeys(byID, item, idx)

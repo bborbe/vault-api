@@ -122,6 +122,7 @@ var _ = Describe("Index", func() {
 			"phase: execution",
 			"task_identifier: 11111111-1111-1111-1111-111111111111",
 		))
+		writeFile(goalsDir, "Some Goal", "---\nstatus: in_progress\n---\nbody\n")
 		initAndCommit(vaultPath, "seed")
 		Expect(vaultapi.ResolveHead(vaultPath)).NotTo(BeEmpty())
 
@@ -137,6 +138,12 @@ var _ = Describe("Index", func() {
 		open, _, _ := index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
 		Expect(open).To(HaveLen(1))
 		Expect(open[0].Title).To(Equal("Alpha"))
+		// A goal read from the export must still be relativized against the export
+		// root: against the live vault path the Rel fails and Path becomes an
+		// absolute temp path, which then stops matching on upsert and delete.
+		goals, _, _ := index.QueryGoals()
+		Expect(goals).To(HaveLen(1))
+		Expect(goals[0].Path).To(Equal("24 Goals/Some Goal.md"))
 	})
 
 	It("abandons a build whose page set changes without HEAD moving", func() {
