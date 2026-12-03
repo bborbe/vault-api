@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/bborbe/vault-api/pkg/handler"
 	"github.com/bborbe/vault-api/pkg/publisher"
 	"github.com/bborbe/vault-api/pkg/stream"
+	"github.com/bborbe/vault-api/pkg/version"
 )
 
 // publisherRetryInterval spaces attempts to build the change-event producer while
@@ -43,8 +45,26 @@ const publisherRetryInterval = 30 * time.Second
 const attachedFullRebuildInterval = 10 * time.Minute
 
 func main() {
+	if versionRequested() {
+		fmt.Fprintf(os.Stdout, "vault-api %s\n", version.Version)
+		return
+	}
 	app := &application{}
 	os.Exit(service.Main(context.Background(), app, &app.SentryDSN, &app.SentryProxy))
+}
+
+// versionRequested reports whether the process was started with --version or
+// -version. It is answered here, before service.Main, because that entry parses
+// its arguments with the standard flag package and exits 4 on an undeclared
+// flag. -v is deliberately not accepted: glog owns it as the verbosity flag.
+func versionRequested() bool {
+	for _, arg := range os.Args[1:] {
+		switch arg {
+		case "--version", "-version":
+			return true
+		}
+	}
+	return false
 }
 
 type application struct {
