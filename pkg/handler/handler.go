@@ -217,15 +217,26 @@ func handleListTasks(
 		// on disk now rather than whatever an earlier build published. The cached set
 		// can be wrong while its head reads current, and only a read of the tree
 		// settles it. A rebuild that cannot reach a stable HEAD answers 503, and the
-		// caller keeps its last good reading instead of publishing a stale one.
+		// caller keeps its last good reading instead of publishing a stale one. The
+		// rebuild and the query run under one lock, so a refresh-loop build cannot
+		// swap a different set in between them.
 		if query.Get("fresh") == "1" {
-			if err := index.RebuildFresh(r.Context(), store); err != nil {
+			items, warnings, age, err := index.RebuildFreshQuery(r.Context(), store, filter)
+			if err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 					"error":  "index_not_fresh",
 					"reason": err.Error(),
 				})
 				return
 			}
+			writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TaskItem]{
+				Items:           items,
+				Total:           len(items),
+				Warnings:        warnings,
+				IndexAgeSeconds: age,
+				Vaults:          index.IndexedVaults(),
+			})
+			return
 		}
 		items, warnings, age := index.QueryTasks(filter)
 		writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TaskItem]{

@@ -11,6 +11,11 @@ import (
 	"github.com/bborbe/vault-cli/pkg/storage"
 )
 
+// maxFreshAttempts bounds the rebuild retries: a tree under constant commit
+// cannot spin a query forever, and the caller then gets an error rather than a
+// stale set.
+const maxFreshAttempts = 6
+
 // RebuildFresh rebuilds the index from the live working tree and returns only
 // after a build published against a HEAD that is still current. It exists for a
 // caller that must not read a divergent cached set: the cached index can serve
@@ -18,17 +23,49 @@ import (
 // current — a build that read a tree state the working copy no longer holds —
 // and only a read of the tree now reflects what is on disk.
 //
-// A build abandoned because the tree moved during its read leaves the head
-// behind, so the loop retries. The retry is bounded: a tree under constant
-// commit cannot spin a query forever, and the caller then gets an error rather
-// than a stale set.
+// The build lock is held for the whole loop, so no other build can publish a set
+// between this call's publish and its return. A caller that must answer from the
+// set this call published uses RebuildFreshQuery instead, which keeps the lock
+// across the query as well.
 func (i *Index) RebuildFresh(ctx context.Context, store storage.PageStorage) error {
 	i.freshMu.Lock()
 	defer i.freshMu.Unlock()
+	i.buildMu.Lock()
+	defer i.buildMu.Unlock()
+	return i.rebuildFreshLocked(ctx, store)
+}
+
+// RebuildFreshQuery rebuilds from the working tree and runs filter against the
+// set that build published, all under the build lock. Without that, a refresh
+// loop's build could publish a different set between the rebuild and the query
+// and the caller would answer from it while believing it read a fresh one.
+func (i *Index) RebuildFreshQuery(
+	ctx context.Context,
+	store storage.PageStorage,
+	filter TaskFilter,
+) ([]TaskItem, int, int64, error) {
+	i.freshMu.Lock()
+	defer i.freshMu.Unlock()
+	i.buildMu.Lock()
+	defer i.buildMu.Unlock()
+	if err := i.rebuildFreshLocked(ctx, store); err != nil {
+		return nil, 0, 0, err
+	}
+	items, warnings, age := i.QueryTasks(filter)
+	return items, warnings, age, nil
+}
+
+// rebuildFreshLocked retries buildLocked until one of its builds published. The
+// build lock must already be held, so every publish counted here is this call's
+// own: a concurrent build cannot advance the counter and be mistaken for it.
+func (i *Index) rebuildFreshLocked(ctx context.Context, store storage.PageStorage) error {
 	var lastErr error
-	for attempt := 0; attempt < 6; attempt++ {
+	for attempt := 0; attempt < maxFreshAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return errors.Wrap(ctx, err, "rebuild index from the working tree")
+		}
 		before := i.publishCount()
-		if err := i.Build(ctx, store); err != nil {
+		if err := i.buildLocked(ctx, store); err != nil {
 			lastErr = err
 			continue
 		}

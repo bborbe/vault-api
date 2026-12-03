@@ -8,6 +8,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/storage"
@@ -123,7 +125,109 @@ var _ = Describe("RebuildFresh", func() {
 		}
 		Expect(index.RebuildFresh(ctx, always)).NotTo(Succeed())
 	})
+
+	It("does not let a racing build publish between the rebuild and the query", func() {
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		writeFile(tasksDir, "Bravo", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 22222222-2222-2222-2222-222222222222",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// A build that read the tree before Alpha's flip: it will publish Alpha as
+		// in_progress under a current HEAD, which is the divergent-but-current set.
+		staleAlpha, err := store.ReadPage(ctx, vaultPath, "25 Tasks", "Alpha")
+		Expect(err).To(BeNil())
+
+		// Flip Alpha to completed on disk while that build is held mid-read.
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: completed",
+			"phase: done",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+
+		blocker := &blockingStorage{
+			PageStorage: store,
+			entered:     make(chan struct{}),
+			release:     make(chan struct{}),
+			stale:       map[string]*domain.Page{"Alpha": staleAlpha},
+		}
+		buildDone := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			defer close(buildDone)
+			Expect(index.Build(ctx, blocker)).To(Succeed())
+		}()
+		<-blocker.entered
+
+		// The fresh query must wait for the build lock, so it cannot be answered while
+		// the racing build still holds it. Without that lock it would read the tree,
+		// publish, and then have the racing build publish its stale set over the top.
+		type result struct {
+			items []vaultapi.TaskItem
+		}
+		fresh := make(chan result, 1)
+		go func() {
+			defer GinkgoRecover()
+			items, _, _, err := index.RebuildFreshQuery(
+				ctx,
+				store,
+				vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
+			)
+			Expect(err).To(BeNil())
+			fresh <- result{items: items}
+		}()
+		Consistently(fresh, 200*time.Millisecond).ShouldNot(Receive())
+
+		// Release the racing build: it publishes its stale set, then the fresh query
+		// runs and answers from the tree it read under the same lock.
+		close(blocker.release)
+		<-buildDone
+		var got result
+		Eventually(fresh, 5*time.Second).Should(Receive(&got))
+
+		// Only Bravo is in_progress on disk; Alpha was flipped to completed.
+		titles := make([]string, 0, len(got.items))
+		for _, item := range got.items {
+			titles = append(titles, item.Title)
+		}
+		Expect(titles).To(ConsistOf("Bravo"))
+	})
 })
+
+// blockingStorage holds a build mid-read so a test can drive another caller
+// against the same index. It serves a stale copy of the named page, so a build
+// that was released after a file changed publishes the set it read earlier — the
+// divergent-but-head-current set a racing build can swap in.
+type blockingStorage struct {
+	storage.PageStorage
+	entered chan struct{}
+	release chan struct{}
+	stale   map[string]*domain.Page
+	once    sync.Once
+}
+
+func (s *blockingStorage) ReadPage(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+	name string,
+) (*domain.Page, error) {
+	page, ok := s.stale[name]
+	if !ok {
+		return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
+	}
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return page, nil
+}
 
 // writeDuringBuildStorage simulates a write landing while the index reads the
 // tree: on a page read it upserts a DIFFERENT page, which bumps the index
