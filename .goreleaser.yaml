@@ -1,0 +1,66 @@
+version: 2
+
+project_name: vault-api
+
+builds:
+  - id: vault-api
+    binary: vault-api
+    main: .
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/bborbe/vault-api/pkg/version.Version={{ .Tag }}
+
+archives:
+  - id: vault-api
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+release:
+  github:
+    owner: bborbe
+    name: vault-api
+
+  # `mode` governs the release NOTES only — it has nothing to do with artifacts.
+  # The workflow is triggered by `release: published`, so the Release already
+  # exists with notes taken from CHANGELOG.md. Keep them: `append` would stack
+  # goreleaser's generated commit list underneath on every run.
+  mode: keep-existing
+
+  # Retry safety. Assets are uploaded before the cask step, so a run that fails
+  # at the cask leaves them behind and the next attempt dies with
+  # `422 Validation Failed [Code:already_exists]`. This makes goreleaser delete
+  # and re-upload on 422 instead. THIS is the artifact-level setting; `mode` is not.
+  replace_existing_artifacts: true
+
+homebrew_casks:
+  - name: vault-api
+    description: "HTTP API over an Obsidian vault"
+    homepage: "https://github.com/bborbe/vault-api"
+    repository:
+      owner: bborbe
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    commit_author:
+      name: goreleaser-bot
+      email: goreleaser@benjamin-borbe.de
+    # The binary is unsigned; strip the download quarantine so it runs without a
+    # Gatekeeper "unidentified developer" prompt on first use.
+    # `install_steps` is the current form — the older `install:` key is deprecated
+    # and makes `goreleaser check` exit 1.
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/vault-api"], must_succeed: false
+          end

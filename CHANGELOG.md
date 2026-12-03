@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`vault-api` ships darwin/linux binary archives and a Homebrew cask.** A GoReleaser config builds `darwin`/`linux` on `amd64`/`arm64`, injects the tag into `pkg/version.Version`, and publishes a `vault-api` cask to `bborbe/homebrew-tap`, so the tool installs with `brew install --cask bborbe/tap/vault-api` and upgrades with `brew upgrade` instead of a hand-copied binary. The workflow triggers on `release: published`, not tag push, so every auto-tagged merge does not publish a cask.
+- feat: **`vault-api --version` reports the build version.** A `pkg/version` package holds `Version`, injected by the release build's ldflags, and `main` answers `--version` / `-version` before `service.Main` — whose flag parser exits 4 on an undeclared flag, so the check cannot live there. `-v` stays glog's verbosity flag. This is what the Homebrew cask's install probe reads the released tag from.
+
 ## v0.46.4
 
 - refactor: **`buildLocked` and `captureTreeState` fall under the golangci-lint funlen and gocognit limits with no behaviour change, restoring `make precommit` to green on master.** `buildLocked` (56 statements > 50) is split into `snapshotBeforeReads`, `readPages`, `pageSetStable` and `publishIfUnmoved`, and `captureTreeState` (cognitive complexity 22 > 20) moves its walk callback into `treeState.record`. Both were flagged on `01d377e` (v0.46.2) and were pre-existing on the released commit. The refactor adds no `//nolint` directive and changes no `.golangci.yml`; the lock/unlock ordering, the abandon conditions and the log messages are unchanged. Tests: `pkg/index_test.go` and `pkg/pagewatch_test.go` cover both paths through `Index.Build`.
