@@ -126,6 +126,36 @@ var _ = Describe("RebuildFresh", func() {
 		Expect(index.RebuildFresh(ctx, always)).NotTo(Succeed())
 	})
 
+	It("stops retrying when the context is cancelled mid-rebuild", func() {
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		writeFile(tasksDir, "Bravo", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 22222222-2222-2222-2222-222222222222",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// The storage bumps the generation (so the first build is abandoned, not
+		// published) and cancels the context on its first read. The retry loop must
+		// then stop on the cancellation rather than exhausting all attempts — the
+		// error must name the cancellation, not the retry-exhaustion message.
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancelling := &cancelDuringBuildStorage{
+			PageStorage: store,
+			index:       index,
+			vaultPath:   vaultPath,
+			pagesDir:    "25 Tasks",
+			cancel:      cancel,
+		}
+		err := index.RebuildFresh(cancelCtx, cancelling)
+		Expect(err).NotTo(BeNil())
+		Expect(err.Error()).To(ContainSubstring("context canceled"))
+	})
+
 	It("does not let a racing build publish between the rebuild and the query", func() {
 		writeFile(tasksDir, "Alpha", taskFrontmatter(
 			"status: in_progress",
@@ -257,5 +287,33 @@ func (s *writeDuringBuildStorage) ReadPage(
 			s.index.UpsertTask(ctx, page)
 		}
 	}
+	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
+}
+
+// cancelDuringBuildStorage simulates a cancellation landing while the index reads
+// the tree: on its first read it upserts a DIFFERENT page (bumping the generation
+// so the in-flight build is abandoned rather than published) and then cancels the
+// context. The retry loop must stop on that cancellation, not exhaust its attempts.
+type cancelDuringBuildStorage struct {
+	storage.PageStorage
+	index     *vaultapi.Index
+	vaultPath string
+	pagesDir  string
+	cancel    context.CancelFunc
+	once      sync.Once
+}
+
+func (s *cancelDuringBuildStorage) ReadPage(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+	name string,
+) (*domain.Page, error) {
+	s.once.Do(func() {
+		if page, err := s.PageStorage.ReadPage(ctx, s.vaultPath, s.pagesDir, "Bravo"); err == nil {
+			s.index.UpsertTask(ctx, page)
+		}
+		s.cancel()
+	})
 	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
 }

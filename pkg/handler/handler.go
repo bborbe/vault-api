@@ -19,6 +19,7 @@ import (
 	liblog "github.com/bborbe/log"
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/golang/glog"
 	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -212,7 +213,7 @@ func handleListTasks(
 		if !ok {
 			return
 		}
-		// fresh=1 rebuilds from the working tree before answering, so a caller that
+		// fresh rebuilds from the working tree before answering, so a caller that
 		// cannot tolerate a divergent cached set (the ownership metric) reads what is
 		// on disk now rather than whatever an earlier build published. The cached set
 		// can be wrong while its head reads current, and only a read of the tree
@@ -220,12 +221,19 @@ func handleListTasks(
 		// caller keeps its last good reading instead of publishing a stale one. The
 		// rebuild and the query run under one lock, so a refresh-loop build cannot
 		// swap a different set in between them.
-		if query.Get("fresh") == "1" {
+		fresh, ok := freshRequested(w, query)
+		if !ok {
+			return
+		}
+		if fresh {
 			items, warnings, age, err := index.RebuildFreshQuery(r.Context(), store, filter)
 			if err != nil {
+				// The error can name internal vault paths, so it is logged here and
+				// never echoed to the client; the body carries only the stable code,
+				// matching the not_found/unauthorized shape.
+				glog.Warningf("fresh task read failed: %v", err)
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-					"error":  "index_not_fresh",
-					"reason": err.Error(),
+					"error": "index_not_fresh",
 				})
 				return
 			}
@@ -572,6 +580,32 @@ func parseBoolFilter(
 			"reason": "expected true or false",
 		})
 		return nil, false
+	}
+}
+
+// freshRequested reads the `fresh` read-modifier. An absent parameter yields
+// false. A truthy spelling (1, true) asks for a rebuild, a falsy one (0, false)
+// does not, and any other value is refused with 400 rather than silently treated
+// as false: serving the cached set for `fresh=true` or `fresh=2` is exactly the
+// stale read the flag exists to prevent, so an unrecognised value must not pass
+// as "no rebuild".
+func freshRequested(w http.ResponseWriter, query url.Values) (bool, bool) {
+	raw, present := query["fresh"]
+	if !present {
+		return false, true
+	}
+	switch strings.ToLower(strings.TrimSpace(raw[0])) {
+	case "1", "true":
+		return true, true
+	case "0", "false":
+		return false, true
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":  "invalid_filter",
+			"filter": "fresh",
+			"reason": "expected 1, true, 0 or false",
+		})
+		return false, false
 	}
 }
 

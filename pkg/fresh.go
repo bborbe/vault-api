@@ -23,29 +23,30 @@ const maxFreshAttempts = 6
 // current — a build that read a tree state the working copy no longer holds —
 // and only a read of the tree now reflects what is on disk.
 //
-// The build lock is held for the whole loop, so no other build can publish a set
-// between this call's publish and its return. A caller that must answer from the
-// set this call published uses RebuildFreshQuery instead, which keeps the lock
-// across the query as well.
+// It serializes with every other build on buildMu, so no refresh-loop build can
+// overlap it or publish a set between this call's publish and its return. It
+// deliberately does NOT reuse a prior publish to save work: a published set can
+// describe a tree state the working copy no longer holds under an unchanged HEAD
+// (a plain file write moves content without moving HEAD, and a build that read
+// before the write publishes the old content over it) — the exact divergence
+// fresh=1 exists to refuse. Each fresh rebuild must therefore read the tree
+// itself. A caller that must answer from the set this call published uses
+// RebuildFreshQuery instead, which keeps the lock across the query as well.
 func (i *Index) RebuildFresh(ctx context.Context, store storage.PageStorage) error {
-	i.freshMu.Lock()
-	defer i.freshMu.Unlock()
 	i.buildMu.Lock()
 	defer i.buildMu.Unlock()
 	return i.rebuildFreshLocked(ctx, store)
 }
 
 // RebuildFreshQuery rebuilds from the working tree and runs filter against the
-// set that build published, all under the build lock. Without that, a refresh
-// loop's build could publish a different set between the rebuild and the query
-// and the caller would answer from it while believing it read a fresh one.
+// set that build published, all under the build lock. Without that lock a
+// refresh loop's build could publish a different set between the rebuild and the
+// query and the caller would answer from it while believing it read a fresh one.
 func (i *Index) RebuildFreshQuery(
 	ctx context.Context,
 	store storage.PageStorage,
 	filter TaskFilter,
 ) ([]TaskItem, int, int64, error) {
-	i.freshMu.Lock()
-	defer i.freshMu.Unlock()
 	i.buildMu.Lock()
 	defer i.buildMu.Unlock()
 	if err := i.rebuildFreshLocked(ctx, store); err != nil {

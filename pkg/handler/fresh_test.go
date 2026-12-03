@@ -100,5 +100,12 @@ var _ = Describe("Task list fresh rebuild", func() {
 		// fresh=1 rebuilds from the tree and reports the truth.
 		Expect(titles(call("/api/v1/tasks?status=in_progress&fresh=1"))).To(BeEmpty())
 		Expect(titles(call("/api/v1/tasks?status=completed&fresh=1"))).To(ConsistOf("Alpha"))
+
+		// A truthy spelling is honoured, not silently treated as a cached read.
+		Expect(titles(call("/api/v1/tasks?status=completed&fresh=true"))).To(ConsistOf("Alpha"))
+		// An unrecognised value is refused rather than silently serving the cache:
+		// a caller asking for fresh=2 must not receive a stale 200.
+		bad := call("/api/v1/tasks?status=completed&fresh=2")
+		Expect(bad.Code).To(Equal(http.StatusBadRequest))
 	})
 })

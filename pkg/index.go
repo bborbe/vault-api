@@ -131,9 +131,6 @@ type Index struct {
 	// for a fresh one. One lock held across each build's read and swap makes "the
 	// set this call published" well-defined.
 	buildMu sync.Mutex
-	// freshMu serializes RebuildFresh so concurrent fresh queries share one
-	// rebuild instead of each paying for a full read of the vault.
-	freshMu sync.Mutex
 	// attached are secondary vaults whose rows the list queries merge with this
 	// index's own. They are read-only from this index's point of view: lookups by
 	// id, writes and change events stay with this (the primary) vault.
