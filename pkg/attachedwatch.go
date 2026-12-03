@@ -15,10 +15,10 @@ import (
 	"github.com/golang/glog"
 )
 
-// pageStamp is what a stat-diff poll compares per file. Size and modification
+// PageStamp is what a stat-diff poll compares per file. Size and modification
 // time together catch a write that keeps the same length, which a size-only diff
 // would miss.
-type pageStamp struct {
+type PageStamp struct {
 	ModTime time.Time
 	Size    int64
 }
@@ -26,31 +26,40 @@ type pageStamp struct {
 // ScanPageStamps lists every page file in the three domain directories and
 // returns its path and stamp. It stats but never reads, so a tick over a vault
 // with tens of thousands of pages costs a directory walk rather than an index
-// build. A directory that cannot be read contributes nothing: Build reports that
-// failure itself.
-func ScanPageStamps(ctx context.Context, cfg Config) map[string]pageStamp {
-	stamps := make(map[string]pageStamp)
+// build.
+//
+// A directory that cannot be read is an error, never an empty result: diffing a
+// partial scan against the previous stamps would report every page in that
+// directory as deleted and drop the whole folder from the index. A missing
+// directory is not an error — a vault may legitimately have no topics folder.
+func ScanPageStamps(ctx context.Context, cfg Config) (map[string]PageStamp, error) {
+	stamps := make(map[string]PageStamp)
 	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
-		scanPageDir(ctx, cfg.VaultPath, dir, stamps)
+		if err := scanPageDir(ctx, cfg.VaultPath, dir, stamps); err != nil {
+			return nil, err
+		}
 	}
-	return stamps
+	return stamps, nil
 }
 
 // scanPageDir records one directory's page stamps. A full-vault walk can take
 // seconds, so the context is checked periodically rather than once per file.
-func scanPageDir(ctx context.Context, vaultPath, dir string, stamps map[string]pageStamp) {
+func scanPageDir(ctx context.Context, vaultPath, dir string, stamps map[string]PageStamp) error {
 	if dir == "" {
-		return
+		return nil
 	}
 	entries, err := os.ReadDir(filepath.Join(vaultPath, dir))
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 	for n, entry := range entries {
 		if n%1024 == 0 {
 			select {
 			case <-ctx.Done():
-				return
+				return ctx.Err()
 			default:
 			}
 		}
@@ -61,16 +70,17 @@ func scanPageDir(ctx context.Context, vaultPath, dir string, stamps map[string]p
 		if err != nil {
 			continue
 		}
-		stamps[filepath.Join(dir, entry.Name())] = pageStamp{
+		stamps[filepath.Join(dir, entry.Name())] = PageStamp{
 			ModTime: info.ModTime(),
 			Size:    info.Size(),
 		}
 	}
+	return nil
 }
 
 // DiffPageStamps returns the paths created or changed between old and next, and
 // the paths removed. The order is unspecified.
-func DiffPageStamps(old, next map[string]pageStamp) (changed, removed []string) {
+func DiffPageStamps(old, next map[string]PageStamp) (changed, removed []string) {
 	for path, stamp := range next {
 		prev, present := old[path]
 		if !present || !prev.ModTime.Equal(stamp.ModTime) || prev.Size != stamp.Size {

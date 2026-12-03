@@ -237,7 +237,26 @@ const attachedWatchInterval = 2 * time.Second
 // modification time moved, so a change costs one file read, not an index rebuild.
 func (a *application) attachedWatch(extra attachedVault) run.Func {
 	return func(ctx context.Context) error {
-		stamps := vaultapi.ScanPageStamps(ctx, extra.cfg)
+		// A failed startup build leaves the index unbuilt; the poll path retries it
+		// on its next tick, so the watch path must too.
+		if !extra.index.Built() {
+			if err := extra.index.Build(ctx, extra.store); err != nil {
+				glog.Warningf(
+					"attached watch: initial build for %s failed: %v",
+					extra.cfg.VaultName,
+					err,
+				)
+			}
+		}
+		stamps, err := vaultapi.ScanPageStamps(ctx, extra.cfg)
+		if err != nil {
+			glog.Warningf(
+				"attached watch: initial scan for %s failed: %v",
+				extra.cfg.VaultName,
+				err,
+			)
+			stamps = map[string]vaultapi.PageStamp{}
+		}
 		ticker := time.NewTicker(attachedWatchInterval)
 		defer ticker.Stop()
 		for {
@@ -245,7 +264,17 @@ func (a *application) attachedWatch(extra attachedVault) run.Func {
 			case <-ctx.Done():
 				return nil
 			case <-ticker.C:
-				next := vaultapi.ScanPageStamps(ctx, extra.cfg)
+				next, scanErr := vaultapi.ScanPageStamps(ctx, extra.cfg)
+				if scanErr != nil {
+					// A partial scan diffed against the previous stamps would read as
+					// a mass deletion, dropping the whole folder from the index.
+					glog.Warningf(
+						"attached watch: scan for %s failed, skipping tick: %v",
+						extra.cfg.VaultName,
+						scanErr,
+					)
+					continue
+				}
 				changed, removed := vaultapi.DiffPageStamps(stamps, next)
 				if len(changed) > 0 || len(removed) > 0 {
 					failed := vaultapi.ApplyPageStamps(
@@ -256,10 +285,15 @@ func (a *application) attachedWatch(extra attachedVault) run.Func {
 						changed,
 						removed,
 					)
-					// A failed read keeps its previous stamp so the next tick
-					// retries it; advancing past it would drop the page.
+					// Restore the previous stamp for a failed read, so the next tick
+					// sees it as changed and retries it; advancing past it would drop
+					// the page.
 					for _, path := range failed {
-						delete(next, path)
+						if prev, present := stamps[path]; present {
+							next[path] = prev
+						} else {
+							delete(next, path)
+						}
 					}
 				}
 				extra.index.Verify()
