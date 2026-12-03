@@ -170,11 +170,47 @@ var _ = Describe("Attached page watch", func() {
 		})).To(BeFalse())
 	})
 
+	It("applies a rename as a delete of the old path before a create of the new", func() {
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		writeFile(filepath.Join(root, "tasks"), "Old Name", taskFrontmatter(
+			"title: Old Name",
+			"status: next",
+			"phase: todo",
+			"task_identifier: rename-1",
+		))
+		Expect(pollOnce(&state)).To(Equal(1))
+
+		_, ch, cancel, _ := hub.Subscribe(hub.CurrentSeq())
+		defer cancel()
+
+		// "New Name" sorts before "Old Name", so a path-only sort would apply the
+		// create first; the delete must still come first or the board (which keys
+		// rows by task identifier) erases the new row when the delete lands.
+		Expect(os.Rename(
+			filepath.Join(root, "tasks", "Old Name.md"),
+			filepath.Join(root, "tasks", "New Name.md"),
+		)).To(Succeed())
+		Expect(pollOnce(&state)).To(Equal(2))
+
+		var first, second stream.Event
+		Eventually(ch, time.Second).Should(Receive(&first))
+		Eventually(ch, time.Second).Should(Receive(&second))
+		Expect(first.Deleted).To(BeTrue())
+		Expect(first.Path).To(Equal(filepath.Join("tasks", "Old Name.md")))
+		Expect(second.Deleted).To(BeFalse())
+		Expect(second.Path).To(Equal(filepath.Join("tasks", "New Name.md")))
+	})
+
 	It("upserts and removes a goal page and a topic page", func() {
 		state, err := vaultapi.ScanPageState(cfg)
 		Expect(err).NotTo(HaveOccurred())
 
-		writeFile(filepath.Join(root, "goals"), "A Goal", "---\npage_type: goal\nstatus: in_progress\n---\n\nBody\n")
+		writeFile(
+			filepath.Join(root, "goals"),
+			"A Goal",
+			"---\npage_type: goal\nstatus: in_progress\n---\n\nBody\n",
+		)
 		writeFile(filepath.Join(root, "topics"), "A Topic", "---\npage_type: topic\n---\n\nBody\n")
 		Expect(pollOnce(&state)).To(Equal(2))
 

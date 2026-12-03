@@ -120,7 +120,17 @@ func DiffPageState(prev, next PageState) []PageChange {
 		}
 		changes = append(changes, pageChangeFor(path, true))
 	}
-	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
+	// Deletes before creates, then by path. A rename is a delete of the old path
+	// plus a create of the new one, and both carry the same task identifier: a
+	// consumer that keys rows by that identifier drops the row when it applies the
+	// delete, so a create applied first is then erased by the delete that follows.
+	// Sorting the delete first keeps a rename visible under its new name.
+	sort.Slice(changes, func(i, j int) bool {
+		if changes[i].Deleted != changes[j].Deleted {
+			return changes[i].Deleted
+		}
+		return changes[i].Path < changes[j].Path
+	})
 	return changes
 }
 
@@ -177,6 +187,9 @@ func ApplyPageChange(
 	case "topic":
 		index.UpsertTopic(ctx, page)
 	default:
+		// A rename's create can arrive before its delete; drop the moved-from row
+		// first so a consumer keyed by identifier sees the delete first.
+		index.RemoveTaskMovedFrom(page)
 		index.UpsertTask(ctx, page)
 	}
 	return true
