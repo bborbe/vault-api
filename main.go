@@ -237,33 +237,8 @@ const attachedWatchInterval = 2 * time.Second
 // modification time moved, so a change costs one file read, not an index rebuild.
 func (a *application) attachedWatch(extra attachedVault) run.Func {
 	return func(ctx context.Context) error {
-		// Baseline before the build: a change that lands while the build reads is
-		// then caught by the next diff, instead of being folded into the baseline
-		// and never applied.
-		stamps, err := vaultapi.ScanPageStamps(ctx, extra.cfg)
-		if err != nil {
-			glog.Warningf(
-				"attached watch: initial scan for %s failed: %v",
-				extra.cfg.VaultName,
-				err,
-			)
-			stamps = map[string]vaultapi.PageStamp{}
-		}
-		buildIndex := func() bool {
-			if extra.index.Built() {
-				return true
-			}
-			if err := extra.index.Build(ctx, extra.store); err != nil {
-				glog.Warningf(
-					"attached watch: build for %s failed: %v",
-					extra.cfg.VaultName,
-					err,
-				)
-				return false
-			}
-			return true
-		}
-		buildIndex()
+		stamps := a.attachedWatchBaseline(ctx, extra)
+		a.buildAttachedIndex(ctx, extra)
 		ticker := time.NewTicker(attachedWatchInterval)
 		defer ticker.Stop()
 		for {
@@ -271,49 +246,89 @@ func (a *application) attachedWatch(extra attachedVault) run.Func {
 			case <-ctx.Done():
 				return nil
 			case <-ticker.C:
-				next, scanErr := vaultapi.ScanPageStamps(ctx, extra.cfg)
-				if scanErr != nil {
-					// A partial scan diffed against the previous stamps would read as
-					// a mass deletion, dropping the whole folder from the index.
-					glog.Warningf(
-						"attached watch: scan for %s failed, skipping tick: %v",
-						extra.cfg.VaultName,
-						scanErr,
-					)
-					continue
-				}
-				// Retry a failed build every tick. Keep the previous baseline while
-				// it is unbuilt so the changes since it are applied once the build
-				// succeeds.
-				if !buildIndex() {
-					continue
-				}
-				changed, removed := vaultapi.DiffPageStamps(stamps, next)
-				if len(changed) > 0 || len(removed) > 0 {
-					failed := vaultapi.ApplyPageStamps(
-						ctx,
-						extra.index,
-						extra.store,
-						extra.cfg,
-						changed,
-						removed,
-					)
-					// Restore the previous stamp for a failed read, so the next tick
-					// sees it as changed and retries it; advancing past it would drop
-					// the page.
-					for _, path := range failed {
-						if prev, present := stamps[path]; present {
-							next[path] = prev
-						} else {
-							delete(next, path)
-						}
-					}
-				}
-				extra.index.Verify()
-				stamps = next
+				stamps = a.attachedWatchTick(ctx, extra, stamps)
 			}
 		}
 	}
+}
+
+// attachedWatchBaseline scans the page stamps before the build. A change that
+// lands while the build reads is then caught by the next diff instead of being
+// folded into the baseline and never applied. A failed scan yields an empty
+// baseline, which the next tick re-reads.
+func (a *application) attachedWatchBaseline(
+	ctx context.Context,
+	extra attachedVault,
+) map[string]vaultapi.PageStamp {
+	stamps, err := vaultapi.ScanPageStamps(ctx, extra.cfg)
+	if err != nil {
+		glog.Warningf(
+			"attached watch: initial scan for %s failed: %v",
+			extra.cfg.VaultName,
+			err,
+		)
+		return map[string]vaultapi.PageStamp{}
+	}
+	return stamps
+}
+
+// buildAttachedIndex retries a failed build; the tick calls it until it succeeds.
+func (a *application) buildAttachedIndex(ctx context.Context, extra attachedVault) bool {
+	if extra.index.Built() {
+		return true
+	}
+	if err := extra.index.Build(ctx, extra.store); err != nil {
+		glog.Warningf(
+			"attached watch: build for %s failed: %v",
+			extra.cfg.VaultName,
+			err,
+		)
+		return false
+	}
+	return true
+}
+
+// attachedWatchTick scans once, applies the diff and returns the next baseline.
+// A failed scan returns the previous baseline: diffing a partial scan against it
+// would read as a mass deletion. A failed read keeps its previous stamp so the
+// next tick retries it.
+func (a *application) attachedWatchTick(
+	ctx context.Context,
+	extra attachedVault,
+	stamps map[string]vaultapi.PageStamp,
+) map[string]vaultapi.PageStamp {
+	next, err := vaultapi.ScanPageStamps(ctx, extra.cfg)
+	if err != nil {
+		glog.Warningf(
+			"attached watch: scan for %s failed, skipping tick: %v",
+			extra.cfg.VaultName,
+			err,
+		)
+		return stamps
+	}
+	if !a.buildAttachedIndex(ctx, extra) {
+		return stamps
+	}
+	changed, removed := vaultapi.DiffPageStamps(stamps, next)
+	if len(changed) > 0 || len(removed) > 0 {
+		failed := vaultapi.ApplyPageStamps(
+			ctx,
+			extra.index,
+			extra.store,
+			extra.cfg,
+			changed,
+			removed,
+		)
+		for _, path := range failed {
+			if prev, present := stamps[path]; present {
+				next[path] = prev
+			} else {
+				delete(next, path)
+			}
+		}
+	}
+	extra.index.Verify()
+	return next
 }
 
 func (a *application) attachedPoll(extra attachedVault) run.Func {
