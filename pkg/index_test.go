@@ -88,6 +88,42 @@ var _ = Describe("Index", func() {
 		Expect(byGoal).To(HaveLen(1))
 	})
 
+	It("abandons a build whose reads straddle a commit instead of stamping the newer head", func() {
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		writeHead(vaultPath, "aaaaaaaa")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.Head()).To(Equal("aaaaaaaa"))
+
+		// The tree moves to bbbbbbbb while the next build is reading its pages.
+		// Publishing that build would stamp bbbbbbbb over aaaaaaaa content, and the
+		// HEAD-gated refresh loop would then see head == current and never rebuild.
+		moving := &headMovingStorage{PageStorage: store, vaultPath: vaultPath, newHead: "bbbbbbbb"}
+		Expect(index.Build(ctx, moving)).To(Succeed())
+		Expect(index.Head()).To(Equal("aaaaaaaa"))
+
+		// The head stays behind the tree, so the refresh loop rebuilds and converges.
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.Head()).To(Equal("bbbbbbbb"))
+	})
+
+	It("leaves the index unbuilt when the first build straddles a commit", func() {
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		writeHead(vaultPath, "aaaaaaaa")
+
+		moving := &headMovingStorage{PageStorage: store, vaultPath: vaultPath, newHead: "bbbbbbbb"}
+		Expect(index.Build(ctx, moving)).To(Succeed())
+		Expect(index.Built()).To(BeFalse())
+		Expect(index.Readiness().Ready).To(BeFalse())
+	})
+
 	It("filters by task_type, short_id and updated_since", func() {
 		writeFile(tasksDir, "Alpha", taskFrontmatter(
 			"status: in_progress",
@@ -706,4 +742,43 @@ func writeFetchHead(vaultPath string, fetchedAt time.Time) {
 		),
 	).To(Succeed())
 	Expect(os.Chtimes(path, fetchedAt, fetchedAt)).To(Succeed())
+}
+
+// writeHead gives the test vault a git HEAD that ResolveHead can read, pointing
+// at refs/heads/master and carrying the given short SHA.
+func writeHead(vaultPath, sha string) {
+	gitDir := filepath.Join(vaultPath, ".git")
+	Expect(os.MkdirAll(filepath.Join(gitDir, "refs", "heads"), 0o700)).To(Succeed())
+	Expect(os.WriteFile(
+		filepath.Join(gitDir, "HEAD"),
+		[]byte("ref: refs/heads/master\n"),
+		0o600,
+	)).To(Succeed())
+	Expect(os.WriteFile(
+		filepath.Join(gitDir, "refs", "heads", "master"),
+		[]byte(sha+"\n"),
+		0o600,
+	)).To(Succeed())
+}
+
+// headMovingStorage moves the vault's HEAD during a listing, simulating git-rest
+// checking out a new commit while the index is reading the working tree.
+type headMovingStorage struct {
+	storage.PageStorage
+	vaultPath string
+	newHead   string
+	moved     bool
+}
+
+func (s *headMovingStorage) ReadPage(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+	name string,
+) (*domain.Page, error) {
+	if !s.moved {
+		s.moved = true
+		writeHead(s.vaultPath, s.newHead)
+	}
+	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
 }
