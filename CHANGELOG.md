@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.46.0
 
 - feat: **`GET /api/v1/tasks` accepts `fresh=1`, which rebuilds the index from the working tree before answering, so a reader that cannot tolerate a divergent cached set reads what is on disk now.** The cached index can serve the right number of rows with the wrong membership while its head reads current — `v0.45.0`'s straddle-abandon narrowed this but did not close it: measured 2026-12-03 on `vault-api-personal`, the ownership metric's two reads (30 s apart) both served 533 ids while omitting 9 real `in_progress` tasks, and a fresh build of the same tree at the same moment returned all 9. `fresh=1` forces `Index.RebuildFresh`, which rebuilds (bounded retries) until a build publishes against a HEAD that is still current, then serves that set; a rebuild that cannot reach a stable HEAD answers `503 index_not_fresh` so the caller keeps its last good reading rather than publishing a stale one. Every build (the refresh loop's, the startup one and the fresh one) now runs under one build lock, and the fresh read queries before releasing it, so a build that read the tree earlier cannot publish its set between the fresh rebuild and the query and be served as if it were the fresh one. The flag is a read modifier, not a filter: it is whitelisted past the unknown-filter guard and handled in `handleListTasks`, and it is opt-in so the board's cached reads are unaffected. Tests: `pkg/handler/fresh_test.go` — a file flipped on disk after the initial build is still served stale by the cached path and correctly by `fresh=1`; `pkg/fresh_test.go` — a racing build held mid-read cannot answer the fresh query, which returns the tree it read under the same lock.
 
