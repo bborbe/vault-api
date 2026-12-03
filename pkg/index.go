@@ -254,87 +254,167 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 // the published set stable past the build itself (RebuildFreshQuery) call this
 // so no other build can swap a different set in before they read it.
 func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) error {
-	// Snapshot the generation BEFORE the reads. They run outside the lock and take
-	// seconds over a full vault, so a create can land in between; committing this
-	// build's snapshot would then overwrite that create's upsert with a view of the
-	// tree that predates it, re-opening the 404 the upsert exists to close.
-	generation := i.currentGeneration()
-	// Snapshot the head BEFORE the reads too. The pages come from a live working
-	// tree that git-rest mutates in place, and a checkout landing mid-build leaves
-	// the snapshot holding a mix of two commits' pages. Stamping the post-read head
-	// over that mix publishes a set that belongs to no commit, and the HEAD-gated
-	// refresh loop then sees head == current and never rebuilds it — the failure
-	// measured 2026-12-03, where the index served the right number of in_progress
-	// tasks with the wrong membership for minutes at a time.
-	head := ResolveHead(i.cfg.VaultPath)
-	// Read the COMMITTED tree, not the live working tree. The working tree is what
-	// git-rest mutates in place, and it can be persistently ahead of, behind or
-	// mid-write against the ref: measured 2026-12-03, `vault-api-personal` served a
-	// set that omitted 10 tasks present at its own HEAD (its build reported 42
-	// warnings where the same commit read locally reported 33), and neither a HEAD
-	// guard nor a page-set stability guard can correct a checkout that is simply
-	// stale — both only compare against the working tree they are reading. Exporting
-	// HEAD makes the index a function of the commit alone.
-	root, cleanup := i.buildRootFor(head)
-	if cleanup != nil {
-		defer cleanup()
+	snap, err := i.snapshotBeforeReads()
+	if snap.cleanup != nil {
+		defer snap.cleanup()
 	}
-	// fromExport records that the pages came from an immutable export of `head`
-	// rather than from the live working tree. The two differ in what a HEAD move
-	// during the read means: a mix of two commits (must not publish) versus a set
-	// that is exactly `head` (safe to publish, one tick behind).
-	fromExport := cleanup != nil
-	// Snapshot the page set's identity BEFORE the reads, and compare it after them.
-	// With a committed export this cannot change, but the fallback path (no git, or
-	// an export that failed) still reads the live tree, and there the comparison is
-	// the only content-level guard there is: git-rest's `git merge --ff-only` writes
-	// the files first and moves HEAD afterwards, so a build reading in that window
-	// sees a mix of two commits while HEAD is unchanged at both ends — and a build
-	// that publishes such a mix is one the HEAD check below cannot fault.
-	before, beforeErr := captureTreeState(root, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
-	if beforeErr != nil {
-		// The comparison is the only content-level guard there is; running a build
-		// that cannot be checked would reintroduce exactly the mix it exists to stop.
-		glog.Warningf("index build skipped: cannot capture the page set before reading: %v", beforeErr)
-		i.markUnbuilt()
-		return beforeErr
+	if err != nil {
+		return err
 	}
 	pages := newBuildPageIndex(store)
-	tasks, taskInvalid, taskWarnings, taskByID, sets, err := i.buildTasks(ctx, pages, root)
+	result, err := i.readPages(ctx, pages, snap.root)
 	if err != nil {
-		i.markUnbuilt()
 		return err
 	}
-	goals, goalInvalid, goalWarnings, goalByID, err := i.buildGoals(ctx, pages, root)
-	if err != nil {
-		i.markUnbuilt()
-		return err
-	}
-	topics, topicWarnings, topicByID, err := i.buildTopics(ctx, pages, root)
-	if err != nil {
-		i.markUnbuilt()
-		return err
-	}
-	after, afterErr := captureTreeState(root, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
-	if afterErr != nil {
-		glog.Warningf("index build abandoned: cannot capture the page set after reading: %v", afterErr)
+	if !i.pageSetStable(snap.root, snap.before) {
 		return nil
 	}
-	if !treeStateEqual(before, after) {
-		// A page was written while this build was reading, so its set is a mix of two
-		// states of the tree. Keep the previous index and let the refresh loop (or the
-		// next fresh read) rebuild from a stable tree.
-		glog.Warningf(
-			"index build abandoned: the page set changed while it was reading "+
-				"(%d pages before, %d after); keeping the current index",
-			len(before),
-			len(after),
-		)
+	if !i.publishIfUnmoved(snap, result) {
 		return nil
 	}
 
+	// Published after the swap so a scrape never sees the new counts against
+	// the old index.
+	i.metrics.SetOpenTasks(openTasksByState(result.tasks))
+	return nil
+}
+
+// buildSnapshot is everything a build must compare against after its reads: the
+// index generation, the tree HEAD, the root the pages are read from, the page
+// set's identity, and whether that root is an export of HEAD.
+type buildSnapshot struct {
+	generation uint64
+	head       string
+	root       string
+	before     treeState
+	fromExport bool
+	cleanup    func()
+}
+
+// snapshotBeforeReads captures the build's pre-read state. Everything here is
+// taken BEFORE the reads because the reads run outside the lock and take seconds
+// over a full vault.
+//
+//   - The generation catches a write committed mid-build: committing this build's
+//     snapshot would overwrite that write's upsert with a view of the tree that
+//     predates it, re-opening the 404 the upsert exists to close.
+//   - The head catches a checkout landing mid-build: a snapshot can hold a mix of
+//     two commits' pages, and stamping the post-read head over that mix publishes
+//     a set that belongs to no commit.
+//   - The root is the COMMITTED tree where possible, not the live working tree.
+//     git-rest mutates the working tree in place and it can be persistently ahead
+//     of, behind or mid-write against the ref: measured 2026-12-03,
+//     `vault-api-personal` served a set that omitted 10 tasks present at its own
+//     HEAD, and neither a HEAD guard nor a page-set guard can correct a checkout
+//     that is simply stale. Exporting HEAD makes the index a function of the
+//     commit alone.
+//   - The page set is the only content-level guard on the fallback path (no git,
+//     or an export that failed), where the pages still come from the live tree and
+//     `git merge --ff-only` can move files before it moves HEAD.
+//
+// The returned snapshot is always non-nil, so the caller can defer its cleanup
+// before checking the error.
+func (i *Index) snapshotBeforeReads() (*buildSnapshot, error) {
+	snap := &buildSnapshot{
+		generation: i.currentGeneration(),
+		head:       ResolveHead(i.cfg.VaultPath),
+	}
+	snap.root, snap.cleanup = i.buildRootFor(snap.head)
+	snap.fromExport = snap.cleanup != nil
+	before, err := captureTreeState(snap.root, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
+	if err != nil {
+		// The comparison is the only content-level guard there is; running a build
+		// that cannot be checked would reintroduce exactly the mix it exists to stop.
+		glog.Warningf("index build skipped: cannot capture the page set before reading: %v", err)
+		i.markUnbuilt()
+		return snap, err
+	}
+	snap.before = before
+	return snap, nil
+}
+
+// buildResult is one build's read output, held until publishIfUnmoved swaps it in.
+type buildResult struct {
+	tasks         []TaskItem
+	invalidTasks  map[string]string
+	taskWarnings  int
+	taskByID      map[string]int
+	taskSets      taskSets
+	goals         []GoalItem
+	invalidGoals  map[string]string
+	goalWarnings  int
+	goalByID      map[string]int
+	topics        []TopicItem
+	topicWarnings int
+	topicByID     map[string]int
+}
+
+// readPages reads the task, goal and topic pages under root into one result. A
+// failed read marks the index unbuilt so Readiness reports it while the previous
+// data keeps serving.
+func (i *Index) readPages(
+	ctx context.Context,
+	pages pageindex.PageIndex,
+	root string,
+) (*buildResult, error) {
+	result := &buildResult{}
+	var err error
+	result.tasks, result.invalidTasks, result.taskWarnings, result.taskByID, result.taskSets, err = i.buildTasks(
+		ctx,
+		pages,
+		root,
+	)
+	if err != nil {
+		i.markUnbuilt()
+		return nil, err
+	}
+	result.goals, result.invalidGoals, result.goalWarnings, result.goalByID, err = i.buildGoals(
+		ctx,
+		pages,
+		root,
+	)
+	if err != nil {
+		i.markUnbuilt()
+		return nil, err
+	}
+	result.topics, result.topicWarnings, result.topicByID, err = i.buildTopics(ctx, pages, root)
+	if err != nil {
+		i.markUnbuilt()
+		return nil, err
+	}
+	return result, nil
+}
+
+// pageSetStable reports whether the page set still matches the pre-read capture.
+// A page written while the build was reading means its set is a mix of two states
+// of the tree, so the caller keeps the previous index and lets the refresh loop
+// (or the next fresh read) rebuild from a stable tree.
+func (i *Index) pageSetStable(root string, before treeState) bool {
+	after, err := captureTreeState(root, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
+	if err != nil {
+		glog.Warningf("index build abandoned: cannot capture the page set after reading: %v", err)
+		return false
+	}
+	if treeStateEqual(before, after) {
+		return true
+	}
+	glog.Warningf(
+		"index build abandoned: the page set changed while it was reading "+
+			"(%d pages before, %d after); keeping the current index",
+		len(before),
+		len(after),
+	)
+	return false
+}
+
+// publishIfUnmoved swaps the read results in only if nothing committed and, on a
+// build that read the live tree, the tree did not move while it was reading. It
+// reports whether it published: an abandonment leaves the previous set in place,
+// so Build returns nil for both outcomes and this return value is what separates
+// them.
+func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool {
 	i.mu.Lock()
-	if i.generation != generation {
+	if i.generation != snap.generation {
 		// A write committed while this build was reading. Committing the snapshot
 		// would drop it, so the build is abandoned rather than applied: the index
 		// keeps serving what it had (which includes the write), `head` stays behind
@@ -343,12 +423,12 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 		glog.Warningf(
 			"index build abandoned: a write committed while it was reading; "+
 				"keeping the current index (generation %d -> %d)",
-			generation,
+			snap.generation,
 			i.currentGeneration(),
 		)
-		return nil
+		return false
 	}
-	if current := ResolveHead(i.cfg.VaultPath); current != head {
+	if current := ResolveHead(i.cfg.VaultPath); current != snap.head {
 		// A build that read the live working tree has pages that are a mix of two
 		// commits, so publishing it would stamp the newer head over older content and
 		// the refresh loop would never rebuild. A build that read an EXPORT is not in
@@ -359,48 +439,44 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 		// rebuilds while git-ai-sync committed every ~40 s, so the metric went an hour
 		// stale. Publishing it keeps the index behind the tree for one refresh tick,
 		// which is what the loop is for.
-		if !fromExport {
+		if !snap.fromExport {
 			i.mu.Unlock()
 			glog.Warningf(
 				"index build abandoned: the tree moved while it was reading (%s -> %s); "+
 					"keeping the current index",
-				head,
+				snap.head,
 				current,
 			)
-			return nil
+			return false
 		}
 		glog.Infof(
 			"index build published for %s although the tree moved to %s while it read; "+
 				"the export pins the content to %s and the refresh loop rebuilds on its next tick",
-			head,
+			snap.head,
 			current,
-			head,
+			snap.head,
 		)
 	}
 	i.generation++
 	i.publishes++
-	i.publishedFromExport = fromExport
-	i.tasks = tasks
-	i.taskByID = taskByID
-	i.invalidTasks = taskInvalid
-	i.taskSets = sets
-	i.goals = goals
-	i.goalByID = goalByID
-	i.invalidGoals = goalInvalid
-	i.taskWarnings = taskWarnings
-	i.goalWarnings = goalWarnings
-	i.topics = topics
-	i.topicByID = topicByID
-	i.topicWarnings = topicWarnings
+	i.publishedFromExport = snap.fromExport
+	i.tasks = result.tasks
+	i.invalidTasks = result.invalidTasks
+	i.taskWarnings = result.taskWarnings
+	i.taskByID = result.taskByID
+	i.taskSets = result.taskSets
+	i.goals = result.goals
+	i.invalidGoals = result.invalidGoals
+	i.goalWarnings = result.goalWarnings
+	i.goalByID = result.goalByID
+	i.topics = result.topics
+	i.topicWarnings = result.topicWarnings
+	i.topicByID = result.topicByID
 	i.verifiedAt = time.Now()
-	i.head = head
+	i.head = snap.head
 	i.built = true
 	i.mu.Unlock()
-
-	// Published after the swap so a scrape never sees the new counts against
-	// the old index.
-	i.metrics.SetOpenTasks(openTasksByState(tasks))
-	return nil
+	return true
 }
 
 // markUnbuilt records that the last build failed. It deliberately leaves

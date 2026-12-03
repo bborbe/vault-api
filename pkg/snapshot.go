@@ -32,7 +32,11 @@ func (i *Index) buildRootFor(head string) (string, func()) {
 		// Falling back is correct but must never be silent: a build from the live
 		// tree is the case the stability guard exists to check, and an operator
 		// reading a divergence needs to know which source produced it.
-		glog.Warningf("index build reads the live working tree: cannot export HEAD %s: %v", head, err)
+		glog.Warningf(
+			"index build reads the live working tree: cannot export HEAD %s: %v",
+			head,
+			err,
+		)
 		return i.cfg.VaultPath, nil
 	}
 	return dir, func() {
@@ -56,7 +60,10 @@ func exportCommit(vaultPath, head string, dirs ...string) (string, error) {
 		return "", err
 	}
 	if len(present) == 0 {
-		return "", &exportError{err: os.ErrNotExist, stderr: "none of the page directories exist at " + head}
+		return "", &exportError{
+			err:    os.ErrNotExist,
+			stderr: "none of the page directories exist at " + head,
+		}
 	}
 	args := append([]string{"-C", vaultPath, "archive", "--format=tar", head, "--"}, present...)
 	cmd := exec.Command("git", args...)
@@ -82,7 +89,7 @@ func exportCommit(vaultPath, head string, dirs ...string) (string, error) {
 		if pageDir == "" {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Join(dir, pageDir), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(dir, pageDir), 0o750); err != nil {
 			_ = os.RemoveAll(dir)
 			return "", err
 		}
@@ -131,19 +138,25 @@ func untar(r io.Reader, dir string) error {
 		target := filepath.Join(dir, filepath.Clean("/"+header.Name))
 		if !strings.HasPrefix(target, filepath.Clean(dir)+string(os.PathSeparator)) &&
 			target != filepath.Clean(dir) {
-			return &exportError{err: os.ErrInvalid, stderr: "entry outside the export root: " + header.Name}
+			return &exportError{
+				err:    os.ErrInvalid,
+				stderr: "entry outside the export root: " + header.Name,
+			}
 		}
 		if header.Typeflag != tar.TypeReg {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 			return err
 		}
-		file, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		file, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(file, reader); err != nil {
+		// CopyN, not Copy: tar.Reader already bounds the entry to header.Size, so
+		// the two are equivalent here, and the explicit length keeps the copy
+		// bounded from the reader's own metadata.
+		if _, err := io.CopyN(file, reader, header.Size); err != nil {
 			_ = file.Close()
 			return err
 		}

@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- refactor: **`buildLocked` and `captureTreeState` fall under the golangci-lint funlen and gocognit limits with no behaviour change, restoring `make precommit` to green on master.** `buildLocked` (56 statements > 50) is split into `snapshotBeforeReads`, `readPages`, `pageSetStable` and `publishIfUnmoved`, and `captureTreeState` (cognitive complexity 22 > 20) moves its walk callback into `treeState.record`. Both were flagged on `01d377e` (v0.46.2) and were pre-existing on the released commit. The refactor adds no `//nolint` directive and changes no `.golangci.yml`; the lock/unlock ordering, the abandon conditions and the log messages are unchanged. Tests: `pkg/index_test.go` and `pkg/pagewatch_test.go` cover both paths through `Index.Build`.
+
 ## v0.46.3
 
 - fix: **`fresh=1` answers from an export-backed build even when the tree moved while it read.** Publishing such a build was only half the fix: `RebuildFreshQuery` still required a HEAD that was current at the end of the build, so under git-ai-sync's ~40 s commit cadence every attempt ended stale, the retries exhausted, and the read answered `503 index_not_fresh` — measured 2026-12-03, the 17:15Z `open-pr-ownership` run exited non-zero and left the metric an hour stale. An export is the content of the head it names, so its set is consistent and at most one commit behind; the fresh read now accepts it instead of retrying. Tests: `pkg/fresh_test.go` — a storage that commits on every page read can never end a build on a current HEAD, and the read still answers (verified it fails without the gate).
