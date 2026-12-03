@@ -80,7 +80,7 @@ func NewHandler(
 	if gatewaySecret != "" {
 		api.Use(gatewaySecretMiddleware(gatewaySecret))
 	}
-	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, clock))
+	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, store, clock))
 	api.Path("/assignees").Methods(http.MethodGet).HandlerFunc(handleListAssignees(index))
 	api.Path("/tasks").Methods(http.MethodPost).HandlerFunc(handleCreateTask(deps))
 	api.Path("/tasks/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTaskDocument(deps))
@@ -195,13 +195,37 @@ var taskListFilters = map[string]bool{
 	"updated_since": true,
 	"flag":          true,
 	"due":           true,
+	// fresh=1 rebuilds the index from the working tree before answering. It is a
+	// read modifier, not a filter: it is accepted here so the unknown-filter guard
+	// does not reject it, and handled in handleListTasks rather than TaskFilter.
+	"fresh": true,
 }
 
-func handleListTasks(index *vaultapi.Index, clock libtime.CurrentDateTime) http.HandlerFunc {
+func handleListTasks(
+	index *vaultapi.Index,
+	store storage.PageStorage,
+	clock libtime.CurrentDateTime,
+) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		filter, ok := parseTaskListFilter(w, r.URL.Query(), clock)
+		query := r.URL.Query()
+		filter, ok := parseTaskListFilter(w, query, clock)
 		if !ok {
 			return
+		}
+		// fresh=1 rebuilds from the working tree before answering, so a caller that
+		// cannot tolerate a divergent cached set (the ownership metric) reads what is
+		// on disk now rather than whatever an earlier build published. The cached set
+		// can be wrong while its head reads current, and only a read of the tree
+		// settles it. A rebuild that cannot reach a stable HEAD answers 503, and the
+		// caller keeps its last good reading instead of publishing a stale one.
+		if query.Get("fresh") == "1" {
+			if err := index.RebuildFresh(r.Context(), store); err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+					"error":  "index_not_fresh",
+					"reason": err.Error(),
+				})
+				return
+			}
 		}
 		items, warnings, age := index.QueryTasks(filter)
 		writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TaskItem]{

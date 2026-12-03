@@ -117,6 +117,9 @@ type Index struct {
 	// reading and refuses its own swap if a write committed in between; without it
 	// a slow rebuild would silently undo a create that landed while it was reading.
 	generation uint64
+	// freshMu serializes RebuildFresh so concurrent fresh queries share one
+	// rebuild instead of each paying for a full read of the vault.
+	freshMu sync.Mutex
 	// attached are secondary vaults whose rows the list queries merge with this
 	// index's own. They are read-only from this index's point of view: lookups by
 	// id, writes and change events stay with this (the primary) vault.
