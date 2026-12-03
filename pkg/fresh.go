@@ -27,11 +27,19 @@ func (i *Index) RebuildFresh(ctx context.Context, store storage.PageStorage) err
 	defer i.freshMu.Unlock()
 	var lastErr error
 	for attempt := 0; attempt < 6; attempt++ {
+		before := i.publishCount()
 		if err := i.Build(ctx, store); err != nil {
 			lastErr = err
 			continue
 		}
-		if i.headIsCurrent() {
+		// Build returns nil both when it published and when it abandoned. Only a
+		// published build advances the publish counter, so require that AND a
+		// still-current HEAD: an abandonment (a write committed while it read, or
+		// the tree moved) leaves the previous set in place, and headIsCurrent alone
+		// cannot tell them apart — a generation bump that does not move HEAD leaves
+		// head current over the stale set, which is the divergence fresh=1 exists
+		// to refuse.
+		if i.publishCount() != before && i.headIsCurrent() {
 			return nil
 		}
 	}
@@ -39,6 +47,14 @@ func (i *Index) RebuildFresh(ctx context.Context, store storage.PageStorage) err
 		return errors.Wrap(ctx, lastErr, "rebuild index from the working tree")
 	}
 	return errors.Errorf(ctx, "index did not build against a stable HEAD after retries")
+}
+
+// publishCount reads the count of builds that swapped their set in, under the
+// lock so it is safe to compare across a Build that ran outside it.
+func (i *Index) publishCount() uint64 {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.publishes
 }
 
 // headIsCurrent reports whether the last successful build's HEAD still matches

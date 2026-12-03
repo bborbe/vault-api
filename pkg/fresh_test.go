@@ -1,0 +1,157 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package vaultapi_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+
+	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault-cli/pkg/storage"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	vaultapi "github.com/bborbe/vault-api/pkg"
+)
+
+// RebuildFresh must tell a published build from an abandoned one. Build returns
+// nil for both, so the publish counter is the only signal; these specs pin the
+// retry path that the counter drives, which a head-only check cannot cover — a
+// write that bumps the generation without moving HEAD leaves head current over a
+// stale set.
+var _ = Describe("RebuildFresh", func() {
+	var (
+		ctx       context.Context
+		vaultPath string
+		tasksDir  string
+		store     storage.PageStorage
+		index     *vaultapi.Index
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-fresh-test")
+		Expect(err).To(BeNil())
+		tasksDir = filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		store = storage.NewPageStorage(storageConfig)
+		index = vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, &testMetrics{reads: map[string]int64{}})
+	})
+
+	AfterEach(func() {
+		Expect(os.RemoveAll(vaultPath)).To(Succeed())
+	})
+
+	It("retries a build abandoned by a concurrent write instead of serving the stale set", func() {
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		writeFile(tasksDir, "Bravo", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 22222222-2222-2222-2222-222222222222",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// Flip Alpha to completed on disk. HEAD does not move — a plain file write,
+		// not a commit — so a concurrent write can only show up as a generation bump.
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: completed",
+			"phase: done",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+
+		// A write lands while the first build reads (UpsertTask bumps the generation
+		// without moving HEAD), so that build is abandoned. Without the publish
+		// counter, RebuildFresh would see head still current and answer with the
+		// stale set (Alpha still in_progress). The retry must publish the tree.
+		bumping := &writeDuringBuildStorage{
+			PageStorage: store,
+			index:       index,
+			vaultPath:   vaultPath,
+			pagesDir:    "25 Tasks",
+		}
+		Expect(index.RebuildFresh(ctx, bumping)).To(Succeed())
+
+		items, warnings, _ := index.QueryTasks(
+			vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
+		)
+		Expect(warnings).To(Equal(0))
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Title).To(Equal("Bravo"))
+	})
+
+	It("returns an error rather than a stale set when no build can publish", func() {
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		// Bravo is the page the stub upserts to bump the generation; it must exist.
+		writeFile(tasksDir, "Bravo", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 22222222-2222-2222-2222-222222222222",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// Every read bumps the generation, so every build is abandoned and no publish
+		// ever lands. RebuildFresh must fail, never answer with the stale set — the
+		// caller keeps its last good reading on this error.
+		always := &writeDuringBuildStorage{
+			PageStorage: store,
+			index:       index,
+			vaultPath:   vaultPath,
+			pagesDir:    "25 Tasks",
+			always:      true,
+		}
+		Expect(index.RebuildFresh(ctx, always)).NotTo(Succeed())
+	})
+})
+
+// writeDuringBuildStorage simulates a write landing while the index reads the
+// tree: on a page read it upserts a DIFFERENT page, which bumps the index
+// generation without moving HEAD. Build then abandons. With always=true it bumps
+// on every read, so no build can ever publish.
+type writeDuringBuildStorage struct {
+	storage.PageStorage
+	index     *vaultapi.Index
+	vaultPath string
+	pagesDir  string
+	always    bool
+	bumped    bool
+}
+
+func (s *writeDuringBuildStorage) ReadPage(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+	name string,
+) (*domain.Page, error) {
+	if s.always || !s.bumped {
+		s.bumped = true
+		// Read a page that is not the one under test and upsert it: this bumps the
+		// generation exactly as a concurrent create does, without changing what the
+		// build is reading.
+		if page, err := s.PageStorage.ReadPage(ctx, s.vaultPath, s.pagesDir, "Bravo"); err == nil {
+			s.index.UpsertTask(ctx, page)
+		}
+	}
+	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
+}

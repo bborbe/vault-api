@@ -117,6 +117,13 @@ type Index struct {
 	// reading and refuses its own swap if a write committed in between; without it
 	// a slow rebuild would silently undo a create that landed while it was reading.
 	generation uint64
+	// publishes counts builds that actually swapped their set in. Build returns nil
+	// both when it published and when it abandoned (a write committed while it read,
+	// or the tree moved), so this counter is the only signal that separates them:
+	// an abandonment leaves the previous set in place, and a generation bump that
+	// does not move HEAD leaves head current over a stale set — exactly the case
+	// RebuildFresh exists to refuse.
+	publishes uint64
 	// freshMu serializes RebuildFresh so concurrent fresh queries share one
 	// rebuild instead of each paying for a full read of the vault.
 	freshMu sync.Mutex
@@ -288,6 +295,7 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 		return nil
 	}
 	i.generation++
+	i.publishes++
 	i.tasks = tasks
 	i.taskByID = taskByID
 	i.invalidTasks = taskInvalid
