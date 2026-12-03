@@ -175,6 +175,9 @@ func applyOneEvent(
 	case "topic":
 		index.UpsertTopic(ctx, page)
 	default:
+		// A rename's create can arrive before its delete; drop the moved-from row
+		// first so a consumer keyed by identifier sees the delete first.
+		index.RemoveTaskMovedFrom(page)
 		index.UpsertTask(ctx, page)
 	}
 	return true

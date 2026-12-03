@@ -691,6 +691,33 @@ func (i *Index) RemoveTask(path string) (TaskItem, bool) {
 	return removed, true
 }
 
+// RemoveTaskMovedFrom removes the row whose identifier matches page's but whose
+// path differs from page's, publishing the delete. A rename reaches the watcher
+// as a create of the new path and a delete of the old, in either order; removing
+// the moved-from row before the upsert makes a consumer that keys rows by
+// identifier (the board does) see the delete before the create, so the later
+// delete cannot erase the new row. It is a no-op when no moved row exists.
+func (i *Index) RemoveTaskMovedFrom(page *domain.Page) {
+	task := domain.NewTask(page.RawMap(), page.FileMetadata, page.Content)
+	id := task.TaskIdentifier()
+	if id == "" {
+		id = slugify(page.Name)
+	}
+	path := relPath(i.cfg.VaultPath, page.FilePath)
+	i.mu.RLock()
+	moved := ""
+	for _, t := range i.tasks {
+		if t.ID == id && t.Path != path {
+			moved = t.Path
+			break
+		}
+	}
+	i.mu.RUnlock()
+	if moved != "" {
+		i.RemoveTask(moved)
+	}
+}
+
 // removeByPath removes the first item whose path equals path, returning the new
 // slice, the removed item and its index (-1 when nothing matched). The task, goal
 // and topic removals share it rather than carrying three copies that drift.

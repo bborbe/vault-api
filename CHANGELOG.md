@@ -2,8 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.46.2
 
+- fix: **a renamed task page stays visible on the board instead of vanishing until the next resync.** A rename reaches the watcher as a create of the new path plus a delete of the old, both carrying the same task identifier. The board keys rows by that identifier, so when the create was applied first the delete that followed erased the new row, and the row stayed missing until a stream resync — measured 2026-12-03 at 28.9 s (private-agent) and ~28 s (private-personal) against 2–3 s for create/edit/delete. The attached diff now sorts deletes before creates, and both watcher paths remove a moved-from row (same identifier, different path) before upserting its new path, so the delete is always published before the create. Tests: `pkg/pagewatch_test.go` — a rename whose new name sorts before the old applies the delete first and publishes it before the create.
 - fix: **a build whose page set changes while it reads is abandoned, closing the content-level half of the mixed-set defect.** `v0.45.0` abandoned a build whose *HEAD* moved, but git-rest's `git merge --ff-only` writes the files first and moves the ref afterwards, so a build reading during that window sees a mix of two commits while HEAD is unchanged at both ends and is published as if it belonged to one commit. Measured 2026-12-03: with `fresh=1` deployed, `vault-api-personal` still served 519 ids while omitting 10 tasks that are `in_progress` in the vault and present at its own HEAD, so `bborbe_open_prs_unowned` read 13 against a local probe of 0. `Index.Build` now captures each page file's size and mtime under the task, goal and topic directories before the reads and compares the capture after them; an unequal capture abandons the build (previous index kept, head left behind, so the refresh loop and `fresh=1` both retry). No body is read for the comparison — it is a stat pass, so it costs no I/O beyond the directory walks. Tests: `pkg/index_test.go` — a build whose page write lands mid-read without moving HEAD is abandoned and the next stable build converges.
 
 ## v0.46.1
