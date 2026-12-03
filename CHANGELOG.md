@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.46.4
 
 - refactor: **`buildLocked` and `captureTreeState` fall under the golangci-lint funlen and gocognit limits with no behaviour change, restoring `make precommit` to green on master.** `buildLocked` (56 statements > 50) is split into `snapshotBeforeReads`, `readPages`, `pageSetStable` and `publishIfUnmoved`, and `captureTreeState` (cognitive complexity 22 > 20) moves its walk callback into `treeState.record`. Both were flagged on `01d377e` (v0.46.2) and were pre-existing on the released commit. The refactor adds no `//nolint` directive and changes no `.golangci.yml`; the lock/unlock ordering, the abandon conditions and the log messages are unchanged. Tests: `pkg/index_test.go` and `pkg/pagewatch_test.go` cover both paths through `Index.Build`.
 
