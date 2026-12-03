@@ -29,37 +29,39 @@ type treeState map[string]treeEntry
 func captureTreeState(root string, dirs ...string) (treeState, error) {
 	state := make(treeState)
 	for _, dir := range dirs {
-		base := filepath.Join(root, dir)
-		err := filepath.WalkDir(base, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				// A directory that vanished under the walk is a change, not a
-				// failure: report it so the caller abandons rather than publishes.
-				if os.IsNotExist(err) {
-					return nil
-				}
-				return err
-			}
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-				return nil
-			}
-			info, statErr := entry.Info()
-			if statErr != nil {
-				if os.IsNotExist(statErr) {
-					return nil
-				}
-				return statErr
-			}
-			state[path] = treeEntry{
-				size:    info.Size(),
-				modTime: info.ModTime().UnixNano(),
-			}
-			return nil
-		})
+		err := filepath.WalkDir(filepath.Join(root, dir), state.record)
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
 	}
 	return state, nil
+}
+
+// record adds one walked entry to the state. A path that vanished under the walk
+// is skipped rather than reported as a failure: the capture then differs from its
+// successor, which is what makes the caller abandon rather than publish.
+func (state treeState) record(path string, entry fs.DirEntry, err error) error {
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+		return nil
+	}
+	info, statErr := entry.Info()
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return nil
+		}
+		return statErr
+	}
+	state[path] = treeEntry{
+		size:    info.Size(),
+		modTime: info.ModTime().UnixNano(),
+	}
+	return nil
 }
 
 // treeStateEqual reports whether two captures describe the same page set with

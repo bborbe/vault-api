@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- refactor: **`buildLocked` and `captureTreeState` fall under the golangci-lint funlen and gocognit limits with no behaviour change, restoring `make precommit` to green on master.** `buildLocked` (56 statements > 50) is split into `snapshotBeforeReads`, `readPages`, `pageSetStable` and `publishIfUnmoved`, and `captureTreeState` (cognitive complexity 22 > 20) moves its walk callback into `treeState.record`. Both were flagged on `01d377e` (v0.46.2) and were pre-existing on the released commit. The refactor adds no `//nolint` directive and changes no `.golangci.yml`; the lock/unlock ordering, the abandon conditions and the log messages are unchanged. Tests: `pkg/index_test.go` and `pkg/pagewatch_test.go` cover both paths through `Index.Build`.
+
 ## v0.46.2
 
 - fix: **a renamed task page stays visible on the board instead of vanishing until the next resync.** A rename reaches the watcher as a create of the new path plus a delete of the old, both carrying the same task identifier. The board keys rows by that identifier, so when the create was applied first the delete that followed erased the new row, and the row stayed missing until a stream resync — measured 2026-12-03 at 28.9 s (private-agent) and ~28 s (private-personal) against 2–3 s for create/edit/delete. The attached diff now sorts deletes before creates, and both watcher paths remove a moved-from row (same identifier, different path) before upserting its new path, so the delete is always published before the create. Tests: `pkg/pagewatch_test.go` — a rename whose new name sorts before the old applies the delete first and publishes it before the create.

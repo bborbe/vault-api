@@ -248,69 +248,137 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 // the published set stable past the build itself (RebuildFreshQuery) call this
 // so no other build can swap a different set in before they read it.
 func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) error {
-	// Snapshot the generation BEFORE the reads. They run outside the lock and take
-	// seconds over a full vault, so a create can land in between; committing this
-	// build's snapshot would then overwrite that create's upsert with a view of the
-	// tree that predates it, re-opening the 404 the upsert exists to close.
-	generation := i.currentGeneration()
-	// Snapshot the head BEFORE the reads too. The pages come from a live working
-	// tree that git-rest mutates in place, and a checkout landing mid-build leaves
-	// the snapshot holding a mix of two commits' pages. Stamping the post-read head
-	// over that mix publishes a set that belongs to no commit, and the HEAD-gated
-	// refresh loop then sees head == current and never rebuilds it — the failure
-	// measured 2026-12-03, where the index served the right number of in_progress
-	// tasks with the wrong membership for minutes at a time.
-	head := ResolveHead(i.cfg.VaultPath)
-	// Snapshot the page set's identity BEFORE the reads, and compare it after them.
-	// The head check below only sees HEAD move; git-rest's `git merge --ff-only`
-	// writes the files first and moves HEAD afterwards, so a build that reads during
-	// that window sees a mix of two commits while HEAD is unchanged at both ends and
-	// is published as if it belonged to one commit. That is the failure measured
-	// 2026-12-03: the index served the right NUMBER of `in_progress` tasks with the
-	// wrong membership, and no head-based guard can see it. A changed page set means
-	// the build read across a write, so it is abandoned like a moved head.
-	before, beforeErr := captureTreeState(i.cfg.VaultPath, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
-	if beforeErr != nil {
-		// The comparison is the only content-level guard there is; running a build
-		// that cannot be checked would reintroduce exactly the mix it exists to stop.
-		glog.Warningf("index build skipped: cannot capture the page set before reading: %v", beforeErr)
-		i.markUnbuilt()
-		return beforeErr
+	generation, head, before, err := i.snapshotBeforeReads()
+	if err != nil {
+		return err
 	}
 	pages := newBuildPageIndex(store)
-	tasks, taskInvalid, taskWarnings, taskByID, sets, err := i.buildTasks(ctx, pages)
+	result, err := i.readPages(ctx, pages)
 	if err != nil {
-		i.markUnbuilt()
 		return err
 	}
-	goals, goalInvalid, goalWarnings, goalByID, err := i.buildGoals(ctx, pages)
-	if err != nil {
-		i.markUnbuilt()
-		return err
-	}
-	topics, topicWarnings, topicByID, err := i.buildTopics(ctx, pages)
-	if err != nil {
-		i.markUnbuilt()
-		return err
-	}
-	after, afterErr := captureTreeState(i.cfg.VaultPath, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
-	if afterErr != nil {
-		glog.Warningf("index build abandoned: cannot capture the page set after reading: %v", afterErr)
+	if !i.pageSetStable(before) {
 		return nil
 	}
-	if !treeStateEqual(before, after) {
-		// A page was written while this build was reading, so its set is a mix of two
-		// states of the tree. Keep the previous index and let the refresh loop (or the
-		// next fresh read) rebuild from a stable tree.
-		glog.Warningf(
-			"index build abandoned: the page set changed while it was reading "+
-				"(%d pages before, %d after); keeping the current index",
-			len(before),
-			len(after),
-		)
+	if !i.publishIfUnmoved(generation, head, result) {
 		return nil
 	}
 
+	// Published after the swap so a scrape never sees the new counts against
+	// the old index.
+	i.metrics.SetOpenTasks(openTasksByState(result.tasks))
+	return nil
+}
+
+// snapshotBeforeReads captures the three things a build must compare against
+// after its reads: the index generation, the tree HEAD and the page set's
+// identity. All three are taken BEFORE the reads because the reads run outside
+// the lock and take seconds over a full vault.
+//
+//   - The generation catches a write committed mid-build: committing this build's
+//     snapshot would overwrite that write's upsert with a view of the tree that
+//     predates it, re-opening the 404 the upsert exists to close.
+//   - The head catches a checkout landing mid-build: the pages come from a live
+//     working tree that git-rest mutates in place, so the snapshot can hold a mix
+//     of two commits' pages, and stamping the post-read head over that mix
+//     publishes a set that belongs to no commit.
+//   - The page set catches the window the head check cannot see: git-rest's
+//     `git merge --ff-only` writes the files first and moves HEAD afterwards, so
+//     a build reading during that window sees a mix while HEAD is unchanged at
+//     both ends. Measured 2026-12-03 — the index served the right NUMBER of
+//     `in_progress` tasks with the wrong membership for minutes at a time.
+func (i *Index) snapshotBeforeReads() (uint64, string, treeState, error) {
+	generation := i.currentGeneration()
+	head := ResolveHead(i.cfg.VaultPath)
+	before, err := captureTreeState(
+		i.cfg.VaultPath,
+		i.cfg.TasksDir,
+		i.cfg.GoalsDir,
+		i.cfg.TopicsDir,
+	)
+	if err != nil {
+		// The comparison is the only content-level guard there is; running a build
+		// that cannot be checked would reintroduce exactly the mix it exists to stop.
+		glog.Warningf("index build skipped: cannot capture the page set before reading: %v", err)
+		i.markUnbuilt()
+		return 0, "", nil, err
+	}
+	return generation, head, before, nil
+}
+
+// buildResult is one build's read output, held until publishIfUnmoved swaps it in.
+type buildResult struct {
+	tasks         []TaskItem
+	invalidTasks  map[string]string
+	taskWarnings  int
+	taskByID      map[string]int
+	taskSets      taskSets
+	goals         []GoalItem
+	invalidGoals  map[string]string
+	goalWarnings  int
+	goalByID      map[string]int
+	topics        []TopicItem
+	topicWarnings int
+	topicByID     map[string]int
+}
+
+// readPages reads the task, goal and topic pages into one result. A failed read
+// marks the index unbuilt so Readiness reports it while the previous data keeps
+// serving.
+func (i *Index) readPages(ctx context.Context, pages pageindex.PageIndex) (*buildResult, error) {
+	result := &buildResult{}
+	var err error
+	result.tasks, result.invalidTasks, result.taskWarnings, result.taskByID, result.taskSets, err = i.buildTasks(
+		ctx,
+		pages,
+	)
+	if err != nil {
+		i.markUnbuilt()
+		return nil, err
+	}
+	result.goals, result.invalidGoals, result.goalWarnings, result.goalByID, err = i.buildGoals(
+		ctx,
+		pages,
+	)
+	if err != nil {
+		i.markUnbuilt()
+		return nil, err
+	}
+	result.topics, result.topicWarnings, result.topicByID, err = i.buildTopics(ctx, pages)
+	if err != nil {
+		i.markUnbuilt()
+		return nil, err
+	}
+	return result, nil
+}
+
+// pageSetStable reports whether the page set still matches the pre-read capture.
+// A page written while the build was reading means its set is a mix of two
+// states of the tree, so the caller keeps the previous index and lets the
+// refresh loop (or the next fresh read) rebuild from a stable tree.
+func (i *Index) pageSetStable(before treeState) bool {
+	after, err := captureTreeState(i.cfg.VaultPath, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
+	if err != nil {
+		glog.Warningf("index build abandoned: cannot capture the page set after reading: %v", err)
+		return false
+	}
+	if treeStateEqual(before, after) {
+		return true
+	}
+	glog.Warningf(
+		"index build abandoned: the page set changed while it was reading "+
+			"(%d pages before, %d after); keeping the current index",
+		len(before),
+		len(after),
+	)
+	return false
+}
+
+// publishIfUnmoved swaps the read results in only if nothing committed and the
+// tree did not move while the build was reading. It reports whether it published:
+// an abandonment leaves the previous set in place, so Build returns nil for both
+// outcomes and this return value is what separates them.
+func (i *Index) publishIfUnmoved(generation uint64, head string, result *buildResult) bool {
 	i.mu.Lock()
 	if i.generation != generation {
 		// A write committed while this build was reading. Committing the snapshot
@@ -324,7 +392,7 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 			generation,
 			i.currentGeneration(),
 		)
-		return nil
+		return false
 	}
 	if current := ResolveHead(i.cfg.VaultPath); current != head {
 		// The tree moved while this build was reading, so its pages are a mix of
@@ -338,31 +406,27 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 			head,
 			current,
 		)
-		return nil
+		return false
 	}
 	i.generation++
 	i.publishes++
-	i.tasks = tasks
-	i.taskByID = taskByID
-	i.invalidTasks = taskInvalid
-	i.taskSets = sets
-	i.goals = goals
-	i.goalByID = goalByID
-	i.invalidGoals = goalInvalid
-	i.taskWarnings = taskWarnings
-	i.goalWarnings = goalWarnings
-	i.topics = topics
-	i.topicByID = topicByID
-	i.topicWarnings = topicWarnings
+	i.tasks = result.tasks
+	i.invalidTasks = result.invalidTasks
+	i.taskWarnings = result.taskWarnings
+	i.taskByID = result.taskByID
+	i.taskSets = result.taskSets
+	i.goals = result.goals
+	i.invalidGoals = result.invalidGoals
+	i.goalWarnings = result.goalWarnings
+	i.goalByID = result.goalByID
+	i.topics = result.topics
+	i.topicWarnings = result.topicWarnings
+	i.topicByID = result.topicByID
 	i.verifiedAt = time.Now()
 	i.head = head
 	i.built = true
 	i.mu.Unlock()
-
-	// Published after the swap so a scrape never sees the new counts against
-	// the old index.
-	i.metrics.SetOpenTasks(openTasksByState(tasks))
-	return nil
+	return true
 }
 
 // markUnbuilt records that the last build failed. It deliberately leaves
