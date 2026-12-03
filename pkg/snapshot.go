@@ -16,16 +16,6 @@ import (
 	"github.com/golang/glog"
 )
 
-// buildRoot reports the directory the in-flight build reads. It is set under
-// buildMu by buildLocked and cleared when that build returns, so every caller is
-// a builder that already holds the lock.
-func (i *Index) root() string {
-	if i.buildRoot != "" {
-		return i.buildRoot
-	}
-	return i.cfg.VaultPath
-}
-
 // buildRootFor returns the directory a build should read, plus a cleanup for it.
 // When the vault is a git working tree at a resolvable HEAD the pages are
 // exported from that commit into a temporary directory, so the build reads the

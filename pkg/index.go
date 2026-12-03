@@ -131,11 +131,6 @@ type Index struct {
 	// for a fresh one. One lock held across each build's read and swap makes "the
 	// set this call published" well-defined.
 	buildMu sync.Mutex
-	// buildRoot is the directory the in-flight build reads: an export of the
-	// committed HEAD when one could be made, otherwise cfg.VaultPath. It is written
-	// and cleared only while buildMu is held, so the builders (which all run under
-	// that lock) can read it without further synchronization.
-	buildRoot string
 	// attached are secondary vaults whose rows the list queries merge with this
 	// index's own. They are read-only from this index's point of view: lookups by
 	// id, writes and change events stay with this (the primary) vault.
@@ -278,8 +273,6 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 	if cleanup != nil {
 		defer cleanup()
 	}
-	i.buildRoot = root
-	defer func() { i.buildRoot = "" }()
 	// Snapshot the page set's identity BEFORE the reads, and compare it after them.
 	// With a committed export this cannot change, but the fallback path (no git, or
 	// an export that failed) still reads the live tree, and there the comparison is
@@ -296,17 +289,17 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 		return beforeErr
 	}
 	pages := newBuildPageIndex(store)
-	tasks, taskInvalid, taskWarnings, taskByID, sets, err := i.buildTasks(ctx, pages)
+	tasks, taskInvalid, taskWarnings, taskByID, sets, err := i.buildTasks(ctx, pages, root)
 	if err != nil {
 		i.markUnbuilt()
 		return err
 	}
-	goals, goalInvalid, goalWarnings, goalByID, err := i.buildGoals(ctx, pages)
+	goals, goalInvalid, goalWarnings, goalByID, err := i.buildGoals(ctx, pages, root)
 	if err != nil {
 		i.markUnbuilt()
 		return err
 	}
-	topics, topicWarnings, topicByID, err := i.buildTopics(ctx, pages)
+	topics, topicWarnings, topicByID, err := i.buildTopics(ctx, pages, root)
 	if err != nil {
 		i.markUnbuilt()
 		return err
@@ -465,8 +458,9 @@ func openTasksByState(tasks []TaskItem) map[OpenTaskKey]int {
 func (i *Index) buildTasks(
 	ctx context.Context,
 	pages pageindex.PageIndex,
+	root string,
 ) ([]TaskItem, map[string]string, int, map[string]int, taskSets, error) {
-	dir := filepath.Join(i.root(), i.cfg.TasksDir)
+	dir := filepath.Join(root, i.cfg.TasksDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		return nil, nil, 0, nil, taskSets{}, err
@@ -475,7 +469,7 @@ func (i *Index) buildTasks(
 	// Questions section while reading the file, so the projection carries them at
 	// no extra I/O. Reading the pages and then re-reading each body would turn one
 	// index pass into an N+1 over the vault.
-	entries, err := pages.ListEntries(ctx, i.root(), i.cfg.TasksDir)
+	entries, err := pages.ListEntries(ctx, root, i.cfg.TasksDir)
 	if err != nil {
 		return nil, nil, 0, nil, taskSets{}, err
 	}
@@ -500,7 +494,7 @@ func (i *Index) buildTasks(
 	}
 
 	for _, entry := range entries {
-		item, reason, ok := i.taskItem(entry.Page, entry.OpenQuestions)
+		item, reason, ok := i.taskItem(entry.Page, entry.OpenQuestions, root)
 		if !ok {
 			warnings++
 			invalid[slugify(entry.Page.Name)] = reason
@@ -582,12 +576,12 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 		)
 		return
 	}
-	item, _, ok := i.taskItem(page, openQuestions)
+	item, _, ok := i.taskItem(page, openQuestions, i.cfg.VaultPath)
 	if !ok {
 		// A page the full build would exclude must not enter through the write
 		// path either, and a page that just became invalid must leave the index.
 		// RemoveTask publishes the delete so a consumer drops the stale row.
-		i.RemoveTask(relPath(i.root(), page.FilePath))
+		i.RemoveTask(relPath(i.cfg.VaultPath, page.FilePath))
 		return
 	}
 	i.mu.Lock()
@@ -747,6 +741,7 @@ func removeByPath[T any](items []T, pathOf func(T) string, path string) ([]T, T,
 func (i *Index) taskItem(
 	page *domain.Page,
 	openQuestions []domain.OpenQuestion,
+	root string,
 ) (TaskItem, string, bool) {
 	task := domain.NewTask(page.RawMap(), page.FileMetadata, page.Content)
 
@@ -777,7 +772,7 @@ func (i *Index) taskItem(
 		ID:                     id,
 		TaskIdentifierPrevious: task.GetString("task_identifier_previous"),
 		Title:                  page.Name,
-		Path:                   relPath(i.root(), page.FilePath),
+		Path:                   relPath(root, page.FilePath),
 		Status:                 string(status),
 		Phase:                  phase,
 		TaskType:               task.GetString("task_type"),
@@ -869,13 +864,14 @@ func openQuestionsFromContent(
 func (i *Index) buildGoals(
 	ctx context.Context,
 	pages pageindex.PageIndex,
+	root string,
 ) ([]GoalItem, map[string]string, int, map[string]int, error) {
-	dir := filepath.Join(i.root(), i.cfg.GoalsDir)
+	dir := filepath.Join(root, i.cfg.GoalsDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
-	listed, err := pages.ListPages(ctx, i.root(), i.cfg.GoalsDir)
+	listed, err := pages.ListPages(ctx, root, i.cfg.GoalsDir)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
@@ -909,7 +905,7 @@ func (i *Index) buildGoals(
 				continue
 			}
 		}
-		item := i.goalItem(page)
+		item := i.goalItem(page, i.cfg.VaultPath)
 		idx := len(goals)
 		goals = append(goals, item)
 		registerGoalKeys(byID, item, idx)
@@ -920,7 +916,7 @@ func (i *Index) buildGoals(
 
 // goalItem projects one goal page. Build and UpsertGoal share it so an upserted
 // goal describes a page exactly as a built one does.
-func (i *Index) goalItem(page *domain.Page) GoalItem {
+func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 	themes := page.GetStringSlice("themes")
 	if themes == nil {
 		themes = []string{}
@@ -932,7 +928,7 @@ func (i *Index) goalItem(page *domain.Page) GoalItem {
 	return GoalItem{
 		ID:        id,
 		Title:     page.Name,
-		Path:      relPath(i.root(), page.FilePath),
+		Path:      relPath(root, page.FilePath),
 		Status:    page.GetString("status"),
 		Phase:     page.GetString("phase"),
 		Themes:    themes,
@@ -959,7 +955,7 @@ func registerGoalKeys(byID map[string]int, item GoalItem, idx int) {
 }
 
 // topicItem projects one topic page; shared by Build and UpsertTopic.
-func (i *Index) topicItem(page *domain.Page) TopicItem {
+func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 	id := page.GetString("topic_identifier")
 	if id == "" {
 		id = slugify(page.Name)
@@ -975,7 +971,7 @@ func (i *Index) topicItem(page *domain.Page) TopicItem {
 	return TopicItem{
 		ID:        id,
 		Title:     page.Name,
-		Path:      relPath(i.root(), page.FilePath),
+		Path:      relPath(root, page.FilePath),
 		Status:    page.GetString("status"),
 		Phase:     page.GetString("phase"),
 		Goals:     goals,
@@ -1005,7 +1001,7 @@ func registerTopicKeys(byID map[string]int, item TopicItem, idx int) {
 // the full build would reject (unknown status) is not indexed: its entry is
 // dropped and recorded invalid, as Build would.
 func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
-	item := i.goalItem(page)
+	item := i.goalItem(page, i.cfg.VaultPath)
 	rejected := false
 	if item.Status != "" {
 		rejected = domain.GoalStatus(item.Status).Validate(ctx) != nil
@@ -1128,7 +1124,7 @@ func clearInvalidEntry(invalid map[string]string, name string) bool {
 // UpsertTopic applies one edited topic page in place, replacing the entry at the
 // same Path or appending.
 func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {
-	item := i.topicItem(page)
+	item := i.topicItem(page, i.cfg.VaultPath)
 	i.mu.Lock()
 	topics := make([]TopicItem, 0, len(i.topics)+1)
 	replaced := false
@@ -1384,11 +1380,12 @@ func (i *Index) queryOwnTopics() ([]TopicItem, int, int64) {
 func (i *Index) buildTopics(
 	ctx context.Context,
 	pages pageindex.PageIndex,
+	root string,
 ) ([]TopicItem, int, map[string]int, error) {
 	if i.cfg.TopicsDir == "" {
 		return []TopicItem{}, 0, map[string]int{}, nil
 	}
-	dir := filepath.Join(i.root(), i.cfg.TopicsDir)
+	dir := filepath.Join(root, i.cfg.TopicsDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1396,7 +1393,7 @@ func (i *Index) buildTopics(
 		}
 		return nil, 0, nil, err
 	}
-	listed, err := pages.ListPages(ctx, i.root(), i.cfg.TopicsDir)
+	listed, err := pages.ListPages(ctx, root, i.cfg.TopicsDir)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -1415,7 +1412,7 @@ func (i *Index) buildTopics(
 	topics := make([]TopicItem, 0, len(listed))
 	byID := make(map[string]int, len(listed))
 	for _, page := range listed {
-		topics = append(topics, i.topicItem(page))
+		topics = append(topics, i.topicItem(page, root))
 		idx := len(topics) - 1
 		registerTopicKeys(byID, topics[idx], idx)
 	}
