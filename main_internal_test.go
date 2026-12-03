@@ -11,12 +11,14 @@ import (
 	"path/filepath"
 	"time"
 
+	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
 	"github.com/bborbe/vault-api/pkg/publisher"
+	"github.com/bborbe/vault-api/pkg/stream"
 )
 
 // emitterFactory used to reject brokers-without-prefix on the belief that the
@@ -135,73 +137,99 @@ var _ = Describe("persistBaseline", func() {
 	})
 })
 
-var _ = Describe("attachedNeedsRebuild", func() {
+var _ = Describe("attachedRefresh", func() {
 	var (
-		root  string
-		extra attachedVault
-		last  vaultapi.Fingerprint
+		ctx    context.Context
+		cancel context.CancelFunc
+		root   string
+		extra  attachedVault
+		app    *application
+		hub    *stream.Hub
 	)
 
 	BeforeEach(func() {
+		ctx, cancel = context.WithCancel(context.Background())
 		var err error
 		root, err = os.MkdirTemp("", "vault-api-attached")
 		Expect(err).NotTo(HaveOccurred())
-		for _, dir := range []string{"T", "G", "P", ".git"} {
+		for _, dir := range []string{"T", "G", "P"} {
 			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
 		}
-		Expect(os.WriteFile(
-			filepath.Join(root, ".git", "HEAD"),
-			[]byte("0123456789abcdef0123456789abcdef01234567\n"),
-			0o600,
-		)).To(Succeed())
-		Expect(os.WriteFile(filepath.Join(root, "T", "a.md"), []byte("---\n---\n"), 0o600)).
-			To(Succeed())
 		cfg := vaultapi.Config{
 			VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
 		}
 		storageConfig := storage.DefaultConfig()
 		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		hub = stream.NewHub(16)
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		index.SetChangeSink(hub)
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
 		extra = attachedVault{
-			index: vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics()),
+			index: index,
 			store: storage.NewPageStorage(storageConfig),
 			cfg:   cfg,
+			state: state,
 		}
-		last = vaultapi.PageFingerprint(cfg)
-		Expect(extra.index.Build(context.Background(), extra.store)).To(Succeed())
+		Expect(index.Build(ctx, extra.store)).To(Succeed())
+		app = &application{
+			AttachedPollInterval: libtime.Duration(20 * time.Millisecond),
+			RefreshInterval:      libtime.Duration(time.Hour),
+		}
 	})
 
-	AfterEach(func() { _ = os.RemoveAll(root) })
-
-	It("does not rebuild when neither HEAD nor the page files moved", func() {
-		rebuild, fp := attachedNeedsRebuild(extra, last)
-		Expect(rebuild).To(BeFalse())
-		Expect(fp).To(Equal(last))
+	AfterEach(func() {
+		cancel()
+		_ = os.RemoveAll(root)
 	})
 
-	It("rebuilds when a page file was edited without a new HEAD", func() {
-		later := time.Now().Add(time.Hour)
-		Expect(os.Chtimes(filepath.Join(root, "T", "a.md"), later, later)).To(Succeed())
-		rebuild, fp := attachedNeedsRebuild(extra, last)
-		Expect(rebuild).To(BeTrue())
-		Expect(fp).NotTo(Equal(last))
-		// Once the new fingerprint is carried forward the vault settles again.
-		rebuild, _ = attachedNeedsRebuild(extra, fp)
-		Expect(rebuild).To(BeFalse())
-	})
+	It("applies a new page incrementally and publishes its row", func() {
+		_, ch, unsubscribe, truncated := hub.Subscribe(hub.CurrentSeq())
+		defer unsubscribe()
+		Expect(truncated).To(BeFalse())
 
-	It("rebuilds when a page file was created", func() {
-		Expect(os.WriteFile(filepath.Join(root, "G", "g.md"), []byte("x"), 0o600)).To(Succeed())
-		rebuild, _ := attachedNeedsRebuild(extra, last)
-		Expect(rebuild).To(BeTrue())
-	})
+		go func() { _ = app.attachedRefresh(extra)(ctx) }()
 
-	It("rebuilds when HEAD moved", func() {
 		Expect(os.WriteFile(
-			filepath.Join(root, ".git", "HEAD"),
-			[]byte("fedcba9876543210fedcba9876543210fedcba98\n"),
+			filepath.Join(root, "T", "new.md"),
+			[]byte("---\ntitle: New\nstatus: next\nphase: todo\n---\n\nBody\n"),
 			0o600,
 		)).To(Succeed())
-		rebuild, _ := attachedNeedsRebuild(extra, last)
-		Expect(rebuild).To(BeTrue())
+
+		var ev stream.Event
+		Eventually(ch, 2*time.Second).Should(Receive(&ev))
+		Expect(ev.Vault).To(Equal("v"))
+		Expect(ev.Kind).To(Equal("task"))
+		Expect(ev.Deleted).To(BeFalse())
+
+		items, _, _ := extra.index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+	})
+
+	It("removes a deleted page and publishes the delete", func() {
+		path := filepath.Join(root, "T", "gone.md")
+		Expect(os.WriteFile(
+			path,
+			[]byte("---\ntitle: Gone\nstatus: next\nphase: todo\n---\n\nBody\n"),
+			0o600,
+		)).To(Succeed())
+
+		_, ch, unsubscribe, _ := hub.Subscribe(hub.CurrentSeq())
+		defer unsubscribe()
+		go func() { _ = app.attachedRefresh(extra)(ctx) }()
+
+		// First tick upserts the page.
+		var created stream.Event
+		Eventually(ch, 2*time.Second).Should(Receive(&created))
+		Expect(created.Deleted).To(BeFalse())
+
+		Expect(os.Remove(path)).To(Succeed())
+
+		var deleted stream.Event
+		Eventually(ch, 2*time.Second).Should(Receive(&deleted))
+		Expect(deleted.Deleted).To(BeTrue())
+
+		items, _, _ := extra.index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(BeEmpty())
 	})
 })
