@@ -49,7 +49,8 @@ var _ = Describe("Attached page watch", func() {
 	// pollOnce diffs the page state and applies every change, the way the
 	// attached refresh loop does on one tick. It returns the number applied.
 	pollOnce := func(state *vaultapi.PageState) int {
-		next := vaultapi.ScanPageState(cfg)
+		next, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
 		changes := vaultapi.DiffPageState(*state, next)
 		*state = next
 		for _, change := range changes {
@@ -63,7 +64,8 @@ var _ = Describe("Attached page watch", func() {
 		defer cancel()
 		Expect(truncated).To(BeFalse())
 
-		state := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "tasks"), "New Task", taskFrontmatter(
 			"title: New Task",
 			"status: in_progress",
@@ -88,7 +90,8 @@ var _ = Describe("Attached page watch", func() {
 	})
 
 	It("re-reads only the edited page and publishes the new value", func() {
-		state := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "tasks"), "Edit Me", taskFrontmatter(
 			"title: Edit Me",
 			"status: next",
@@ -116,7 +119,8 @@ var _ = Describe("Attached page watch", func() {
 	})
 
 	It("removes a deleted page and publishes the delete", func() {
-		state := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "tasks"), "Delete Me", taskFrontmatter(
 			"title: Delete Me",
 			"status: next",
@@ -142,7 +146,8 @@ var _ = Describe("Attached page watch", func() {
 	})
 
 	It("leaves the index untouched when no page moved", func() {
-		state := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "tasks"), "Stable", taskFrontmatter(
 			"title: Stable",
 			"status: next",
@@ -158,5 +163,21 @@ var _ = Describe("Attached page watch", func() {
 			Name: "elsewhere",
 			Path: filepath.Join("notes", "elsewhere.md"),
 		})).To(BeFalse())
+	})
+
+	It("errors on an unreadable vault path but tolerates a missing page directory", func() {
+		_, err := vaultapi.ScanPageState(vaultapi.Config{
+			VaultPath: filepath.Join(root, "does-not-exist"),
+			TasksDir:  "tasks",
+		})
+		Expect(err).To(HaveOccurred())
+
+		state, err := vaultapi.ScanPageState(vaultapi.Config{
+			VaultPath: root,
+			TasksDir:  "tasks",
+			TopicsDir: "no-such-dir",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(state).To(BeEmpty())
 	})
 })

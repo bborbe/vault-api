@@ -163,11 +163,13 @@ var _ = Describe("attachedRefresh", func() {
 		hub = stream.NewHub(16)
 		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
 		index.SetChangeSink(hub)
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
 		extra = attachedVault{
 			index: index,
 			store: storage.NewPageStorage(storageConfig),
 			cfg:   cfg,
-			state: vaultapi.ScanPageState(cfg),
+			state: state,
 		}
 		Expect(index.Build(ctx, extra.store)).To(Succeed())
 		app = &application{

@@ -6,6 +6,8 @@ package vaultapi
 
 import (
 	"context"
+	stderrors "errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,9 +44,18 @@ type PageChange struct {
 
 // ScanPageState walks the three page directories once (ReadDir + stat, no file
 // reads, no recursion) and returns every markdown page's state keyed by its
-// vault-relative path. A directory that cannot be read contributes nothing, the
-// same tolerance PageFingerprint has.
-func ScanPageState(cfg Config) PageState {
+// vault-relative path.
+//
+// It errors only when the vault path itself is unreadable, or a configured page
+// directory fails to read for a reason other than not existing. The distinction
+// is load-bearing: a caller that treated a read failure as "no pages" would diff
+// it against the previous state as a delete of every page and empty the index on
+// a transient I/O error. A genuinely missing optional directory (a vault with no
+// topics dir) is tolerated and contributes nothing.
+func ScanPageState(cfg Config) (PageState, error) {
+	if _, err := os.Stat(cfg.VaultPath); err != nil {
+		return nil, err
+	}
 	state := PageState{}
 	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
 		if dir == "" {
@@ -52,7 +63,10 @@ func ScanPageState(cfg Config) PageState {
 		}
 		entries, err := os.ReadDir(filepath.Join(cfg.VaultPath, dir))
 		if err != nil {
-			continue
+			if stderrors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, err
 		}
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
@@ -66,7 +80,7 @@ func ScanPageState(cfg Config) PageState {
 			state[rel] = PageFileState{Size: info.Size(), ModTime: info.ModTime()}
 		}
 	}
-	return state
+	return state, nil
 }
 
 // DiffPageState returns the pages that differ between prev and next: a page

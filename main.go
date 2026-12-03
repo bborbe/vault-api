@@ -168,11 +168,18 @@ func (a *application) attachedVaults(ctx context.Context) ([]attachedVault, erro
 		storageConfig.TasksDir = cfg.TasksDir
 		storageConfig.GoalsDir = cfg.GoalsDir
 		storageConfig.TopicsDir = cfg.TopicsDir
+		state, stateErr := vaultapi.ScanPageState(cfg)
+		if stateErr != nil {
+			// A failed initial scan leaves the state nil; the first successful tick
+			// rebuilds in full instead of diffing against nothing and emitting a row
+			// per page.
+			glog.Warningf("attached watch: initial scan of %q failed: %v", cfg.VaultName, stateErr)
+		}
 		extra := attachedVault{
 			index: vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics()),
 			store: storage.NewPageStorage(storageConfig),
 			cfg:   cfg,
-			state: vaultapi.ScanPageState(cfg),
+			state: state,
 		}
 		if err := extra.index.Build(ctx, extra.store); err != nil {
 			glog.Warningf("%s: %v", vaultapi.UnavailableLine(vault.Name), err)
@@ -271,7 +278,20 @@ func (a *application) attachedTick(
 	unavailable *bool,
 	lastFull *time.Time,
 ) vaultapi.PageState {
-	next := vaultapi.ScanPageState(extra.cfg)
+	next, err := vaultapi.ScanPageState(extra.cfg)
+	if err != nil {
+		// A read failure must not be diffed as "every page vanished": keep the
+		// current index and try again next tick.
+		glog.Warningf("attached watch: scanning %q failed, keeping the index: %v", extra.cfg.VaultName, err)
+		return state
+	}
+	if state == nil {
+		// First successful scan after a failed startup scan: rebuild rather than
+		// diff against nothing and publish a row per page.
+		a.rebuildAttached(ctx, extra, unavailable)
+		*lastFull = time.Now()
+		return next
+	}
 	changes := vaultapi.DiffPageState(state, next)
 	applied := true
 	for _, change := range changes {
