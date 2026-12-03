@@ -29,6 +29,9 @@ type treeState map[string]treeEntry
 func captureTreeState(root string, dirs ...string) (treeState, error) {
 	state := make(treeState)
 	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
 		base := filepath.Join(root, dir)
 		err := filepath.WalkDir(base, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {

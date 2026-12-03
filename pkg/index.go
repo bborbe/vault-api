@@ -131,6 +131,11 @@ type Index struct {
 	// for a fresh one. One lock held across each build's read and swap makes "the
 	// set this call published" well-defined.
 	buildMu sync.Mutex
+	// buildRoot is the directory the in-flight build reads: an export of the
+	// committed HEAD when one could be made, otherwise cfg.VaultPath. It is written
+	// and cleared only while buildMu is held, so the builders (which all run under
+	// that lock) can read it without further synchronization.
+	buildRoot string
 	// attached are secondary vaults whose rows the list queries merge with this
 	// index's own. They are read-only from this index's point of view: lookups by
 	// id, writes and change events stay with this (the primary) vault.
@@ -261,15 +266,28 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 	// measured 2026-12-03, where the index served the right number of in_progress
 	// tasks with the wrong membership for minutes at a time.
 	head := ResolveHead(i.cfg.VaultPath)
+	// Read the COMMITTED tree, not the live working tree. The working tree is what
+	// git-rest mutates in place, and it can be persistently ahead of, behind or
+	// mid-write against the ref: measured 2026-12-03, `vault-api-personal` served a
+	// set that omitted 10 tasks present at its own HEAD (its build reported 42
+	// warnings where the same commit read locally reported 33), and neither a HEAD
+	// guard nor a page-set stability guard can correct a checkout that is simply
+	// stale — both only compare against the working tree they are reading. Exporting
+	// HEAD makes the index a function of the commit alone.
+	root, cleanup := i.buildRootFor(head)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	i.buildRoot = root
+	defer func() { i.buildRoot = "" }()
 	// Snapshot the page set's identity BEFORE the reads, and compare it after them.
-	// The head check below only sees HEAD move; git-rest's `git merge --ff-only`
-	// writes the files first and moves HEAD afterwards, so a build that reads during
-	// that window sees a mix of two commits while HEAD is unchanged at both ends and
-	// is published as if it belonged to one commit. That is the failure measured
-	// 2026-12-03: the index served the right NUMBER of `in_progress` tasks with the
-	// wrong membership, and no head-based guard can see it. A changed page set means
-	// the build read across a write, so it is abandoned like a moved head.
-	before, beforeErr := captureTreeState(i.cfg.VaultPath, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
+	// With a committed export this cannot change, but the fallback path (no git, or
+	// an export that failed) still reads the live tree, and there the comparison is
+	// the only content-level guard there is: git-rest's `git merge --ff-only` writes
+	// the files first and moves HEAD afterwards, so a build reading in that window
+	// sees a mix of two commits while HEAD is unchanged at both ends — and a build
+	// that publishes such a mix is one the HEAD check below cannot fault.
+	before, beforeErr := captureTreeState(root, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
 	if beforeErr != nil {
 		// The comparison is the only content-level guard there is; running a build
 		// that cannot be checked would reintroduce exactly the mix it exists to stop.
@@ -293,7 +311,7 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 		i.markUnbuilt()
 		return err
 	}
-	after, afterErr := captureTreeState(i.cfg.VaultPath, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
+	after, afterErr := captureTreeState(root, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
 	if afterErr != nil {
 		glog.Warningf("index build abandoned: cannot capture the page set after reading: %v", afterErr)
 		return nil
@@ -448,7 +466,7 @@ func (i *Index) buildTasks(
 	ctx context.Context,
 	pages pageindex.PageIndex,
 ) ([]TaskItem, map[string]string, int, map[string]int, taskSets, error) {
-	dir := filepath.Join(i.cfg.VaultPath, i.cfg.TasksDir)
+	dir := filepath.Join(i.root(), i.cfg.TasksDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		return nil, nil, 0, nil, taskSets{}, err
@@ -457,7 +475,7 @@ func (i *Index) buildTasks(
 	// Questions section while reading the file, so the projection carries them at
 	// no extra I/O. Reading the pages and then re-reading each body would turn one
 	// index pass into an N+1 over the vault.
-	entries, err := pages.ListEntries(ctx, i.cfg.VaultPath, i.cfg.TasksDir)
+	entries, err := pages.ListEntries(ctx, i.root(), i.cfg.TasksDir)
 	if err != nil {
 		return nil, nil, 0, nil, taskSets{}, err
 	}
@@ -569,7 +587,7 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 		// A page the full build would exclude must not enter through the write
 		// path either, and a page that just became invalid must leave the index.
 		// RemoveTask publishes the delete so a consumer drops the stale row.
-		i.RemoveTask(relPath(i.cfg.VaultPath, page.FilePath))
+		i.RemoveTask(relPath(i.root(), page.FilePath))
 		return
 	}
 	i.mu.Lock()
@@ -732,7 +750,7 @@ func (i *Index) taskItem(
 		ID:                     id,
 		TaskIdentifierPrevious: task.GetString("task_identifier_previous"),
 		Title:                  page.Name,
-		Path:                   relPath(i.cfg.VaultPath, page.FilePath),
+		Path:                   relPath(i.root(), page.FilePath),
 		Status:                 string(status),
 		Phase:                  phase,
 		TaskType:               task.GetString("task_type"),
@@ -825,12 +843,12 @@ func (i *Index) buildGoals(
 	ctx context.Context,
 	pages pageindex.PageIndex,
 ) ([]GoalItem, map[string]string, int, map[string]int, error) {
-	dir := filepath.Join(i.cfg.VaultPath, i.cfg.GoalsDir)
+	dir := filepath.Join(i.root(), i.cfg.GoalsDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
-	listed, err := pages.ListPages(ctx, i.cfg.VaultPath, i.cfg.GoalsDir)
+	listed, err := pages.ListPages(ctx, i.root(), i.cfg.GoalsDir)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
@@ -887,7 +905,7 @@ func (i *Index) goalItem(page *domain.Page) GoalItem {
 	return GoalItem{
 		ID:        id,
 		Title:     page.Name,
-		Path:      relPath(i.cfg.VaultPath, page.FilePath),
+		Path:      relPath(i.root(), page.FilePath),
 		Status:    page.GetString("status"),
 		Phase:     page.GetString("phase"),
 		Themes:    themes,
@@ -930,7 +948,7 @@ func (i *Index) topicItem(page *domain.Page) TopicItem {
 	return TopicItem{
 		ID:        id,
 		Title:     page.Name,
-		Path:      relPath(i.cfg.VaultPath, page.FilePath),
+		Path:      relPath(i.root(), page.FilePath),
 		Status:    page.GetString("status"),
 		Phase:     page.GetString("phase"),
 		Goals:     goals,
@@ -1343,7 +1361,7 @@ func (i *Index) buildTopics(
 	if i.cfg.TopicsDir == "" {
 		return []TopicItem{}, 0, map[string]int{}, nil
 	}
-	dir := filepath.Join(i.cfg.VaultPath, i.cfg.TopicsDir)
+	dir := filepath.Join(i.root(), i.cfg.TopicsDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1351,7 +1369,7 @@ func (i *Index) buildTopics(
 		}
 		return nil, 0, nil, err
 	}
-	listed, err := pages.ListPages(ctx, i.cfg.VaultPath, i.cfg.TopicsDir)
+	listed, err := pages.ListPages(ctx, i.root(), i.cfg.TopicsDir)
 	if err != nil {
 		return nil, 0, nil, err
 	}
