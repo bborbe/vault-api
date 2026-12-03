@@ -6,7 +6,9 @@ package vaultapi_test
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"time"
@@ -56,6 +58,45 @@ var _ = Describe("RebuildFresh", func() {
 
 	AfterEach(func() {
 		Expect(os.RemoveAll(vaultPath)).To(Succeed())
+	})
+
+	It("answers from an export-backed build when the tree moves while it reads", func() {
+		// git-ai-sync commits every ~40 s; a fresh read that insists on a HEAD that is
+		// still current at the end of the build turns that cadence into 503s — measured
+		// 2026-12-03, the 17:15Z ownership run failed this way. An export-backed set is
+		// consistent for the head it names, so it answers instead of retrying.
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		initAndCommit(vaultPath, "seed")
+		Expect(vaultapi.ResolveHead(vaultPath)).NotTo(BeEmpty())
+
+		moving := &headMovingStorage{PageStorage: store, vaultPath: vaultPath, newHead: "bbbbbbbb"}
+		items, _, _, err := index.RebuildFreshQuery(ctx, moving, vaultapi.TaskFilter{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Title).To(Equal("Alpha"))
+	})
+
+	It("does not exhaust its retries when commits land during every attempt", func() {
+		// The hard case: commits arrive faster than a rebuild completes, so no attempt
+		// can end with a HEAD that is still current. Each attempt still publishes a
+		// consistent export, so the read answers from the newest one instead of
+		// returning `503 index_not_fresh` — the 2026-12-03 17:15Z failure.
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		initAndCommit(vaultPath, "seed")
+
+		committing := &commitEveryReadStorage{PageStorage: store, vaultPath: vaultPath}
+		items, _, _, err := index.RebuildFreshQuery(ctx, committing, vaultapi.TaskFilter{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Title).To(Equal("Alpha"))
 	})
 
 	It("retries a build abandoned by a concurrent write instead of serving the stale set", func() {
@@ -315,5 +356,38 @@ func (s *cancelDuringBuildStorage) ReadPage(
 		}
 		s.cancel()
 	})
+	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
+}
+
+// commitEveryReadStorage makes a real commit on every page read, so a rebuild can
+// never finish against a HEAD that is still current — the shape of git-ai-sync
+// committing faster than a build completes.
+type commitEveryReadStorage struct {
+	storage.PageStorage
+	vaultPath string
+	n         int
+}
+
+func (s *commitEveryReadStorage) ReadPage(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+	name string,
+) (*domain.Page, error) {
+	s.n++
+	marker := filepath.Join(s.vaultPath, "commit-marker.txt")
+	Expect(os.WriteFile(marker, []byte(fmt.Sprintf("%d", s.n)), 0o600)).To(Succeed())
+	for _, args := range [][]string{
+		{"add", "-A"},
+		{"commit", "-q", "-m", fmt.Sprintf("churn %d", s.n)},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", s.vaultPath}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+	}
 	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
 }

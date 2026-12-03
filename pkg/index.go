@@ -124,6 +124,12 @@ type Index struct {
 	// does not move HEAD leaves head current over a stale set — exactly the case
 	// RebuildFresh exists to refuse.
 	publishes uint64
+	// publishedFromExport records that the last published set was read from an
+	// immutable export of the head it names, rather than from the live working tree.
+	// Such a set is consistent for that head even if the tree has since moved, so a
+	// fresh read can answer from it instead of retrying into a 503 while commits keep
+	// landing. Guarded by mu.
+	publishedFromExport bool
 	// buildMu serializes every Build — the refresh loop's, the startup build's and
 	// RebuildFresh's alike. Without it two builds can overlap: one that read the
 	// tree before a fresh rebuild can publish its set after that rebuild returned,
@@ -373,6 +379,7 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 	}
 	i.generation++
 	i.publishes++
+	i.publishedFromExport = fromExport
 	i.tasks = tasks
 	i.taskByID = taskByID
 	i.invalidTasks = taskInvalid
