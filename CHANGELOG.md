@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the index is built from the committed HEAD instead of the live working tree.** A working tree can be persistently ahead of, behind or mid-write against its ref, and no guard that reads that same working tree can tell: measured 2026-12-03, `vault-api-personal` served 519 ids while omitting 10 tasks that are `in_progress` in the vault and present at its own HEAD, and its build reported 42 warnings where the same commit read locally reported 33. A HEAD guard (v0.45.0) and a page-set stability guard (v0.46.2) both compared the read against the working tree they were reading, so neither could correct a stale checkout. `Index.Build` now exports the task, goal and topic directories of `HEAD` with `git archive` into a temporary directory and reads that; the index is a function of the commit alone. A vault with no resolvable HEAD, a missing git binary, or a failed export falls back to the live tree, which keeps a local run against a plain directory working and is logged rather than silent. Tests: `pkg/index_test.go` — a build over a repo whose working file diverges from HEAD serves the committed content; verified the spec fails when the export is bypassed.
+
 ## v0.46.2
 
 - fix: **a renamed task page stays visible on the board instead of vanishing until the next resync.** A rename reaches the watcher as a create of the new path plus a delete of the old, both carrying the same task identifier. The board keys rows by that identifier, so when the create was applied first the delete that followed erased the new row, and the row stayed missing until a stream resync — measured 2026-12-03 at 28.9 s (private-agent) and ~28 s (private-personal) against 2–3 s for create/edit/delete. The attached diff now sorts deletes before creates, and both watcher paths remove a moved-from row (same identifier, different path) before upserting its new path, so the delete is always published before the create. Tests: `pkg/pagewatch_test.go` — a rename whose new name sorts before the old applies the delete first and publishes it before the create.
