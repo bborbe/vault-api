@@ -273,6 +273,11 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 	if cleanup != nil {
 		defer cleanup()
 	}
+	// fromExport records that the pages came from an immutable export of `head`
+	// rather than from the live working tree. The two differ in what a HEAD move
+	// during the read means: a mix of two commits (must not publish) versus a set
+	// that is exactly `head` (safe to publish, one tick behind).
+	fromExport := cleanup != nil
 	// Snapshot the page set's identity BEFORE the reads, and compare it after them.
 	// With a committed export this cannot change, but the fallback path (no git, or
 	// an export that failed) still reads the live tree, and there the comparison is
@@ -338,18 +343,33 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 		return nil
 	}
 	if current := ResolveHead(i.cfg.VaultPath); current != head {
-		// The tree moved while this build was reading, so its pages are a mix of
-		// two commits. Publishing it would stamp the newer head over older content
-		// and the refresh loop would never rebuild; keep the previous index (or
-		// stay unbuilt on a first build) and let the loop retry on its next tick.
-		i.mu.Unlock()
-		glog.Warningf(
-			"index build abandoned: the tree moved while it was reading (%s -> %s); "+
-				"keeping the current index",
+		// A build that read the live working tree has pages that are a mix of two
+		// commits, so publishing it would stamp the newer head over older content and
+		// the refresh loop would never rebuild. A build that read an EXPORT is not in
+		// that position: the export is the content of `head` exactly, so the set is
+		// consistent and belongs to the head it names. Abandoning it there costs the
+		// caller a 503 for no reason — measured 2026-12-03, the 17:15Z ownership run
+		// failed with `fresh task read failed: context canceled` after two abandoned
+		// rebuilds while git-ai-sync committed every ~40 s, so the metric went an hour
+		// stale. Publishing it keeps the index behind the tree for one refresh tick,
+		// which is what the loop is for.
+		if !fromExport {
+			i.mu.Unlock()
+			glog.Warningf(
+				"index build abandoned: the tree moved while it was reading (%s -> %s); "+
+					"keeping the current index",
+				head,
+				current,
+			)
+			return nil
+		}
+		glog.Infof(
+			"index build published for %s although the tree moved to %s while it read; "+
+				"the export pins the content to %s and the refresh loop rebuilds on its next tick",
 			head,
 			current,
+			head,
 		)
-		return nil
 	}
 	i.generation++
 	i.publishes++

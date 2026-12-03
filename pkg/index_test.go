@@ -146,6 +146,29 @@ var _ = Describe("Index", func() {
 		Expect(goals[0].Path).To(Equal("24 Goals/Some Goal.md"))
 	})
 
+	It("publishes a build that read an export even when HEAD moves while it reads", func() {
+		// The export is the content of the head it names, so a commit landing mid-read
+		// cannot make it a mix. Abandoning here is what made the ownership run fail:
+		// measured 2026-12-03, two abandoned rebuilds during git-ai-sync's ~40 s commit
+		// cadence turned a fresh read into a 503 and the 17:15Z push failed.
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		initAndCommit(vaultPath, "seed")
+		head := vaultapi.ResolveHead(vaultPath)
+		Expect(head).NotTo(BeEmpty())
+
+		moving := &headMovingStorage{PageStorage: store, vaultPath: vaultPath, newHead: "bbbbbbbb"}
+		Expect(index.Build(ctx, moving)).To(Succeed())
+
+		Expect(index.Built()).To(BeTrue())
+		Expect(index.Head()).To(Equal(head))
+		open, _, _ := index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		Expect(open).To(HaveLen(1))
+	})
+
 	It("abandons a build whose page set changes without HEAD moving", func() {
 		writeFile(tasksDir, "Alpha", taskFrontmatter(
 			"status: in_progress",
