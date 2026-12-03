@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **a build that straddles a commit is abandoned instead of publishing a mixed task set under the newer head.** `Index.Build` read the working tree over a multi-second window and then stamped `ResolveHead()` *after* the reads, so a git-rest checkout landing mid-build committed the newer commit's head over pages that were a mix of two commits. The HEAD-gated refresh loop then saw `head == current` and never rebuilt it, so `GET /api/v1/tasks?status=in_progress` served the right number of rows with the wrong membership until the tree moved again — measured 2026-12-03 on `vault-api-personal`, where the ownership metric read 9 real `in_progress` tasks as unowned across both of its reads. `Build` now snapshots the head before the reads and abandons the build (leaving the previous index and a head behind the tree) when the tree moved, so the loop retries on its next tick. Tests: `pkg/index_test.go` — a build whose `ReadPage` moves HEAD is abandoned and converges on the next build; a first build that straddles leaves the index unbuilt.
+
 ## v0.44.1
 
 - test: **a 100,000-task speed guard fails `make test` when the status-filtered task list, goals or topics exceed the pinned bound.** `pkg/handler/speed_guard_test.go` builds 100,000 task pages (5,000 `in_progress`, 95,000 `completed`) plus 200 goals and 200 topics, builds the index once, and times `GET /api/v1/tasks?status=in_progress`, `/api/v1/goals` and `/api/v1/topics` as the median of five warm runs. The bound is 500 ms, pinned from a 2026-12-02 measurement on an Apple M5 Max (18-core, arm64, macOS 26.7.3): 4.358 ms tasks, 157.5 µs goals, 172.8 µs topics — about 115x headroom over the tasks median, so a slower loaded CI runner does not flake, while a regression is still caught well before the 1 s contract. The status-filtered assertion requires exactly the 5,000 `in_progress` rows, so an empty filter cannot pass while guarding nothing.
