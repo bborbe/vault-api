@@ -18,6 +18,8 @@ import (
 	pageindex "github.com/bborbe/vault-cli/pkg/index"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/golang/glog"
+
+	"github.com/bborbe/vault-api/pkg/stream"
 )
 
 // Config locates the vault working tree and the directories the index reads.
@@ -119,6 +121,32 @@ type Index struct {
 	// index's own. They are read-only from this index's point of view: lookups by
 	// id, writes and change events stay with this (the primary) vault.
 	attached []*Index
+	// sink receives one event per committed row change. It is nil until
+	// SetChangeSink is called, which keeps every test and every attached index
+	// that does not serve a stream free of it.
+	sink stream.Sink
+}
+
+// SetChangeSink installs the destination for row-change events. It is called once
+// at startup, before the first write or watch tick.
+func (i *Index) SetChangeSink(sink stream.Sink) {
+	i.mu.Lock()
+	i.sink = sink
+	i.mu.Unlock()
+}
+
+// publishChange announces one committed row change. It is called after the index
+// lock is released, never under it: a subscriber that blocks on its own channel
+// must not hold the index's lock. A nil sink is a no-op.
+func (i *Index) publishChange(ev stream.Event) {
+	i.mu.RLock()
+	sink := i.sink
+	i.mu.RUnlock()
+	if sink == nil {
+		return
+	}
+	ev.Vault = i.cfg.VaultName
+	sink.Publish(ev)
 }
 
 // currentGeneration reads the commit counter under the lock.
@@ -482,7 +510,9 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 	item, _, ok := i.taskItem(page, openQuestions)
 	if !ok {
 		// A page the full build would exclude must not enter through the write
-		// path either: the two have to agree about what is indexed.
+		// path either, and a page that just became invalid must leave the index.
+		// RemoveTask publishes the delete so a consumer drops the stale row.
+		i.RemoveTask(relPath(i.cfg.VaultPath, page.FilePath))
 		return
 	}
 	i.mu.Lock()
@@ -552,6 +582,60 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 	// Published after the swap, like Build, so a scrape never sees the new counts
 	// against the old index.
 	i.metrics.SetOpenTasks(counts)
+	i.publishChange(stream.Event{Kind: "task", ID: item.ID, Path: item.Path, Item: item})
+}
+
+// RemoveTask removes the task whose Path is path and announces the deletion. It
+// returns the removed row and whether one matched. It is the incremental
+// counterpart of a full rebuild: a deleted or renamed file is one removal, not a
+// re-read of the whole vault.
+func (i *Index) RemoveTask(path string) (TaskItem, bool) {
+	i.mu.Lock()
+	tasks, removed, at := removeByPath(i.tasks, func(t TaskItem) string { return t.Path }, path)
+	if at < 0 {
+		i.mu.Unlock()
+		return TaskItem{}, false
+	}
+	byID := make(map[string]int, len(tasks))
+	sets := newTaskSets()
+	for idx, task := range tasks {
+		registerTask(byID, sets, task, idx)
+	}
+	if clearInvalidEntry(i.invalidTasks, removed.Title) && i.taskWarnings > 0 {
+		i.taskWarnings--
+	}
+	i.generation++
+	i.tasks = tasks
+	i.taskByID = byID
+	i.taskSets = sets
+	counts := openTasksByState(tasks)
+	i.mu.Unlock()
+
+	i.metrics.SetOpenTasks(counts)
+	i.publishChange(stream.Event{Kind: "task", ID: removed.ID, Path: removed.Path, Deleted: true})
+	return removed, true
+}
+
+// removeByPath removes the first item whose path equals path, returning the new
+// slice, the removed item and its index (-1 when nothing matched). The task, goal
+// and topic removals share it rather than carrying three copies that drift.
+func removeByPath[T any](items []T, pathOf func(T) string, path string) ([]T, T, int) {
+	at := -1
+	for idx, item := range items {
+		if pathOf(item) == path {
+			at = idx
+			break
+		}
+	}
+	if at < 0 {
+		var zero T
+		return items, zero, -1
+	}
+	removed := items[at]
+	out := make([]T, 0, len(items)-1)
+	out = append(out, items[:at]...)
+	out = append(out, items[at+1:]...)
+	return out, removed, at
 }
 
 // taskItem converts one page into a TaskItem. openQuestions is the page body's
@@ -825,7 +909,6 @@ func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
 		rejected = domain.GoalStatus(item.Status).Validate(ctx) != nil
 	}
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	goals := make([]GoalItem, 0, len(i.goals)+1)
 	replaced := false
 	for _, existing := range i.goals {
@@ -869,6 +952,75 @@ func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
 	i.goals = goals
 	i.goalByID = byID
 	i.invalidGoals = invalid
+	i.mu.Unlock()
+
+	// A rejected page is excluded from the index. When it replaced a previously
+	// indexed row, the row just left the index, so the consumer must be told to
+	// drop it; a rejected page that was never indexed announces nothing.
+	switch {
+	case rejected && replaced:
+		i.publishChange(stream.Event{Kind: "goal", ID: item.ID, Path: item.Path, Deleted: true})
+	case !rejected:
+		i.publishChange(stream.Event{Kind: "goal", ID: item.ID, Path: item.Path, Item: item})
+	}
+}
+
+// RemoveGoal removes the goal whose Path is path and announces the deletion.
+func (i *Index) RemoveGoal(path string) (GoalItem, bool) {
+	i.mu.Lock()
+	goals, removed, at := removeByPath(i.goals, func(g GoalItem) string { return g.Path }, path)
+	if at < 0 {
+		i.mu.Unlock()
+		return GoalItem{}, false
+	}
+	byID := make(map[string]int, len(goals)*3)
+	for idx, goal := range goals {
+		registerGoalKeys(byID, goal, idx)
+	}
+	if clearInvalidEntry(i.invalidGoals, removed.Title) && i.goalWarnings > 0 {
+		i.goalWarnings--
+	}
+	i.generation++
+	i.goals = goals
+	i.goalByID = byID
+	i.mu.Unlock()
+
+	i.publishChange(stream.Event{Kind: "goal", ID: removed.ID, Path: removed.Path, Deleted: true})
+	return removed, true
+}
+
+// ClearInvalidTask drops the invalid-bookkeeping entry for a page that failed to
+// parse, so a deleted invalid page stops being counted as a warning. It is the
+// no-row counterpart of RemoveTask's own clearing.
+func (i *Index) ClearInvalidTask(name string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if clearInvalidEntry(i.invalidTasks, name) && i.taskWarnings > 0 {
+		i.taskWarnings--
+	}
+}
+
+// ClearInvalidGoal is ClearInvalidTask for goals.
+func (i *Index) ClearInvalidGoal(name string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if clearInvalidEntry(i.invalidGoals, name) && i.goalWarnings > 0 {
+		i.goalWarnings--
+	}
+}
+
+// clearInvalidEntry deletes the name and slug keys an invalid page was recorded
+// under and reports whether anything was removed. The count is incremented once
+// per page even though it records two keys, so the caller decrements once.
+func clearInvalidEntry(invalid map[string]string, name string) bool {
+	cleared := false
+	for _, key := range []string{name, slugify(name)} {
+		if _, present := invalid[key]; present {
+			delete(invalid, key)
+			cleared = true
+		}
+	}
+	return cleared
 }
 
 // UpsertTopic applies one edited topic page in place, replacing the entry at the
@@ -876,7 +1028,6 @@ func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
 func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {
 	item := i.topicItem(page)
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	topics := make([]TopicItem, 0, len(i.topics)+1)
 	replaced := false
 	for _, existing := range i.topics {
@@ -897,6 +1048,30 @@ func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {
 	i.generation++
 	i.topics = topics
 	i.topicByID = byID
+	i.mu.Unlock()
+
+	i.publishChange(stream.Event{Kind: "topic", ID: item.ID, Path: item.Path, Item: item})
+}
+
+// RemoveTopic removes the topic whose Path is path and announces the deletion.
+func (i *Index) RemoveTopic(path string) (TopicItem, bool) {
+	i.mu.Lock()
+	topics, removed, at := removeByPath(i.topics, func(t TopicItem) string { return t.Path }, path)
+	if at < 0 {
+		i.mu.Unlock()
+		return TopicItem{}, false
+	}
+	byID := make(map[string]int, len(topics)*3)
+	for idx, topic := range topics {
+		registerTopicKeys(byID, topic, idx)
+	}
+	i.generation++
+	i.topics = topics
+	i.topicByID = byID
+	i.mu.Unlock()
+
+	i.publishChange(stream.Event{Kind: "topic", ID: removed.ID, Path: removed.Path, Deleted: true})
+	return removed, true
 }
 
 // QueryTasks returns the tasks matching filter, the current warning count and

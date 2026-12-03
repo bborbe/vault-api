@@ -25,6 +25,7 @@ import (
 	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/handler"
 	"github.com/bborbe/vault-api/pkg/publisher"
+	"github.com/bborbe/vault-api/pkg/stream"
 )
 
 // publisherRetryInterval spaces attempts to build the change-event producer while
@@ -301,6 +302,7 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 		TopicsDir:  a.TopicsDir,
 		StaleAfter: a.StaleAfter.Duration(),
 	}, metrics)
+	changes := newChangeHub(index)
 	if err := index.Build(ctx, store); err != nil {
 		glog.Warningf("initial index build failed: %v", err)
 	}
@@ -391,13 +393,22 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 		a.refreshLinks(links),
 		libhttp.NewServer(a.Listen, handler.NewHandler(
 			ctx, index, store, a.GatewaySecret, a.VaultPath, a.TasksDir, a.eventVaultName(), writer,
-			libtime.NewCurrentDateTime(), taskPublisher, refs, links,
+			libtime.NewCurrentDateTime(), taskPublisher, refs, links, changes,
 		)),
 	}
 	for _, extra := range attached {
 		runners = append(runners, a.attachedRefresh(extra))
 	}
 	return run.CancelOnFirstFinish(ctx, runners...)
+}
+
+// newChangeHub installs the local change stream on the primary index. The stream
+// is the broker-free counterpart of the Kafka publisher: one row per frame, with a
+// sequence number a browser resumes from.
+func newChangeHub(index *vaultapi.Index) *stream.Hub {
+	hub := stream.NewHub(4096)
+	index.SetChangeSink(hub)
+	return hub
 }
 
 // publishTaskEvents builds the change-event producer off the startup path and
