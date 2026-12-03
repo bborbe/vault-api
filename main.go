@@ -33,6 +33,15 @@ import (
 // installed the handle never needs rebuilding.
 const publisherRetryInterval = 30 * time.Second
 
+// attachedFullRebuildInterval is how often an attached vault's index is rebuilt
+// in full as a backstop for the incremental diff. The diff sees every size or
+// modification-time move, so the full rebuild only has to catch what it cannot
+// (a same-size same-mtime edit, a page that became readable). It is deliberately
+// much slower than the poll: a 31k-page rebuild costs tens of seconds and is
+// frequently abandoned when git-ai-sync commits mid-read, which is exactly the
+// cost the incremental path exists to avoid.
+const attachedFullRebuildInterval = 10 * time.Minute
+
 func main() {
 	app := &application{}
 	os.Exit(service.Main(context.Background(), app, &app.SentryDSN, &app.SentryProxy))
@@ -42,58 +51,65 @@ type application struct {
 	SentryDSN   string `required:"false" arg:"sentry-dsn"   env:"SENTRY_DSN"   usage:"Sentry DSN"   display:"length"`
 	SentryProxy string `required:"false" arg:"sentry-proxy" env:"SENTRY_PROXY" usage:"Sentry Proxy"`
 
-	Listen    string `required:"false" arg:"listen"              env:"LISTEN"              usage:"HTTP listen address"                                                                                                                                                     default:":9090"`
-	VaultPath string `required:"true"  arg:"vault-path"          env:"VAULT_PATH"          usage:"path to the vault git working tree"`
-	VaultName string `required:"true"  arg:"vault-name"          env:"VAULT_NAME"          usage:"vault name reported in responses"`
+	Listen    string `required:"false" arg:"listen"                 env:"LISTEN"                 usage:"HTTP listen address"                                                                                                                                                     default:":9090"`
+	VaultPath string `required:"true"  arg:"vault-path"             env:"VAULT_PATH"             usage:"path to the vault git working tree"`
+	VaultName string `required:"true"  arg:"vault-name"             env:"VAULT_NAME"             usage:"vault name reported in responses"`
 	// EventVaultName is the vault slug stamped on task change events as
 	// lib.Task.Vault. It is a routing identity, not a display name: a consumer
 	// that shares one topic across vaults owns a task only when this value equals
 	// its own, and the agent-task-controller stamps its VAULT_NAME into the same
 	// field. Empty falls back to VaultName, which is correct only where the
 	// display name and the routing slug coincide.
-	EventVaultName  string           `required:"false" arg:"event-vault-name"    env:"EVENT_VAULT_NAME"    usage:"vault slug stamped on task change events; must equal the controller's VAULT_NAME and the executor's TASK_VAULT. Empty = vault-name."`
-	InstanceStage   string           `required:"false" arg:"instance-stage"      env:"INSTANCE_STAGE"      usage:"stage of this vault-api instance, reported as the instance_stage metric label (dev, prod). Distinct from the per-task stage label."                                      default:""`
-	TasksDir        string           `required:"false" arg:"tasks-dir"           env:"TASKS_DIR"           usage:"task directory inside the vault"                                                                                                                                         default:"25 Tasks"`
-	GoalsDir        string           `required:"false" arg:"goals-dir"           env:"GOALS_DIR"           usage:"goal directory inside the vault"                                                                                                                                         default:"24 Goals"`
-	TopicsDir       string           `required:"false" arg:"topics-dir"          env:"TOPICS_DIR"          usage:"topic directory inside the vault"                                                                                                                                        default:"23 Topics"`
-	GatewaySecret   string           `required:"false" arg:"gateway-secret"      env:"GATEWAY_SECRET"      usage:"Shared secret required in X-Gateway-Secret for /api/v1/* requests. Empty = no auth."                                                                                                                                   display:"length"`
-	GitRestURL      string           `required:"false" arg:"git-rest-url"        env:"GIT_REST_URL"        usage:"base URL of the vault's git-rest service; the write endpoints post whole files here"                                                                                     default:"http://vault-obsidian-personal:9090"`
-	RefreshInterval libtime.Duration `required:"false" arg:"refresh-interval"    env:"REFRESH_INTERVAL"    usage:"how often to check the working tree for a new HEAD"                                                                                                                      default:"30s"`
+	EventVaultName  string           `required:"false" arg:"event-vault-name"       env:"EVENT_VAULT_NAME"       usage:"vault slug stamped on task change events; must equal the controller's VAULT_NAME and the executor's TASK_VAULT. Empty = vault-name."`
+	InstanceStage   string           `required:"false" arg:"instance-stage"         env:"INSTANCE_STAGE"         usage:"stage of this vault-api instance, reported as the instance_stage metric label (dev, prod). Distinct from the per-task stage label."                                      default:""`
+	TasksDir        string           `required:"false" arg:"tasks-dir"              env:"TASKS_DIR"              usage:"task directory inside the vault"                                                                                                                                         default:"25 Tasks"`
+	GoalsDir        string           `required:"false" arg:"goals-dir"              env:"GOALS_DIR"              usage:"goal directory inside the vault"                                                                                                                                         default:"24 Goals"`
+	TopicsDir       string           `required:"false" arg:"topics-dir"             env:"TOPICS_DIR"             usage:"topic directory inside the vault"                                                                                                                                        default:"23 Topics"`
+	GatewaySecret   string           `required:"false" arg:"gateway-secret"         env:"GATEWAY_SECRET"         usage:"Shared secret required in X-Gateway-Secret for /api/v1/* requests. Empty = no auth."                                                                                                                                   display:"length"`
+	GitRestURL      string           `required:"false" arg:"git-rest-url"           env:"GIT_REST_URL"           usage:"base URL of the vault's git-rest service; the write endpoints post whole files here"                                                                                     default:"http://vault-obsidian-personal:9090"`
+	RefreshInterval libtime.Duration `required:"false" arg:"refresh-interval"       env:"REFRESH_INTERVAL"       usage:"how often to check the working tree for a new HEAD"                                                                                                                      default:"30s"`
+	// AttachedPollInterval is how often each attached (multi-vault) index is
+	// diffed against the page files on disk. A change is applied incrementally and
+	// published as a row change, so this is the attached vault's freshness bound,
+	// not a full-rebuild cadence: the rebuild runs at RefreshInterval instead.
+	// 1s keeps a change well inside the board's 5s target without a filesystem
+	// watch, whose per-file descriptors a 31k-page vault cannot afford.
+	AttachedPollInterval libtime.Duration `required:"false" arg:"attached-poll-interval" env:"ATTACHED_POLL_INTERVAL" usage:"how often an attached vault's pages are diffed and its changed pages applied (incremental); 0 = 1s"                                                                      default:"1s"`
 	// Watch drives the index from a filesystem watch instead of the git-HEAD
 	// check. It is the local-mode switch: on a laptop nothing commits on every
 	// edit, so a HEAD-gated refresh would lag edits by git-ai-sync's interval. In
 	// this mode a file write is indexed within a second, with no commit.
-	Watch bool `required:"false" arg:"watch"               env:"WATCH"               usage:"drive the index from a filesystem watch instead of a git-HEAD check (local mode)"                                                                                        default:"false"`
+	Watch bool `required:"false" arg:"watch"                  env:"WATCH"                  usage:"drive the index from a filesystem watch instead of a git-HEAD check (local mode)"                                                                                        default:"false"`
 	// StaleAfter bounds both freshness signals /readiness reports on: the index's
 	// own verification and the working tree's last fetch from its remote. It is
 	// ten times the 30s refresh interval, so it tolerates ten missed ticks before
 	// the pod stops reporting ready. Zero disables the rule, which is what a local
 	// run against a tree nothing fetches wants.
-	StaleAfter libtime.Duration `required:"false" arg:"stale-after"         env:"STALE_AFTER"         usage:"how long the index or the tree may go unrefreshed before /readiness answers 503. 0 disables."                                                                            default:"5m"`
+	StaleAfter libtime.Duration `required:"false" arg:"stale-after"            env:"STALE_AFTER"            usage:"how long the index or the tree may go unrefreshed before /readiness answers 503. 0 disables."                                                                            default:"5m"`
 	// KafkaBrokers enables the change-event producer. Empty disables it, which is
 	// what a local run wants: without a producer the service still serves reads and
 	// writes, it just publishes nothing.
-	KafkaBrokers string `required:"false" arg:"kafka-brokers"       env:"KAFKA_BROKERS"       usage:"Comma separated Kafka brokers for change events. Empty = publishing disabled."`
+	KafkaBrokers string `required:"false" arg:"kafka-brokers"          env:"KAFKA_BROKERS"          usage:"Comma separated Kafka brokers for change events. Empty = publishing disabled."`
 	// TopicPrefix selects the per-cluster topic: the event topic is
 	// {prefix}-agent-task-v1-event, derived from lib.TaskV1SchemaID, and an empty
 	// prefix yields exactly "agent-task-v1-event" with no leading dash.
-	TopicPrefix string `required:"false" arg:"topic-prefix"        env:"TOPIC_PREFIX"        usage:"Kafka topic prefix for change events; empty = no prefix segment (one cluster per stage)"`
+	TopicPrefix string `required:"false" arg:"topic-prefix"           env:"TOPIC_PREFIX"           usage:"Kafka topic prefix for change events; empty = no prefix segment (one cluster per stage)"`
 	// EventBaselinePath persists the last commit whose changes were published.
 	// Empty keeps the baseline process-local, which means a restart adopts the
 	// current HEAD and every commit pushed while the process was down is never
 	// published — silently, since the instance still serves reads and looks
 	// healthy. Set this to a path that survives a pod restart.
-	EventBaselinePath string `required:"false" arg:"event-baseline-path" env:"EVENT_BASELINE_PATH" usage:"file persisting the last published commit so a restart resumes from it. Empty = process-local baseline, which silently skips changes pushed while the process was down."`
+	EventBaselinePath string `required:"false" arg:"event-baseline-path"    env:"EVENT_BASELINE_PATH"    usage:"file persisting the last published commit so a restart resumes from it. Empty = process-local baseline, which silently skips changes pushed while the process was down."`
 	// MultiVault adds every other vault in vault-cli's config to the list
 	// queries, the way vault-ui serves every configured vault. It is read-only for
 	// those vaults: lookups by id, writes and change events stay with
 	// VaultPath/VaultName, the primary. Off by default, so every cluster
 	// deployment keeps serving exactly its one vault.
-	MultiVault bool `required:"false" arg:"multi-vault"         env:"MULTI_VAULT"         usage:"also serve every other vault in vault-cli's config on the list endpoints (read-only); off = single-vault, the cluster mode"                                              default:"false"`
+	MultiVault bool `required:"false" arg:"multi-vault"            env:"MULTI_VAULT"            usage:"also serve every other vault in vault-cli's config on the list endpoints (read-only); off = single-vault, the cluster mode"                                              default:"false"`
 	// VaultCLIConfig points at a vault-cli config.yaml other than the default.
 	// It exists so a test or a probe can name a broken vault without touching the
 	// live config, which vault-cli, vault-ui and both wrappers also read.
-	VaultCLIConfig string `required:"false" arg:"vault-cli-config"    env:"VAULT_CLI_CONFIG"    usage:"path to vault-cli's config.yaml for -multi-vault; empty = vault-cli's default (~/.config/vault-cli/config.yaml)"`
+	VaultCLIConfig string `required:"false" arg:"vault-cli-config"       env:"VAULT_CLI_CONFIG"       usage:"path to vault-cli's config.yaml for -multi-vault; empty = vault-cli's default (~/.config/vault-cli/config.yaml)"`
 }
 
 // attachedVault is one secondary vault served in multi-vault mode: its own index
@@ -102,9 +118,9 @@ type attachedVault struct {
 	index *vaultapi.Index
 	store storage.PageStorage
 	cfg   vaultapi.Config
-	// fingerprint is the page-directory fingerprint taken just before the startup
-	// build, so an edit landing during that build is seen on the first tick.
-	fingerprint vaultapi.Fingerprint
+	// state is the per-file page state taken just before the startup build, so an
+	// edit landing during that build is seen on the first incremental tick.
+	state vaultapi.PageState
 }
 
 // attachedVaults builds one read-only index per vault in vault-cli's config,
@@ -153,10 +169,10 @@ func (a *application) attachedVaults(ctx context.Context) ([]attachedVault, erro
 		storageConfig.GoalsDir = cfg.GoalsDir
 		storageConfig.TopicsDir = cfg.TopicsDir
 		extra := attachedVault{
-			index:       vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics()),
-			store:       storage.NewPageStorage(storageConfig),
-			cfg:         cfg,
-			fingerprint: vaultapi.PageFingerprint(cfg),
+			index: vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics()),
+			store: storage.NewPageStorage(storageConfig),
+			cfg:   cfg,
+			state: vaultapi.ScanPageState(cfg),
 		}
 		if err := extra.index.Build(ctx, extra.store); err != nil {
 			glog.Warningf("%s: %v", vaultapi.UnavailableLine(vault.Name), err)
@@ -196,21 +212,27 @@ func (a *application) refreshLinks(links *vaultapi.LinkRegistry) run.Func {
 	}
 }
 
-// attachedRefresh keeps one attached vault's index current, and publishes no
-// change events: events stay with the primary.
+// attachedRefresh keeps one attached vault's index current, and publishes a row
+// change for every page it re-reads so the board's change stream carries the
+// attached vault too.
 //
 // ⚠️ It never uses the filesystem watch, even in -watch mode. On macOS the watch
 // holds one descriptor per watched file, so watching every configured vault
 // exhausted the process's descriptor limit and the HTTP server stopped
 // accepting connections ("accept: too many open files") — taking the primary
-// vault's API down with it. Measured 2026-11-23 on a 13-vault probe. The HEAD
-// check costs one stat per tick; the vaults commit through git-ai-sync every
-// minute or two, which is well inside the flagged tick's own cadence. A cheap
-// page-directory fingerprint (see attachedNeedsRebuild) additionally catches
-// out-of-band writes before that commit lands.
+// vault's API down with it. Measured 2026-11-23 on a 13-vault probe.
 //
-// A tree with no resolvable HEAD (not a git checkout) cannot use that gate, so
-// it is rebuilt on every tick rather than never.
+// It is a polling incremental watcher instead of a per-change full rebuild: each
+// tick reads only the size and modification time of every page (ReadDir + stat,
+// no file reads — ~110ms over 31k pages), diffs that against the previous tick,
+// and re-reads only the pages that changed. A full rebuild over a 31k-page vault
+// costs tens of seconds and is frequently abandoned when git-ai-sync commits
+// mid-read, which is what made an attached vault's change take up to two minutes
+// to reach the board. The incremental path makes it one page read.
+//
+// A periodic full rebuild stays as a backstop for anything the diff cannot see
+// (a page that became readable, a missed stat), spaced at a much longer
+// backstop interval than the poll.
 //
 // The unavailable line is logged when the vault goes unavailable, not on every
 // failed tick: a vault that stays broken would otherwise log every refresh
@@ -218,59 +240,78 @@ func (a *application) refreshLinks(links *vaultapi.LinkRegistry) run.Func {
 // recovery is logged once so the outage has a visible end.
 func (a *application) attachedRefresh(extra attachedVault) run.Func {
 	return func(ctx context.Context) error {
-		ticker := time.NewTicker(a.RefreshInterval.Duration())
+		interval := a.AttachedPollInterval.Duration()
+		if interval <= 0 {
+			interval = time.Second
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		// Seeded from the startup build, which already logged a failure itself.
 		unavailable := !extra.index.Built()
-		fingerprint := extra.fingerprint
+		state := extra.state
+		lastFull := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-ticker.C:
-				var rebuild bool
-				rebuild, fingerprint = attachedNeedsRebuild(extra, fingerprint)
-				if !rebuild {
-					extra.index.Verify()
-					continue
-				}
-				err := extra.index.Build(ctx, extra.store)
-				switch {
-				case err != nil && !unavailable:
-					glog.Warningf("%s: %v", vaultapi.UnavailableLine(extra.cfg.VaultName), err)
-					unavailable = true
-				case err == nil && unavailable:
-					glog.V(1).Infof("vault=%s rows_source=available", extra.cfg.VaultName)
-					unavailable = false
-				}
+				state = a.attachedTick(ctx, extra, state, &unavailable, &lastFull)
 			}
 		}
 	}
 }
 
-// attachedNeedsRebuild decides whether an attached vault's index is stale and
-// returns the page fingerprint to carry into the next tick. Two signals, either
-// is enough: a new git HEAD (a commit or pull landed), or a moved page-directory
-// fingerprint (a file was written out of band, e.g. by vault-cli, and git-ai-sync
-// has not committed it yet). The fingerprint is a few ReadDir+stat calls, no
-// watches and no file reads.
-//
-// The returned fingerprint is the one read now, before any rebuild: an edit that
-// lands while the rebuild runs then differs from it on the next tick and is not
-// lost.
-func attachedNeedsRebuild(
+// attachedTick applies one poll's page diff to the attached index and returns
+// the state to diff against next tick. It falls back to a full rebuild when a
+// change could not be applied incrementally or the backstop interval is due.
+func (a *application) attachedTick(
+	ctx context.Context,
 	extra attachedVault,
-	last vaultapi.Fingerprint,
-) (bool, vaultapi.Fingerprint) {
-	now := vaultapi.PageFingerprint(extra.cfg)
-	if now != last {
-		return true, now
+	state vaultapi.PageState,
+	unavailable *bool,
+	lastFull *time.Time,
+) vaultapi.PageState {
+	next := vaultapi.ScanPageState(extra.cfg)
+	changes := vaultapi.DiffPageState(state, next)
+	applied := true
+	for _, change := range changes {
+		if !vaultapi.ApplyPageChange(ctx, extra.index, extra.store, change) {
+			applied = false
+		}
 	}
-	current := vaultapi.ResolveHead(extra.cfg.VaultPath)
-	if current != "" && extra.index.Built() && extra.index.Head() == current {
-		return false, now
+	if !applied || time.Since(*lastFull) >= attachedFullRebuildInterval {
+		a.rebuildAttached(ctx, extra, unavailable)
+		*lastFull = time.Now()
+		return next
 	}
-	return true, now
+	extra.index.Verify()
+	return next
+}
+
+// rebuildAttached rebuilds an attached vault's index in full and logs the
+// unavailable transition once, so a vault that stays broken does not log every
+// backstop tick.
+func (a *application) rebuildAttached(ctx context.Context, extra attachedVault, unavailable *bool) {
+	err := extra.index.Build(ctx, extra.store)
+	switch {
+	case err != nil && !*unavailable:
+		glog.Warningf("%s: %v", vaultapi.UnavailableLine(extra.cfg.VaultName), err)
+		*unavailable = true
+	case err == nil && *unavailable:
+		glog.V(1).Infof("vault=%s rows_source=available", extra.cfg.VaultName)
+		*unavailable = false
+	}
+}
+
+// attachSecondaryIndexes makes every attached vault's rows reach the change
+// stream, and attaches its index to the primary's list queries. An attached
+// index publishes its own rows so the board applies its change instead of
+// waiting for a full resync.
+func attachSecondaryIndexes(index *vaultapi.Index, hub *stream.Hub, attached []attachedVault) {
+	for _, extra := range attached {
+		extra.index.SetChangeSink(hub)
+		index.Attach(extra.index)
+	}
 }
 
 // eventVaultName is the vault identity this instance stamps on published task
@@ -311,9 +352,7 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 	if err != nil {
 		return errors.Wrap(ctx, err, "attach vaults")
 	}
-	for _, extra := range attached {
-		index.Attach(extra.index)
-	}
+	attachSecondaryIndexes(index, changes, attached)
 
 	// The page and backlink surface reads its own index, because the task index
 	// above holds only the three domain directories and no link targets. It is

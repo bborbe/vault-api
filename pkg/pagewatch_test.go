@@ -1,0 +1,162 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package vaultapi_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/bborbe/vault-cli/pkg/storage"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/stream"
+)
+
+var _ = Describe("Attached page watch", func() {
+	var (
+		ctx   context.Context
+		root  string
+		cfg   vaultapi.Config
+		index *vaultapi.Index
+		store storage.PageStorage
+		hub   *stream.Hub
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		root, err = os.MkdirTemp("", "vault-api-pagewatch")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.MkdirAll(filepath.Join(root, "tasks"), 0o700)).To(Succeed())
+		cfg = vaultapi.Config{VaultPath: root, VaultName: "attached", TasksDir: "tasks"}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "tasks"
+		store = storage.NewPageStorage(storageConfig)
+		index = vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		hub = stream.NewHub(16)
+		index.SetChangeSink(hub)
+	})
+
+	AfterEach(func() { _ = os.RemoveAll(root) })
+
+	// pollOnce diffs the page state and applies every change, the way the
+	// attached refresh loop does on one tick. It returns the number applied.
+	pollOnce := func(state *vaultapi.PageState) int {
+		next := vaultapi.ScanPageState(cfg)
+		changes := vaultapi.DiffPageState(*state, next)
+		*state = next
+		for _, change := range changes {
+			Expect(vaultapi.ApplyPageChange(ctx, index, store, change)).To(BeTrue())
+		}
+		return len(changes)
+	}
+
+	It("applies a new page incrementally and publishes its row within the bound", func() {
+		_, ch, cancel, truncated := hub.Subscribe(hub.CurrentSeq())
+		defer cancel()
+		Expect(truncated).To(BeFalse())
+
+		state := vaultapi.ScanPageState(cfg)
+		writeFile(filepath.Join(root, "tasks"), "New Task", taskFrontmatter(
+			"title: New Task",
+			"status: in_progress",
+			"phase: execution",
+		))
+
+		start := time.Now()
+		Eventually(func() int { return pollOnce(&state) }, 5*time.Second, 20*time.Millisecond).
+			Should(Equal(1))
+		Expect(time.Since(start)).To(BeNumerically("<", 5*time.Second))
+
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Title).To(Equal("New Task"))
+
+		var ev stream.Event
+		Eventually(ch, time.Second).Should(Receive(&ev))
+		Expect(ev.Vault).To(Equal("attached"))
+		Expect(ev.Kind).To(Equal("task"))
+		Expect(ev.Deleted).To(BeFalse())
+		Expect(ev.Path).To(Equal(filepath.Join("tasks", "New Task.md")))
+	})
+
+	It("re-reads only the edited page and publishes the new value", func() {
+		state := vaultapi.ScanPageState(cfg)
+		writeFile(filepath.Join(root, "tasks"), "Edit Me", taskFrontmatter(
+			"title: Edit Me",
+			"status: next",
+			"phase: todo",
+		))
+		Expect(pollOnce(&state)).To(Equal(1))
+
+		_, ch, cancel, _ := hub.Subscribe(hub.CurrentSeq())
+		defer cancel()
+
+		writeFile(filepath.Join(root, "tasks"), "Edit Me", taskFrontmatter(
+			"title: Edit Me",
+			"status: in_progress",
+			"phase: execution",
+		))
+		Expect(pollOnce(&state)).To(Equal(1))
+
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("in_progress"))
+
+		var ev stream.Event
+		Eventually(ch, time.Second).Should(Receive(&ev))
+		Expect(ev.Deleted).To(BeFalse())
+	})
+
+	It("removes a deleted page and publishes the delete", func() {
+		state := vaultapi.ScanPageState(cfg)
+		writeFile(filepath.Join(root, "tasks"), "Delete Me", taskFrontmatter(
+			"title: Delete Me",
+			"status: next",
+			"phase: todo",
+		))
+		Expect(pollOnce(&state)).To(Equal(1))
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+
+		_, ch, cancel, _ := hub.Subscribe(hub.CurrentSeq())
+		defer cancel()
+
+		Expect(os.Remove(filepath.Join(root, "tasks", "Delete Me.md"))).To(Succeed())
+		Expect(pollOnce(&state)).To(Equal(1))
+
+		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(BeEmpty())
+
+		var ev stream.Event
+		Eventually(ch, time.Second).Should(Receive(&ev))
+		Expect(ev.Deleted).To(BeTrue())
+		Expect(ev.Path).To(Equal(filepath.Join("tasks", "Delete Me.md")))
+	})
+
+	It("leaves the index untouched when no page moved", func() {
+		state := vaultapi.ScanPageState(cfg)
+		writeFile(filepath.Join(root, "tasks"), "Stable", taskFrontmatter(
+			"title: Stable",
+			"status: next",
+			"phase: todo",
+		))
+		Expect(pollOnce(&state)).To(Equal(1))
+		Expect(pollOnce(&state)).To(Equal(0))
+		Expect(pollOnce(&state)).To(Equal(0))
+	})
+
+	It("refuses a change outside the configured page directories", func() {
+		Expect(vaultapi.ApplyPageChange(ctx, index, store, vaultapi.PageChange{
+			Name: "elsewhere",
+			Path: filepath.Join("notes", "elsewhere.md"),
+		})).To(BeFalse())
+	})
+})

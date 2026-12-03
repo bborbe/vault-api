@@ -1,0 +1,167 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package vaultapi
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/golang/glog"
+)
+
+// PageState is a per-file change signal for one vault's page directories: each
+// markdown page's size and modification time, keyed by its vault-relative path.
+// A single-file edit moves exactly one entry, so an attached vault can be kept
+// current by reading only the pages that changed instead of rebuilding the whole
+// tree. It is the incremental counterpart of Fingerprint, which only answers
+// "did anything change" and cannot say which page.
+type PageState map[string]PageFileState
+
+// PageFileState is one page file's change signal.
+type PageFileState struct {
+	Size    int64
+	ModTime time.Time
+}
+
+// PageChange is one page an attached vault's index must re-read, or drop.
+type PageChange struct {
+	// Name is the bare page name, without the .md extension.
+	Name string
+	// Path is the vault-relative page path the index stores, e.g. "tasks/Foo.md".
+	Path string
+	// Deleted is true when the file no longer exists.
+	Deleted bool
+}
+
+// ScanPageState walks the three page directories once (ReadDir + stat, no file
+// reads, no recursion) and returns every markdown page's state keyed by its
+// vault-relative path. A directory that cannot be read contributes nothing, the
+// same tolerance PageFingerprint has.
+func ScanPageState(cfg Config) PageState {
+	state := PageState{}
+	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
+		if dir == "" {
+			continue
+		}
+		entries, err := os.ReadDir(filepath.Join(cfg.VaultPath, dir))
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				continue
+			}
+			rel := filepath.Join(dir, entry.Name())
+			state[rel] = PageFileState{Size: info.Size(), ModTime: info.ModTime()}
+		}
+	}
+	return state
+}
+
+// DiffPageState returns the pages that differ between prev and next: a page
+// whose size or modification time moved, a page that appeared, and a page that
+// disappeared (Deleted). The result is sorted by path so a caller applies changes
+// in a stable order. Neither map is mutated.
+func DiffPageState(prev, next PageState) []PageChange {
+	changes := make([]PageChange, 0)
+	for path, cur := range next {
+		old, ok := prev[path]
+		if ok && old.Size == cur.Size && old.ModTime.Equal(cur.ModTime) {
+			continue
+		}
+		changes = append(changes, pageChangeFor(path, false))
+	}
+	for path := range prev {
+		if _, ok := next[path]; ok {
+			continue
+		}
+		changes = append(changes, pageChangeFor(path, true))
+	}
+	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
+	return changes
+}
+
+// pageChangeFor derives a page's bare name from its vault-relative path. The
+// entity kind is resolved by ApplyPageChange against the index's configured page
+// directories, so a path outside them is refused there rather than guessed here.
+func pageChangeFor(path string, deleted bool) PageChange {
+	return PageChange{
+		Name:    strings.TrimSuffix(filepath.Base(path), ".md"),
+		Path:    path,
+		Deleted: deleted,
+	}
+}
+
+// ApplyPageChange applies one page change to an attached vault's index: a
+// changed or new page is re-read and upserted, a deleted page is removed. It is
+// the incremental counterpart of applyOneEvent, so an attached vault pays one
+// page read per change instead of a full rebuild over the whole tree. It returns
+// false when the change could not be applied (an unreadable page, or a path
+// outside the page directories); the caller then falls back to a full rebuild.
+func ApplyPageChange(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	change PageChange,
+) bool {
+	dir, kind, ok := index.pageDirKind(change.Path)
+	if !ok {
+		return false
+	}
+	if change.Deleted {
+		switch kind {
+		case "task":
+			// A page the index rejected has no row to remove, so the invalid
+			// bookkeeping is cleared independently of the Remove result.
+			index.RemoveTask(change.Path)
+			index.ClearInvalidTask(change.Name)
+		case "goal":
+			index.RemoveGoal(change.Path)
+			index.ClearInvalidGoal(change.Name)
+		case "topic":
+			index.RemoveTopic(change.Path)
+		}
+		return true
+	}
+	page, err := store.ReadPage(ctx, index.cfg.VaultPath, dir, change.Name)
+	if err != nil {
+		glog.Warningf("attached watch: reading %q failed, rebuilding: %v", change.Name, err)
+		return false
+	}
+	switch kind {
+	case "goal":
+		index.UpsertGoal(ctx, page)
+	case "topic":
+		index.UpsertTopic(ctx, page)
+	default:
+		index.UpsertTask(ctx, page)
+	}
+	return true
+}
+
+// pageDirKind maps a vault-relative page path to the configured page directory
+// and its entity kind. A path whose directory matches none of the three is not a
+// page this index serves.
+func (i *Index) pageDirKind(path string) (dir, kind string, ok bool) {
+	seg := filepath.Dir(path)
+	switch {
+	case i.cfg.TasksDir != "" && seg == i.cfg.TasksDir:
+		return i.cfg.TasksDir, "task", true
+	case i.cfg.GoalsDir != "" && seg == i.cfg.GoalsDir:
+		return i.cfg.GoalsDir, "goal", true
+	case i.cfg.TopicsDir != "" && seg == i.cfg.TopicsDir:
+		return i.cfg.TopicsDir, "topic", true
+	}
+	return "", "", false
+}
