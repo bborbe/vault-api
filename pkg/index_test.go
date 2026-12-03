@@ -110,6 +110,41 @@ var _ = Describe("Index", func() {
 		Expect(index.Head()).To(Equal("bbbbbbbb"))
 	})
 
+	It("abandons a build whose page set changes without HEAD moving", func() {
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		writeHead(vaultPath, "aaaaaaaa")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.Built()).To(BeTrue())
+
+		// git-rest's `git merge --ff-only` writes the files first and moves HEAD
+		// afterwards, so a build can read a mix of two commits while HEAD is unchanged
+		// at both ends. The head guard cannot see that; the page-set comparison can.
+		touching := &contentWritingStorage{
+			PageStorage: store,
+			path:        filepath.Join(tasksDir, "Alpha.md"),
+			content: taskFrontmatter(
+				"status: completed",
+				"phase: done",
+				"task_identifier: 11111111-1111-1111-1111-111111111111",
+			),
+		}
+		Expect(index.Build(ctx, touching)).To(Succeed())
+
+		// Abandoned: the published set is still the one read before the write.
+		Expect(index.Head()).To(Equal("aaaaaaaa"))
+		open, _, _ := index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		Expect(open).To(HaveLen(1))
+
+		// The next stable build converges on what is on disk.
+		Expect(index.Build(ctx, store)).To(Succeed())
+		open, _, _ = index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		Expect(open).To(BeEmpty())
+	})
+
 	It("leaves the index unbuilt when the first build straddles a commit", func() {
 		writeFile(tasksDir, "Alpha", taskFrontmatter(
 			"status: in_progress",
@@ -780,5 +815,41 @@ func (s *headMovingStorage) ReadPage(
 		s.moved = true
 		writeHead(s.vaultPath, s.newHead)
 	}
+	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
+}
+
+// contentWritingStorage rewrites one page on the first read, without touching
+// HEAD — the shape of git-rest writing files before it moves the ref.
+type contentWritingStorage struct {
+	storage.PageStorage
+	path    string
+	content string
+	written bool
+}
+
+func (s *contentWritingStorage) touch() {
+	if s.written {
+		return
+	}
+	s.written = true
+	Expect(os.WriteFile(s.path, []byte(s.content), 0o600)).To(Succeed())
+}
+
+func (s *contentWritingStorage) ListPages(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+) ([]*domain.Page, error) {
+	s.touch()
+	return s.PageStorage.ListPages(ctx, vaultPath, pagesDir)
+}
+
+func (s *contentWritingStorage) ReadPage(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+	name string,
+) (*domain.Page, error) {
+	s.touch()
 	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
 }
