@@ -261,6 +261,22 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 	// measured 2026-12-03, where the index served the right number of in_progress
 	// tasks with the wrong membership for minutes at a time.
 	head := ResolveHead(i.cfg.VaultPath)
+	// Snapshot the page set's identity BEFORE the reads, and compare it after them.
+	// The head check below only sees HEAD move; git-rest's `git merge --ff-only`
+	// writes the files first and moves HEAD afterwards, so a build that reads during
+	// that window sees a mix of two commits while HEAD is unchanged at both ends and
+	// is published as if it belonged to one commit. That is the failure measured
+	// 2026-12-03: the index served the right NUMBER of `in_progress` tasks with the
+	// wrong membership, and no head-based guard can see it. A changed page set means
+	// the build read across a write, so it is abandoned like a moved head.
+	before, beforeErr := captureTreeState(i.cfg.VaultPath, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
+	if beforeErr != nil {
+		// The comparison is the only content-level guard there is; running a build
+		// that cannot be checked would reintroduce exactly the mix it exists to stop.
+		glog.Warningf("index build skipped: cannot capture the page set before reading: %v", beforeErr)
+		i.markUnbuilt()
+		return beforeErr
+	}
 	pages := newBuildPageIndex(store)
 	tasks, taskInvalid, taskWarnings, taskByID, sets, err := i.buildTasks(ctx, pages)
 	if err != nil {
@@ -276,6 +292,23 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 	if err != nil {
 		i.markUnbuilt()
 		return err
+	}
+	after, afterErr := captureTreeState(i.cfg.VaultPath, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
+	if afterErr != nil {
+		glog.Warningf("index build abandoned: cannot capture the page set after reading: %v", afterErr)
+		return nil
+	}
+	if !treeStateEqual(before, after) {
+		// A page was written while this build was reading, so its set is a mix of two
+		// states of the tree. Keep the previous index and let the refresh loop (or the
+		// next fresh read) rebuild from a stable tree.
+		glog.Warningf(
+			"index build abandoned: the page set changed while it was reading "+
+				"(%d pages before, %d after); keeping the current index",
+			len(before),
+			len(after),
+		)
+		return nil
 	}
 
 	i.mu.Lock()
