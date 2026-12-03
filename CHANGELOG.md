@@ -4,6 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- feat: **`vault-api` ships darwin/linux binary archives and a Homebrew cask.** A GoReleaser config builds `darwin`/`linux` on `amd64`/`arm64`, injects the tag into `pkg/version.Version`, and publishes a `vault-api` cask to `bborbe/homebrew-tap`, so the tool installs with `brew install --cask bborbe/tap/vault-api` and upgrades with `brew upgrade` instead of a hand-copied binary. The workflow triggers on `release: published`, not tag push, so every auto-tagged merge does not publish a cask.
 - feat: **`vault-api --version` reports the build version.** A `pkg/version` package holds `Version`, injected by the release build's ldflags, and `main` answers `--version` / `-version` before `service.Main` — whose flag parser exits 4 on an undeclared flag, so the check cannot live there. `-v` stays glog's verbosity flag. This is what the Homebrew cask's install probe reads the released tag from.
 
 ## v0.46.3
