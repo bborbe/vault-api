@@ -761,8 +761,8 @@ func writeHead(vaultPath, sha string) {
 	)).To(Succeed())
 }
 
-// headMovingStorage moves the vault's HEAD during a listing, simulating git-rest
-// checking out a new commit while the index is reading the working tree.
+// headMovingStorage moves the vault's HEAD on the first page read, simulating
+// git-rest checking out a new commit while the index is reading the working tree.
 type headMovingStorage struct {
 	storage.PageStorage
 	vaultPath string
