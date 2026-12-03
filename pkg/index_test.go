@@ -7,6 +7,7 @@ package vaultapi_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -108,6 +109,64 @@ var _ = Describe("Index", func() {
 		// The head stays behind the tree, so the refresh loop rebuilds and converges.
 		Expect(index.Build(ctx, store)).To(Succeed())
 		Expect(index.Head()).To(Equal("bbbbbbbb"))
+	})
+
+	It("reads the committed tree, not a working tree that diverges from HEAD", func() {
+		// The working tree is what git-rest mutates in place, and it can lag HEAD:
+		// measured 2026-12-03, the in-cluster index served a set that omitted 10 tasks
+		// present at its own HEAD. Building from the commit makes the index a function
+		// of the commit alone, so an uncommitted or stale working file cannot change
+		// what is served.
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		writeFile(goalsDir, "Some Goal", "---\nstatus: in_progress\n---\nbody\n")
+		initAndCommit(vaultPath, "seed")
+		Expect(vaultapi.ResolveHead(vaultPath)).NotTo(BeEmpty())
+
+		// A working-tree edit that is never committed — the shape of a checkout that
+		// is behind its ref.
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: completed",
+			"phase: done",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+
+		Expect(index.Build(ctx, store)).To(Succeed())
+		open, _, _ := index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		Expect(open).To(HaveLen(1))
+		Expect(open[0].Title).To(Equal("Alpha"))
+		// A goal read from the export must still be relativized against the export
+		// root: against the live vault path the Rel fails and Path becomes an
+		// absolute temp path, which then stops matching on upsert and delete.
+		goals, _, _ := index.QueryGoals()
+		Expect(goals).To(HaveLen(1))
+		Expect(goals[0].Path).To(Equal("24 Goals/Some Goal.md"))
+	})
+
+	It("publishes a build that read an export even when HEAD moves while it reads", func() {
+		// The export is the content of the head it names, so a commit landing mid-read
+		// cannot make it a mix. Abandoning here is what made the ownership run fail:
+		// measured 2026-12-03, two abandoned rebuilds during git-ai-sync's ~40 s commit
+		// cadence turned a fresh read into a 503 and the 17:15Z push failed.
+		writeFile(tasksDir, "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		initAndCommit(vaultPath, "seed")
+		head := vaultapi.ResolveHead(vaultPath)
+		Expect(head).NotTo(BeEmpty())
+
+		moving := &headMovingStorage{PageStorage: store, vaultPath: vaultPath, newHead: "bbbbbbbb"}
+		Expect(index.Build(ctx, moving)).To(Succeed())
+
+		Expect(index.Built()).To(BeTrue())
+		Expect(index.Head()).To(Equal(head))
+		open, _, _ := index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		Expect(open).To(HaveLen(1))
 	})
 
 	It("abandons a build whose page set changes without HEAD moving", func() {
@@ -777,6 +836,23 @@ func writeFetchHead(vaultPath string, fetchedAt time.Time) {
 		),
 	).To(Succeed())
 	Expect(os.Chtimes(path, fetchedAt, fetchedAt)).To(Succeed())
+}
+
+// initAndCommit makes vaultPath a real git repository and commits everything in
+// it, so a build can export the commit instead of reading the working tree.
+func initAndCommit(vaultPath, message string) {
+	run := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", vaultPath}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+	}
+	run("init", "-q")
+	run("add", "-A")
+	run("commit", "-q", "-m", message)
 }
 
 // writeHead gives the test vault a git HEAD that ResolveHead can read, pointing

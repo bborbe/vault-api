@@ -124,6 +124,12 @@ type Index struct {
 	// does not move HEAD leaves head current over a stale set — exactly the case
 	// RebuildFresh exists to refuse.
 	publishes uint64
+	// publishedFromExport records that the last published set was read from an
+	// immutable export of the head it names, rather than from the live working tree.
+	// Such a set is consistent for that head even if the tree has since moved, so a
+	// fresh read can answer from it instead of retrying into a 503 while commits keep
+	// landing. Guarded by mu.
+	publishedFromExport bool
 	// buildMu serializes every Build — the refresh loop's, the startup build's and
 	// RebuildFresh's alike. Without it two builds can overlap: one that read the
 	// tree before a fresh rebuild can publish its set after that rebuild returned,
@@ -248,19 +254,22 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 // the published set stable past the build itself (RebuildFreshQuery) call this
 // so no other build can swap a different set in before they read it.
 func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) error {
-	generation, head, before, err := i.snapshotBeforeReads()
+	snap, err := i.snapshotBeforeReads()
+	if snap.cleanup != nil {
+		defer snap.cleanup()
+	}
 	if err != nil {
 		return err
 	}
 	pages := newBuildPageIndex(store)
-	result, err := i.readPages(ctx, pages)
+	result, err := i.readPages(ctx, pages, snap.root)
 	if err != nil {
 		return err
 	}
-	if !i.pageSetStable(before) {
+	if !i.pageSetStable(snap.root, snap.before) {
 		return nil
 	}
-	if !i.publishIfUnmoved(generation, head, result) {
+	if !i.publishIfUnmoved(snap, result) {
 		return nil
 	}
 
@@ -270,40 +279,58 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 	return nil
 }
 
-// snapshotBeforeReads captures the three things a build must compare against
-// after its reads: the index generation, the tree HEAD and the page set's
-// identity. All three are taken BEFORE the reads because the reads run outside
-// the lock and take seconds over a full vault.
+// buildSnapshot is everything a build must compare against after its reads: the
+// index generation, the tree HEAD, the root the pages are read from, the page
+// set's identity, and whether that root is an export of HEAD.
+type buildSnapshot struct {
+	generation uint64
+	head       string
+	root       string
+	before     treeState
+	fromExport bool
+	cleanup    func()
+}
+
+// snapshotBeforeReads captures the build's pre-read state. Everything here is
+// taken BEFORE the reads because the reads run outside the lock and take seconds
+// over a full vault.
 //
 //   - The generation catches a write committed mid-build: committing this build's
 //     snapshot would overwrite that write's upsert with a view of the tree that
 //     predates it, re-opening the 404 the upsert exists to close.
-//   - The head catches a checkout landing mid-build: the pages come from a live
-//     working tree that git-rest mutates in place, so the snapshot can hold a mix
-//     of two commits' pages, and stamping the post-read head over that mix
-//     publishes a set that belongs to no commit.
-//   - The page set catches the window the head check cannot see: git-rest's
-//     `git merge --ff-only` writes the files first and moves HEAD afterwards, so
-//     a build reading during that window sees a mix while HEAD is unchanged at
-//     both ends. Measured 2026-12-03 — the index served the right NUMBER of
-//     `in_progress` tasks with the wrong membership for minutes at a time.
-func (i *Index) snapshotBeforeReads() (uint64, string, treeState, error) {
-	generation := i.currentGeneration()
-	head := ResolveHead(i.cfg.VaultPath)
-	before, err := captureTreeState(
-		i.cfg.VaultPath,
-		i.cfg.TasksDir,
-		i.cfg.GoalsDir,
-		i.cfg.TopicsDir,
-	)
+//   - The head catches a checkout landing mid-build: a snapshot can hold a mix of
+//     two commits' pages, and stamping the post-read head over that mix publishes
+//     a set that belongs to no commit.
+//   - The root is the COMMITTED tree where possible, not the live working tree.
+//     git-rest mutates the working tree in place and it can be persistently ahead
+//     of, behind or mid-write against the ref: measured 2026-12-03,
+//     `vault-api-personal` served a set that omitted 10 tasks present at its own
+//     HEAD, and neither a HEAD guard nor a page-set guard can correct a checkout
+//     that is simply stale. Exporting HEAD makes the index a function of the
+//     commit alone.
+//   - The page set is the only content-level guard on the fallback path (no git,
+//     or an export that failed), where the pages still come from the live tree and
+//     `git merge --ff-only` can move files before it moves HEAD.
+//
+// The returned snapshot is always non-nil, so the caller can defer its cleanup
+// before checking the error.
+func (i *Index) snapshotBeforeReads() (*buildSnapshot, error) {
+	snap := &buildSnapshot{
+		generation: i.currentGeneration(),
+		head:       ResolveHead(i.cfg.VaultPath),
+	}
+	snap.root, snap.cleanup = i.buildRootFor(snap.head)
+	snap.fromExport = snap.cleanup != nil
+	before, err := captureTreeState(snap.root, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
 	if err != nil {
 		// The comparison is the only content-level guard there is; running a build
 		// that cannot be checked would reintroduce exactly the mix it exists to stop.
 		glog.Warningf("index build skipped: cannot capture the page set before reading: %v", err)
 		i.markUnbuilt()
-		return 0, "", nil, err
+		return snap, err
 	}
-	return generation, head, before, nil
+	snap.before = before
+	return snap, nil
 }
 
 // buildResult is one build's read output, held until publishIfUnmoved swaps it in.
@@ -322,15 +349,20 @@ type buildResult struct {
 	topicByID     map[string]int
 }
 
-// readPages reads the task, goal and topic pages into one result. A failed read
-// marks the index unbuilt so Readiness reports it while the previous data keeps
-// serving.
-func (i *Index) readPages(ctx context.Context, pages pageindex.PageIndex) (*buildResult, error) {
+// readPages reads the task, goal and topic pages under root into one result. A
+// failed read marks the index unbuilt so Readiness reports it while the previous
+// data keeps serving.
+func (i *Index) readPages(
+	ctx context.Context,
+	pages pageindex.PageIndex,
+	root string,
+) (*buildResult, error) {
 	result := &buildResult{}
 	var err error
 	result.tasks, result.invalidTasks, result.taskWarnings, result.taskByID, result.taskSets, err = i.buildTasks(
 		ctx,
 		pages,
+		root,
 	)
 	if err != nil {
 		i.markUnbuilt()
@@ -339,12 +371,13 @@ func (i *Index) readPages(ctx context.Context, pages pageindex.PageIndex) (*buil
 	result.goals, result.invalidGoals, result.goalWarnings, result.goalByID, err = i.buildGoals(
 		ctx,
 		pages,
+		root,
 	)
 	if err != nil {
 		i.markUnbuilt()
 		return nil, err
 	}
-	result.topics, result.topicWarnings, result.topicByID, err = i.buildTopics(ctx, pages)
+	result.topics, result.topicWarnings, result.topicByID, err = i.buildTopics(ctx, pages, root)
 	if err != nil {
 		i.markUnbuilt()
 		return nil, err
@@ -353,11 +386,11 @@ func (i *Index) readPages(ctx context.Context, pages pageindex.PageIndex) (*buil
 }
 
 // pageSetStable reports whether the page set still matches the pre-read capture.
-// A page written while the build was reading means its set is a mix of two
-// states of the tree, so the caller keeps the previous index and lets the
-// refresh loop (or the next fresh read) rebuild from a stable tree.
-func (i *Index) pageSetStable(before treeState) bool {
-	after, err := captureTreeState(i.cfg.VaultPath, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
+// A page written while the build was reading means its set is a mix of two states
+// of the tree, so the caller keeps the previous index and lets the refresh loop
+// (or the next fresh read) rebuild from a stable tree.
+func (i *Index) pageSetStable(root string, before treeState) bool {
+	after, err := captureTreeState(root, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
 	if err != nil {
 		glog.Warningf("index build abandoned: cannot capture the page set after reading: %v", err)
 		return false
@@ -374,13 +407,14 @@ func (i *Index) pageSetStable(before treeState) bool {
 	return false
 }
 
-// publishIfUnmoved swaps the read results in only if nothing committed and the
-// tree did not move while the build was reading. It reports whether it published:
-// an abandonment leaves the previous set in place, so Build returns nil for both
-// outcomes and this return value is what separates them.
-func (i *Index) publishIfUnmoved(generation uint64, head string, result *buildResult) bool {
+// publishIfUnmoved swaps the read results in only if nothing committed and, on a
+// build that read the live tree, the tree did not move while it was reading. It
+// reports whether it published: an abandonment leaves the previous set in place,
+// so Build returns nil for both outcomes and this return value is what separates
+// them.
+func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool {
 	i.mu.Lock()
-	if i.generation != generation {
+	if i.generation != snap.generation {
 		// A write committed while this build was reading. Committing the snapshot
 		// would drop it, so the build is abandoned rather than applied: the index
 		// keeps serving what it had (which includes the write), `head` stays behind
@@ -389,27 +423,43 @@ func (i *Index) publishIfUnmoved(generation uint64, head string, result *buildRe
 		glog.Warningf(
 			"index build abandoned: a write committed while it was reading; "+
 				"keeping the current index (generation %d -> %d)",
-			generation,
+			snap.generation,
 			i.currentGeneration(),
 		)
 		return false
 	}
-	if current := ResolveHead(i.cfg.VaultPath); current != head {
-		// The tree moved while this build was reading, so its pages are a mix of
-		// two commits. Publishing it would stamp the newer head over older content
-		// and the refresh loop would never rebuild; keep the previous index (or
-		// stay unbuilt on a first build) and let the loop retry on its next tick.
-		i.mu.Unlock()
-		glog.Warningf(
-			"index build abandoned: the tree moved while it was reading (%s -> %s); "+
-				"keeping the current index",
-			head,
+	if current := ResolveHead(i.cfg.VaultPath); current != snap.head {
+		// A build that read the live working tree has pages that are a mix of two
+		// commits, so publishing it would stamp the newer head over older content and
+		// the refresh loop would never rebuild. A build that read an EXPORT is not in
+		// that position: the export is the content of `head` exactly, so the set is
+		// consistent and belongs to the head it names. Abandoning it there costs the
+		// caller a 503 for no reason — measured 2026-12-03, the 17:15Z ownership run
+		// failed with `fresh task read failed: context canceled` after two abandoned
+		// rebuilds while git-ai-sync committed every ~40 s, so the metric went an hour
+		// stale. Publishing it keeps the index behind the tree for one refresh tick,
+		// which is what the loop is for.
+		if !snap.fromExport {
+			i.mu.Unlock()
+			glog.Warningf(
+				"index build abandoned: the tree moved while it was reading (%s -> %s); "+
+					"keeping the current index",
+				snap.head,
+				current,
+			)
+			return false
+		}
+		glog.Infof(
+			"index build published for %s although the tree moved to %s while it read; "+
+				"the export pins the content to %s and the refresh loop rebuilds on its next tick",
+			snap.head,
 			current,
+			snap.head,
 		)
-		return false
 	}
 	i.generation++
 	i.publishes++
+	i.publishedFromExport = snap.fromExport
 	i.tasks = result.tasks
 	i.invalidTasks = result.invalidTasks
 	i.taskWarnings = result.taskWarnings
@@ -423,7 +473,7 @@ func (i *Index) publishIfUnmoved(generation uint64, head string, result *buildRe
 	i.topicWarnings = result.topicWarnings
 	i.topicByID = result.topicByID
 	i.verifiedAt = time.Now()
-	i.head = head
+	i.head = snap.head
 	i.built = true
 	i.mu.Unlock()
 	return true
@@ -511,8 +561,9 @@ func openTasksByState(tasks []TaskItem) map[OpenTaskKey]int {
 func (i *Index) buildTasks(
 	ctx context.Context,
 	pages pageindex.PageIndex,
+	root string,
 ) ([]TaskItem, map[string]string, int, map[string]int, taskSets, error) {
-	dir := filepath.Join(i.cfg.VaultPath, i.cfg.TasksDir)
+	dir := filepath.Join(root, i.cfg.TasksDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		return nil, nil, 0, nil, taskSets{}, err
@@ -521,7 +572,7 @@ func (i *Index) buildTasks(
 	// Questions section while reading the file, so the projection carries them at
 	// no extra I/O. Reading the pages and then re-reading each body would turn one
 	// index pass into an N+1 over the vault.
-	entries, err := pages.ListEntries(ctx, i.cfg.VaultPath, i.cfg.TasksDir)
+	entries, err := pages.ListEntries(ctx, root, i.cfg.TasksDir)
 	if err != nil {
 		return nil, nil, 0, nil, taskSets{}, err
 	}
@@ -546,7 +597,7 @@ func (i *Index) buildTasks(
 	}
 
 	for _, entry := range entries {
-		item, reason, ok := i.taskItem(entry.Page, entry.OpenQuestions)
+		item, reason, ok := i.taskItem(entry.Page, entry.OpenQuestions, root)
 		if !ok {
 			warnings++
 			invalid[slugify(entry.Page.Name)] = reason
@@ -628,7 +679,7 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 		)
 		return
 	}
-	item, _, ok := i.taskItem(page, openQuestions)
+	item, _, ok := i.taskItem(page, openQuestions, i.cfg.VaultPath)
 	if !ok {
 		// A page the full build would exclude must not enter through the write
 		// path either, and a page that just became invalid must leave the index.
@@ -793,6 +844,7 @@ func removeByPath[T any](items []T, pathOf func(T) string, path string) ([]T, T,
 func (i *Index) taskItem(
 	page *domain.Page,
 	openQuestions []domain.OpenQuestion,
+	root string,
 ) (TaskItem, string, bool) {
 	task := domain.NewTask(page.RawMap(), page.FileMetadata, page.Content)
 
@@ -823,7 +875,7 @@ func (i *Index) taskItem(
 		ID:                     id,
 		TaskIdentifierPrevious: task.GetString("task_identifier_previous"),
 		Title:                  page.Name,
-		Path:                   relPath(i.cfg.VaultPath, page.FilePath),
+		Path:                   relPath(root, page.FilePath),
 		Status:                 string(status),
 		Phase:                  phase,
 		TaskType:               task.GetString("task_type"),
@@ -915,13 +967,14 @@ func openQuestionsFromContent(
 func (i *Index) buildGoals(
 	ctx context.Context,
 	pages pageindex.PageIndex,
+	root string,
 ) ([]GoalItem, map[string]string, int, map[string]int, error) {
-	dir := filepath.Join(i.cfg.VaultPath, i.cfg.GoalsDir)
+	dir := filepath.Join(root, i.cfg.GoalsDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
-	listed, err := pages.ListPages(ctx, i.cfg.VaultPath, i.cfg.GoalsDir)
+	listed, err := pages.ListPages(ctx, root, i.cfg.GoalsDir)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
@@ -955,7 +1008,7 @@ func (i *Index) buildGoals(
 				continue
 			}
 		}
-		item := i.goalItem(page)
+		item := i.goalItem(page, root)
 		idx := len(goals)
 		goals = append(goals, item)
 		registerGoalKeys(byID, item, idx)
@@ -966,7 +1019,7 @@ func (i *Index) buildGoals(
 
 // goalItem projects one goal page. Build and UpsertGoal share it so an upserted
 // goal describes a page exactly as a built one does.
-func (i *Index) goalItem(page *domain.Page) GoalItem {
+func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 	themes := page.GetStringSlice("themes")
 	if themes == nil {
 		themes = []string{}
@@ -978,7 +1031,7 @@ func (i *Index) goalItem(page *domain.Page) GoalItem {
 	return GoalItem{
 		ID:        id,
 		Title:     page.Name,
-		Path:      relPath(i.cfg.VaultPath, page.FilePath),
+		Path:      relPath(root, page.FilePath),
 		Status:    page.GetString("status"),
 		Phase:     page.GetString("phase"),
 		Themes:    themes,
@@ -1005,7 +1058,7 @@ func registerGoalKeys(byID map[string]int, item GoalItem, idx int) {
 }
 
 // topicItem projects one topic page; shared by Build and UpsertTopic.
-func (i *Index) topicItem(page *domain.Page) TopicItem {
+func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 	id := page.GetString("topic_identifier")
 	if id == "" {
 		id = slugify(page.Name)
@@ -1021,7 +1074,7 @@ func (i *Index) topicItem(page *domain.Page) TopicItem {
 	return TopicItem{
 		ID:        id,
 		Title:     page.Name,
-		Path:      relPath(i.cfg.VaultPath, page.FilePath),
+		Path:      relPath(root, page.FilePath),
 		Status:    page.GetString("status"),
 		Phase:     page.GetString("phase"),
 		Goals:     goals,
@@ -1051,7 +1104,7 @@ func registerTopicKeys(byID map[string]int, item TopicItem, idx int) {
 // the full build would reject (unknown status) is not indexed: its entry is
 // dropped and recorded invalid, as Build would.
 func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
-	item := i.goalItem(page)
+	item := i.goalItem(page, i.cfg.VaultPath)
 	rejected := false
 	if item.Status != "" {
 		rejected = domain.GoalStatus(item.Status).Validate(ctx) != nil
@@ -1174,7 +1227,7 @@ func clearInvalidEntry(invalid map[string]string, name string) bool {
 // UpsertTopic applies one edited topic page in place, replacing the entry at the
 // same Path or appending.
 func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {
-	item := i.topicItem(page)
+	item := i.topicItem(page, i.cfg.VaultPath)
 	i.mu.Lock()
 	topics := make([]TopicItem, 0, len(i.topics)+1)
 	replaced := false
@@ -1430,11 +1483,12 @@ func (i *Index) queryOwnTopics() ([]TopicItem, int, int64) {
 func (i *Index) buildTopics(
 	ctx context.Context,
 	pages pageindex.PageIndex,
+	root string,
 ) ([]TopicItem, int, map[string]int, error) {
 	if i.cfg.TopicsDir == "" {
 		return []TopicItem{}, 0, map[string]int{}, nil
 	}
-	dir := filepath.Join(i.cfg.VaultPath, i.cfg.TopicsDir)
+	dir := filepath.Join(root, i.cfg.TopicsDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1442,7 +1496,7 @@ func (i *Index) buildTopics(
 		}
 		return nil, 0, nil, err
 	}
-	listed, err := pages.ListPages(ctx, i.cfg.VaultPath, i.cfg.TopicsDir)
+	listed, err := pages.ListPages(ctx, root, i.cfg.TopicsDir)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -1461,7 +1515,7 @@ func (i *Index) buildTopics(
 	topics := make([]TopicItem, 0, len(listed))
 	byID := make(map[string]int, len(listed))
 	for _, page := range listed {
-		topics = append(topics, i.topicItem(page))
+		topics = append(topics, i.topicItem(page, root))
 		idx := len(topics) - 1
 		registerTopicKeys(byID, topics[idx], idx)
 	}

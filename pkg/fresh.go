@@ -71,13 +71,18 @@ func (i *Index) rebuildFreshLocked(ctx context.Context, store storage.PageStorag
 			continue
 		}
 		// Build returns nil both when it published and when it abandoned. Only a
-		// published build advances the publish counter, so require that AND a
-		// still-current HEAD: an abandonment (a write committed while it read, or
-		// the tree moved) leaves the previous set in place, and headIsCurrent alone
-		// cannot tell them apart — a generation bump that does not move HEAD leaves
-		// head current over the stale set, which is the divergence fresh=1 exists
-		// to refuse.
-		if i.publishCount() != before && i.headIsCurrent() {
+		// published build advances the publish counter, so require that AND either a
+		// still-current HEAD or a set read from an export. An abandonment (a write
+		// committed while it read, or the tree moved over a live-tree read) leaves the
+		// previous set in place, and headIsCurrent alone cannot tell them apart — a
+		// generation bump that does not move HEAD leaves head current over the stale
+		// set, which is the divergence fresh=1 exists to refuse.
+		//
+		// An export-backed publish is accepted even when the tree moved: the export is
+		// the content of the head it names, so the set is consistent and at most one
+		// commit behind. Refusing it is what turned git-ai-sync's ~40 s commit cadence
+		// into `503 index_not_fresh` and failed the 2026-12-03 17:15Z ownership run.
+		if i.publishCount() != before && (i.headIsCurrent() || i.lastPublishFromExport()) {
 			return nil
 		}
 	}
@@ -93,6 +98,15 @@ func (i *Index) publishCount() uint64 {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.publishes
+}
+
+// lastPublishFromExport reports whether the last published set came from an
+// immutable export of its head. Such a set is consistent for that head, so it is
+// a valid answer even when the tree has since moved.
+func (i *Index) lastPublishFromExport() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.publishedFromExport
 }
 
 // headIsCurrent reports whether the last successful build's HEAD still matches
