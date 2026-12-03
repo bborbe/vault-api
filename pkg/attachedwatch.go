@@ -68,7 +68,14 @@ func scanPageDir(ctx context.Context, vaultPath, dir string, stamps map[string]P
 		}
 		info, err := entry.Info()
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				// The file vanished between the listing and the stat; the diff will
+				// remove it, which is correct.
+				continue
+			}
+			// Any other error means the scan is incomplete. Omitting the entry would
+			// read as a deletion and drop a live page from the index.
+			return err
 		}
 		stamps[filepath.Join(dir, entry.Name())] = PageStamp{
 			ModTime: info.ModTime(),
