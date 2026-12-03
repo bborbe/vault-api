@@ -71,7 +71,7 @@ type application struct {
 	// AttachedPollInterval is how often each attached (multi-vault) index is
 	// diffed against the page files on disk. A change is applied incrementally and
 	// published as a row change, so this is the attached vault's freshness bound,
-	// not a full-rebuild cadence: the rebuild runs at RefreshInterval instead.
+	// not a full-rebuild cadence: the rebuild runs at attachedFullRebuildInterval.
 	// 1s keeps a change well inside the board's 5s target without a filesystem
 	// watch, whose per-file descriptors a 31k-page vault cannot afford.
 	AttachedPollInterval libtime.Duration `required:"false" arg:"attached-poll-interval" env:"ATTACHED_POLL_INTERVAL" usage:"how often an attached vault's pages are diffed and its changed pages applied (incremental); 0 = 1s"                                                                      default:"1s"`
@@ -282,12 +282,25 @@ func (a *application) attachedTick(
 	if err != nil {
 		// A read failure must not be diffed as "every page vanished": keep the
 		// current index and try again next tick.
-		glog.Warningf("attached watch: scanning %q failed, keeping the index: %v", extra.cfg.VaultName, err)
+		glog.Warningf(
+			"attached watch: scanning %q failed, keeping the index: %v",
+			extra.cfg.VaultName,
+			err,
+		)
 		return state
 	}
 	if state == nil {
 		// First successful scan after a failed startup scan: rebuild rather than
 		// diff against nothing and publish a row per page.
+		a.rebuildAttached(ctx, extra, unavailable)
+		*lastFull = time.Now()
+		return next
+	}
+	if !extra.index.Built() {
+		// A failed or abandoned startup build leaves the index empty or partial;
+		// the incremental path would only ever add to it. Rebuild until a build
+		// succeeds, exactly as the HEAD-gated loop did, rather than serving a
+		// partial vault for up to the backstop interval.
 		a.rebuildAttached(ctx, extra, unavailable)
 		*lastFull = time.Now()
 		return next

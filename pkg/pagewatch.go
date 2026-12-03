@@ -61,26 +61,44 @@ func ScanPageState(cfg Config) (PageState, error) {
 		if dir == "" {
 			continue
 		}
-		entries, err := os.ReadDir(filepath.Join(cfg.VaultPath, dir))
-		if err != nil {
-			if stderrors.Is(err, fs.ErrNotExist) {
-				continue
-			}
+		if err := scanPageDir(state, cfg.VaultPath, dir); err != nil {
 			return nil, err
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil {
-				continue
-			}
-			rel := filepath.Join(dir, entry.Name())
-			state[rel] = PageFileState{Size: info.Size(), ModTime: info.ModTime()}
 		}
 	}
 	return state, nil
+}
+
+// scanPageDir records every markdown page in one directory into state. A missing
+// directory contributes nothing; any other read failure is returned, so the
+// caller keeps the previous state instead of diffing a partial scan as deletes.
+func scanPageDir(state PageState, vaultPath, dir string) error {
+	entries, err := os.ReadDir(filepath.Join(vaultPath, dir))
+	if err != nil {
+		if stderrors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			// Gone between ReadDir and stat is a real delete; anything else is a
+			// read failure, and treating it as a delete would drop a page that
+			// still exists.
+			if stderrors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		state[filepath.Join(dir, entry.Name())] = PageFileState{
+			Size:    info.Size(),
+			ModTime: info.ModTime(),
+		}
+	}
+	return nil
 }
 
 // DiffPageState returns the pages that differ between prev and next: a page
@@ -168,13 +186,17 @@ func ApplyPageChange(
 // and its entity kind. A path whose directory matches none of the three is not a
 // page this index serves.
 func (i *Index) pageDirKind(path string) (dir, kind string, ok bool) {
-	seg := filepath.Dir(path)
+	// Clean both sides: ScanPageState builds the path with filepath.Join (already
+	// clean), but a configured directory may carry a trailing slash or a leading
+	// "./", and a raw comparison would silently defeat the incremental path for
+	// that vault.
+	seg := filepath.Clean(filepath.Dir(path))
 	switch {
-	case i.cfg.TasksDir != "" && seg == i.cfg.TasksDir:
+	case i.cfg.TasksDir != "" && seg == filepath.Clean(i.cfg.TasksDir):
 		return i.cfg.TasksDir, "task", true
-	case i.cfg.GoalsDir != "" && seg == i.cfg.GoalsDir:
+	case i.cfg.GoalsDir != "" && seg == filepath.Clean(i.cfg.GoalsDir):
 		return i.cfg.GoalsDir, "goal", true
-	case i.cfg.TopicsDir != "" && seg == i.cfg.TopicsDir:
+	case i.cfg.TopicsDir != "" && seg == filepath.Clean(i.cfg.TopicsDir):
 		return i.cfg.TopicsDir, "topic", true
 	}
 	return "", "", false

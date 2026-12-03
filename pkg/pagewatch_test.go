@@ -33,10 +33,15 @@ var _ = Describe("Attached page watch", func() {
 		var err error
 		root, err = os.MkdirTemp("", "vault-api-pagewatch")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(os.MkdirAll(filepath.Join(root, "tasks"), 0o700)).To(Succeed())
-		cfg = vaultapi.Config{VaultPath: root, VaultName: "attached", TasksDir: "tasks"}
+		for _, dir := range []string{"tasks", "goals", "topics"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o700)).To(Succeed())
+		}
+		cfg = vaultapi.Config{
+			VaultPath: root, VaultName: "attached",
+			TasksDir: "tasks", GoalsDir: "goals", TopicsDir: "topics",
+		}
 		storageConfig := storage.DefaultConfig()
-		storageConfig.TasksDir = "tasks"
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "tasks", "goals", "topics"
 		store = storage.NewPageStorage(storageConfig)
 		index = vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
 		Expect(index.Build(ctx, store)).To(Succeed())
@@ -163,6 +168,31 @@ var _ = Describe("Attached page watch", func() {
 			Name: "elsewhere",
 			Path: filepath.Join("notes", "elsewhere.md"),
 		})).To(BeFalse())
+	})
+
+	It("upserts and removes a goal page and a topic page", func() {
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
+
+		writeFile(filepath.Join(root, "goals"), "A Goal", "---\npage_type: goal\nstatus: in_progress\n---\n\nBody\n")
+		writeFile(filepath.Join(root, "topics"), "A Topic", "---\npage_type: topic\n---\n\nBody\n")
+		Expect(pollOnce(&state)).To(Equal(2))
+
+		goals, _, _ := index.QueryGoals()
+		Expect(goals).To(HaveLen(1))
+		Expect(goals[0].Title).To(Equal("A Goal"))
+		topics, _, _ := index.QueryTopics()
+		Expect(topics).To(HaveLen(1))
+		Expect(topics[0].Title).To(Equal("A Topic"))
+
+		Expect(os.Remove(filepath.Join(root, "goals", "A Goal.md"))).To(Succeed())
+		Expect(os.Remove(filepath.Join(root, "topics", "A Topic.md"))).To(Succeed())
+		Expect(pollOnce(&state)).To(Equal(2))
+
+		goals, _, _ = index.QueryGoals()
+		Expect(goals).To(BeEmpty())
+		topics, _, _ = index.QueryTopics()
+		Expect(topics).To(BeEmpty())
 	})
 
 	It("errors on an unreadable vault path but tolerates a missing page directory", func() {
