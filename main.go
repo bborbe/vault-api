@@ -237,17 +237,9 @@ const attachedWatchInterval = 2 * time.Second
 // modification time moved, so a change costs one file read, not an index rebuild.
 func (a *application) attachedWatch(extra attachedVault) run.Func {
 	return func(ctx context.Context) error {
-		// A failed startup build leaves the index unbuilt; the poll path retries it
-		// on its next tick, so the watch path must too.
-		if !extra.index.Built() {
-			if err := extra.index.Build(ctx, extra.store); err != nil {
-				glog.Warningf(
-					"attached watch: initial build for %s failed: %v",
-					extra.cfg.VaultName,
-					err,
-				)
-			}
-		}
+		// Baseline before the build: a change that lands while the build reads is
+		// then caught by the next diff, instead of being folded into the baseline
+		// and never applied.
 		stamps, err := vaultapi.ScanPageStamps(ctx, extra.cfg)
 		if err != nil {
 			glog.Warningf(
@@ -257,6 +249,21 @@ func (a *application) attachedWatch(extra attachedVault) run.Func {
 			)
 			stamps = map[string]vaultapi.PageStamp{}
 		}
+		buildIndex := func() bool {
+			if extra.index.Built() {
+				return true
+			}
+			if err := extra.index.Build(ctx, extra.store); err != nil {
+				glog.Warningf(
+					"attached watch: build for %s failed: %v",
+					extra.cfg.VaultName,
+					err,
+				)
+				return false
+			}
+			return true
+		}
+		buildIndex()
 		ticker := time.NewTicker(attachedWatchInterval)
 		defer ticker.Stop()
 		for {
@@ -273,6 +280,12 @@ func (a *application) attachedWatch(extra attachedVault) run.Func {
 						extra.cfg.VaultName,
 						scanErr,
 					)
+					continue
+				}
+				// Retry a failed build every tick. Keep the previous baseline while
+				// it is unbuilt so the changes since it are applied once the build
+				// succeeds.
+				if !buildIndex() {
 					continue
 				}
 				changed, removed := vaultapi.DiffPageStamps(stamps, next)
