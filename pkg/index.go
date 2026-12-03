@@ -219,12 +219,25 @@ func NewIndex(cfg Config, metrics Metrics) *Index {
 // read path keeps serving the last good data while Readiness reports the failure.
 // Before that mark existed a pod that had built once answered ready forever, and
 // handleReadiness's 503 branch was unreachable.
+//
+// A build whose reads straddle a commit is abandoned rather than published: the
+// pages would be a mix of two commits, and stamping the newer head over them
+// would make the HEAD-gated refresh loop treat the mix as current and never
+// rebuild it. Abandoning leaves the head behind the tree, so the loop retries.
 func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 	// Snapshot the generation BEFORE the reads. They run outside the lock and take
 	// seconds over a full vault, so a create can land in between; committing this
 	// build's snapshot would then overwrite that create's upsert with a view of the
 	// tree that predates it, re-opening the 404 the upsert exists to close.
 	generation := i.currentGeneration()
+	// Snapshot the head BEFORE the reads too. The pages come from a live working
+	// tree that git-rest mutates in place, and a checkout landing mid-build leaves
+	// the snapshot holding a mix of two commits' pages. Stamping the post-read head
+	// over that mix publishes a set that belongs to no commit, and the HEAD-gated
+	// refresh loop then sees head == current and never rebuilds it — the failure
+	// measured 2026-12-03, where the index served the right number of in_progress
+	// tasks with the wrong membership for minutes at a time.
+	head := ResolveHead(i.cfg.VaultPath)
 	pages := newBuildPageIndex(store)
 	tasks, taskInvalid, taskWarnings, taskByID, sets, err := i.buildTasks(ctx, pages)
 	if err != nil {
@@ -257,6 +270,20 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 		)
 		return nil
 	}
+	if current := ResolveHead(i.cfg.VaultPath); current != head {
+		// The tree moved while this build was reading, so its pages are a mix of
+		// two commits. Publishing it would stamp the newer head over older content
+		// and the refresh loop would never rebuild; keep the previous index (or
+		// stay unbuilt on a first build) and let the loop retry on its next tick.
+		i.mu.Unlock()
+		glog.Warningf(
+			"index build abandoned: the tree moved while it was reading (%s -> %s); "+
+				"keeping the current index",
+			head,
+			current,
+		)
+		return nil
+	}
 	i.generation++
 	i.tasks = tasks
 	i.taskByID = taskByID
@@ -271,7 +298,7 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 	i.topicByID = topicByID
 	i.topicWarnings = topicWarnings
 	i.verifiedAt = time.Now()
-	i.head = ResolveHead(i.cfg.VaultPath)
+	i.head = head
 	i.built = true
 	i.mu.Unlock()
 
