@@ -117,6 +117,20 @@ type Index struct {
 	// reading and refuses its own swap if a write committed in between; without it
 	// a slow rebuild would silently undo a create that landed while it was reading.
 	generation uint64
+	// publishes counts builds that actually swapped their set in. Build returns nil
+	// both when it published and when it abandoned (a write committed while it read,
+	// or the tree moved), so this counter is the only signal that separates them:
+	// an abandonment leaves the previous set in place, and a generation bump that
+	// does not move HEAD leaves head current over a stale set — exactly the case
+	// RebuildFresh exists to refuse.
+	publishes uint64
+	// buildMu serializes every Build — the refresh loop's, the startup build's and
+	// RebuildFresh's alike. Without it two builds can overlap: one that read the
+	// tree before a fresh rebuild can publish its set after that rebuild returned,
+	// and the fresh caller then answers from the older set while believing it asked
+	// for a fresh one. One lock held across each build's read and swap makes "the
+	// set this call published" well-defined.
+	buildMu sync.Mutex
 	// attached are secondary vaults whose rows the list queries merge with this
 	// index's own. They are read-only from this index's point of view: lookups by
 	// id, writes and change events stay with this (the primary) vault.
@@ -225,6 +239,15 @@ func NewIndex(cfg Config, metrics Metrics) *Index {
 // would make the HEAD-gated refresh loop treat the mix as current and never
 // rebuild it. Abandoning leaves the head behind the tree, so the loop retries.
 func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
+	i.buildMu.Lock()
+	defer i.buildMu.Unlock()
+	return i.buildLocked(ctx, store)
+}
+
+// buildLocked is Build with the build lock already held. Callers that must keep
+// the published set stable past the build itself (RebuildFreshQuery) call this
+// so no other build can swap a different set in before they read it.
+func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) error {
 	// Snapshot the generation BEFORE the reads. They run outside the lock and take
 	// seconds over a full vault, so a create can land in between; committing this
 	// build's snapshot would then overwrite that create's upsert with a view of the
@@ -285,6 +308,7 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 		return nil
 	}
 	i.generation++
+	i.publishes++
 	i.tasks = tasks
 	i.taskByID = taskByID
 	i.invalidTasks = taskInvalid
