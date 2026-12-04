@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.48.1
 
 - fix: **an event-stream connection is no longer severed at the server's 30 s write deadline, so the board stops reporting `vault-api unavailable` every half minute.** `main.go` builds the server with `libhttp.NewServer` and no options, and `bborbe/http` defaults `WriteTimeout` to 30 s; Go's `WriteTimeout` bounds the whole response, not a single write, so every `GET /api/v1/events` connection was closed 30 s after its headers — measured 2026-12-04, a direct `curl -N` returned one `: keepalive` (13 bytes in total) and closed at exactly 30 s, while the handler's own heartbeat is 15 s and `pkg/handler/stream.go` declares no deadline. vault-ui records the drop as `streamDown`, which is OR-ed into its availability verdict, so the banner was up for every reconnect: `/api/source-status` read `{"unavailable":true}` 16 times in a 90-sample one-per-second window, in three bursts of 4–6 s, against a vault-api answering every list request in under 0.1 s. The stream handler now clears the write deadline for its own response with `http.ResponseController`, so the 30 s bound stays in place for every bounded route and only the unbounded SSE response is exempt. Tests: `pkg/handler/stream_internal_test.go` — an event published after the server's write deadline still reaches the client (verified the spec fails when the deadline clear is removed).
 
