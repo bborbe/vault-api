@@ -715,24 +715,27 @@ func (a *application) rebuildHead(
 	cfg vaultapi.Config,
 	lastFull *time.Time,
 ) vaultapi.PageState {
+	// Scan BEFORE the build, never after. Build publishes at the snapshot head it
+	// took before its reads, so a state scanned afterwards can include a commit the
+	// build predates; the next tick would then diff from that newer state and treat
+	// those pages as already applied, leaving them out of the index until the
+	// backstop. Scanning first can only make the state older than the index, which
+	// costs a redundant re-apply of pages the build already read — idempotent.
+	state, err := vaultapi.ScanPageState(cfg)
+	if err != nil {
+		glog.Warningf(
+			"index refresh: scanning %q before a rebuild failed: %v",
+			cfg.VaultName,
+			err,
+		)
+		state = nil
+	}
 	if err := index.Build(ctx, store); err != nil {
 		glog.Warningf("index rebuild failed: %v", err)
 		return nil
 	}
 	*lastFull = time.Now()
-	next, err := vaultapi.ScanPageState(cfg)
-	if err != nil {
-		// The build succeeded, so the index is current; only the state snapshot is
-		// missing. Returning nil costs one redundant rebuild on the next HEAD move
-		// and never leaves the index behind a head it does not reflect.
-		glog.Warningf(
-			"index refresh: scanning %q after a rebuild failed: %v",
-			cfg.VaultName,
-			err,
-		)
-		return nil
-	}
-	return next
+	return state
 }
 
 // watchRefresh is the local-mode refresh: the filesystem watch drives rebuilds,
