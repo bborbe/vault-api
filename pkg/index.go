@@ -887,6 +887,7 @@ func (i *Index) taskItem(
 		Flag:                   task.Flag(),
 		Vault:                  i.cfg.VaultName,
 		UpdatedAt:              page.ModifiedDate,
+		CompletedDate:          dateString(task.CompletedDate()),
 		// Raw frontmatter, uncoerced: the gauge maps an empty value onto its
 		// sentinel (JobNone / PRStateUnknown), so the two readings stay distinct
 		// here and one mapping site owns the coercion.

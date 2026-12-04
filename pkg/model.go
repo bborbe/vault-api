@@ -50,6 +50,18 @@ type TaskItem struct {
 	// absent. It is served because the `due` filter reads it and a caller checking
 	// the boundary needs the value the filter saw.
 	DeferDate *time.Time `json:"defer_date,omitempty"`
+	// CompletedDate is the task's frontmatter completed_date, rendered the way
+	// vault-cli's own JSON renders a date: YYYY-MM-DD for a date-only value,
+	// RFC3339 for one carrying a time, nil when the field is absent or
+	// unparseable.
+	//
+	// It is served because the completion time is otherwise unrecoverable from
+	// this listing: a board that needs "completed in the last N hours" has only
+	// UpdatedAt to bound on, and UpdatedAt moves whenever the page is re-indexed
+	// rather than when it was completed. A consumer must not substitute the one
+	// for the other — a page touched by a sweep looks freshly completed, and a
+	// genuinely recent completion disappears the moment its stamp ages out.
+	CompletedDate *string `json:"completed_date,omitempty"`
 
 	// The fields below are the rest of what the board renders. Without them a
 	// consumer serving the board from this list must read each task page itself —

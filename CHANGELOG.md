@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`TaskItem` projects `completed_date`, so a consumer can bound "completed recently" on the completion time instead of the index stamp.** The typed task listing carried `updated_at` but never the page's own `completed_date`, even though the domain object exposes it — so a board asking "what completed in the last N hours" had only `updated_at` to bound on, and `updated_at` moves whenever a page is re-indexed rather than when it was completed. Measured before the change: 1,179 completed rows in `seibert-brogrammers` and not one carried a completion date, while 756 of the 1,182 completed files carry one in frontmatter. Rendered the way vault-cli's own JSON renders a date — `YYYY-MM-DD` for a date-only value, RFC3339 for one carrying a time, absent when the field is missing or unparseable — so an undated page stays distinguishable from one completed at the zero instant rather than defaulting to it.
+
 ## v0.47.0
 
 - feat: **`vault-api` ships darwin/linux binary archives and a Homebrew cask.** A GoReleaser config builds `darwin`/`linux` on `amd64`/`arm64`, injects the tag into `pkg/version.Version`, and publishes a `vault-api` cask to `bborbe/homebrew-tap`, so the tool installs with `brew install --cask bborbe/tap/vault-api` and upgrades with `brew upgrade` instead of a hand-copied binary. The workflow triggers on `release: published`, not tag push, so every auto-tagged merge does not publish a cask.

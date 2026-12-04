@@ -341,6 +341,7 @@ var _ = Describe("Index", func() {
 			"flag: true",
 			"current_job: job-1",
 			"pr_state: open",
+			"completed_date: \"2026-12-01\"",
 			"goals:\n    - '[[Some Goal]]'",
 		))
 		writeFile(tasksDir, "Beta Task", taskFrontmatter("status: next"))
@@ -366,6 +367,7 @@ var _ = Describe("Index", func() {
 		Expect(modified).To(HaveKey("Beta Task"))
 
 		cluster := "sun"
+		completed := "2026-12-01"
 		tasks, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(3))
 		Expect(tasks).To(Equal([]vaultapi.TaskItem{
@@ -387,6 +389,7 @@ var _ = Describe("Index", func() {
 				CurrentJob:             "job-1",
 				PRState:                "open",
 				UpdatedAt:              modified["Alpha"],
+				CompletedDate:          &completed,
 				BlockedBy:              []string{},
 				OpenQuestions:          []domain.OpenQuestion{},
 			},
