@@ -388,14 +388,15 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 	storageConfig.TopicsDir = a.TopicsDir
 	store := vaultapi.NewCountingPageStorage(storage.NewPageStorage(storageConfig), metrics)
 
-	index := vaultapi.NewIndex(vaultapi.Config{
+	indexCfg := vaultapi.Config{
 		VaultPath:  a.VaultPath,
 		VaultName:  a.VaultName,
 		TasksDir:   a.TasksDir,
 		GoalsDir:   a.GoalsDir,
 		TopicsDir:  a.TopicsDir,
 		StaleAfter: a.StaleAfter.Duration(),
-	}, metrics)
+	}
+	index := vaultapi.NewIndex(indexCfg, metrics)
 	changes := newChangeHub(index)
 	if err := index.Build(ctx, store); err != nil {
 		glog.Warningf("initial index build failed: %v", err)
@@ -480,7 +481,7 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 	refs := gitrest.NewRefClient(a.GitRestURL, a.GatewaySecret, http.DefaultClient)
 
 	runners := []run.Func{
-		a.refresh(index, store, feed, baselineStore),
+		a.refresh(index, store, feed, baselineStore, indexCfg),
 		a.publishTaskEvents(taskPublisher),
 		a.refreshLinks(links),
 		libhttp.NewServer(a.Listen, handler.NewHandler(
@@ -604,6 +605,7 @@ func (a *application) refresh(
 	store storage.PageStorage,
 	feed vaultapi.Feed,
 	baselineStore vaultapi.BaselineStore,
+	cfg vaultapi.Config,
 ) run.Func {
 	if a.Watch {
 		return a.watchRefresh(index, store, feed, baselineStore)
@@ -615,6 +617,12 @@ func (a *application) refresh(
 		// write. Seeded empty on purpose: one redundant save at startup is cheaper
 		// than threading the loaded value through and getting the comparison wrong.
 		savedBaseline := ""
+		// The page state the index currently reflects. Nil until a build succeeds,
+		// which forces the full path exactly once; after that a HEAD move is applied
+		// as a diff, so a one-page commit costs one page read instead of a
+		// whole-vault re-scan.
+		var state vaultapi.PageState
+		lastFull := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
@@ -625,9 +633,7 @@ func (a *application) refresh(
 				// and rebuilding every tick for a tree that has not moved would spend
 				// the file reads the HEAD check exists to avoid.
 				if !index.Built() || index.Head() != current {
-					if err := index.Build(ctx, store); err != nil {
-						glog.Warningf("index rebuild failed: %v", err)
-					}
+					state = a.headTick(ctx, index, store, cfg, state, current, &lastFull)
 				} else {
 					index.Verify()
 				}
@@ -647,6 +653,81 @@ func (a *application) refresh(
 			}
 		}
 	}
+}
+
+// headTick brings the index up to head, applying only the pages that changed
+// since the last tick. It falls back to a full rebuild when the index has not
+// built yet, when a change could not be applied, or when the backstop interval
+// is due — the same shape the attached path uses, so the two cannot drift.
+//
+// The head is adopted only after every change applied. A head recorded over a
+// page the diff dropped makes the loop treat a partial index as current, and
+// nothing would rebuild it until the backstop.
+func (a *application) headTick(
+	ctx context.Context,
+	index *vaultapi.Index,
+	store storage.PageStorage,
+	cfg vaultapi.Config,
+	state vaultapi.PageState,
+	current string,
+	lastFull *time.Time,
+) vaultapi.PageState {
+	if !index.Built() || state == nil {
+		return a.rebuildHead(ctx, index, store, cfg, lastFull)
+	}
+	next, err := vaultapi.ScanPageState(cfg)
+	if err != nil {
+		// A read failure must not be diffed as "every page vanished": keep the
+		// current index and try again next tick.
+		glog.Warningf(
+			"index refresh: scanning %q failed, keeping the index: %v",
+			cfg.VaultName,
+			err,
+		)
+		return state
+	}
+	applied := true
+	for _, change := range vaultapi.DiffPageState(state, next) {
+		if !vaultapi.ApplyPageChange(ctx, index, store, change) {
+			applied = false
+		}
+	}
+	if !applied || time.Since(*lastFull) >= attachedFullRebuildInterval {
+		return a.rebuildHead(ctx, index, store, cfg, lastFull)
+	}
+	index.AdoptHead(current)
+	return next
+}
+
+// rebuildHead rebuilds the whole index and returns the page state it read, so
+// the next tick can diff against it. A failed build returns nil, which makes the
+// next tick rebuild again rather than diff against a state the index does not
+// hold.
+func (a *application) rebuildHead(
+	ctx context.Context,
+	index *vaultapi.Index,
+	store storage.PageStorage,
+	cfg vaultapi.Config,
+	lastFull *time.Time,
+) vaultapi.PageState {
+	if err := index.Build(ctx, store); err != nil {
+		glog.Warningf("index rebuild failed: %v", err)
+		return nil
+	}
+	*lastFull = time.Now()
+	next, err := vaultapi.ScanPageState(cfg)
+	if err != nil {
+		// The build succeeded, so the index is current; only the state snapshot is
+		// missing. Returning nil costs one redundant rebuild on the next HEAD move
+		// and never leaves the index behind a head it does not reflect.
+		glog.Warningf(
+			"index refresh: scanning %q after a rebuild failed: %v",
+			cfg.VaultName,
+			err,
+		)
+		return nil
+	}
+	return next
 }
 
 // watchRefresh is the local-mode refresh: the filesystem watch drives rebuilds,

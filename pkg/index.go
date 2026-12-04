@@ -479,6 +479,26 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	return true
 }
 
+// AdoptHead records that the index now corresponds to head, after the caller
+// applied every page change between the previous head and this one.
+//
+// It exists because the head was previously written in exactly one place —
+// publishIfUnmoved, which only a full Build reaches. A refresh loop that applies
+// a diff instead of rebuilding would otherwise leave the head behind the tree, so
+// its own `index.Head() != current` gate would stay true forever and it would
+// re-scan on every tick: the reads this path exists to remove, merely moved.
+//
+// It must only be called once the diff has been applied in full. Recording a head
+// the index does not reflect makes the loop treat a partial index as current, and
+// nothing rebuilds it until the backstop interval.
+func (i *Index) AdoptHead(head string) {
+	i.mu.Lock()
+	i.head = head
+	i.verifiedAt = time.Now()
+	i.generation++
+	i.mu.Unlock()
+}
+
 // markUnbuilt records that the last build failed. It deliberately leaves
 // verifiedAt alone: the index is no longer confirmed against the tree, and
 // letting the age keep growing is what makes the failure visible in Readiness
