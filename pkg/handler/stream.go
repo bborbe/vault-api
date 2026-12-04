@@ -38,6 +38,13 @@ func handleEvents(hub *stream.Hub) http.HandlerFunc {
 			})
 			return
 		}
+		// The server's WriteTimeout bounds the whole response, not one write, so the
+		// 30 s default in bborbe/http severs a live stream mid-flight. An SSE
+		// response is unbounded by design — it ends when the client disconnects — so
+		// clear the deadline for this response only. A writer that cannot carry a
+		// deadline (httptest.ResponseRecorder) has none to clear, which is why the
+		// error is ignored rather than fatal.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		since, ok := parseSince(w, r, hub)
 		if !ok {
 			return
