@@ -99,6 +99,29 @@ var _ = Describe("handleEvents", func() {
 		Expect(response.StatusCode).To(Equal(http.StatusBadRequest))
 	})
 
+	It("delivers an event published after the server's write timeout", func() {
+		hub := stream.NewHub(10)
+
+		// A real server whose write deadline is far shorter than the stream's life,
+		// which is what the handler has to neutralise: http.Server.WriteTimeout
+		// bounds the whole response, so without the fix the frame written after it
+		// fails and the connection closes before the client sees the change.
+		server := httptest.NewUnstartedServer(http.HandlerFunc(handleEvents(hub)))
+		server.Config.WriteTimeout = 150 * time.Millisecond
+		server.Start()
+		defer server.Close()
+
+		response, err := http.Get(server.URL)
+		Expect(err).To(BeNil())
+		defer response.Body.Close()
+
+		time.Sleep(300 * time.Millisecond)
+		hub.Publish(stream.Event{ID: "late"})
+
+		lines := readUntilData(response.Body, `"id":"late"`)
+		Expect(strings.Join(lines, "\n")).To(ContainSubstring(`"id":"late"`))
+	})
+
 	It("serves the current sequence number", func() {
 		hub := stream.NewHub(10)
 		hub.Publish(stream.Event{ID: "a"})
