@@ -688,6 +688,11 @@ func (a *application) headTick(
 	}
 	applied := true
 	for _, change := range vaultapi.DiffPageState(state, next) {
+		if ctx.Err() != nil {
+			// Shutting down mid-diff: leave the head where it is, so a restart
+			// re-applies the range instead of treating a partial apply as current.
+			return state
+		}
 		if !vaultapi.ApplyPageChange(ctx, index, store, change) {
 			applied = false
 		}
