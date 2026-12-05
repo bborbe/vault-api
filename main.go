@@ -741,8 +741,26 @@ func (a *application) rebuildHead(
 		)
 		state = nil
 	}
+	// The head the index held before the build. Build signals abandonment only
+	// through a log line and a false from publishIfUnmoved that it swallows — it
+	// returns nil either way — so the head is the only observable difference between
+	// a published build and an abandoned one.
+	before := index.Head()
 	if err := index.Build(ctx, store); err != nil {
 		glog.Warningf("index rebuild failed: %v", err)
+		return nil
+	}
+	if index.Head() == before {
+		// Abandoned: the index still holds the previous content, so the state
+		// captured above describes a tree the index does not reflect. Returning it
+		// would make the next tick diff against an unchanged tree, see nothing, and
+		// leave the pages the build never read out of the index until the backstop.
+		// nil forces a rebuild next tick instead.
+		glog.V(2).Infof(
+			"index rebuild for %q did not publish (head %q unchanged); rebuilding next tick",
+			cfg.VaultName,
+			before,
+		)
 		return nil
 	}
 	*lastFull = time.Now()
