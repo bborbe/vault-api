@@ -44,6 +44,12 @@ const publisherRetryInterval = 30 * time.Second
 // cost the incremental path exists to avoid.
 const attachedFullRebuildInterval = 10 * time.Minute
 
+// rebuildInterval is the minimum gap between full index rebuilds in the git-HEAD
+// refresh loop. A vault that commits continuously would otherwise re-read the whole
+// index on every commit; this bounds the rate at the cost of the tree trailing by at
+// most one interval. Same value as the attached backstop, for the same reason.
+const rebuildInterval = 10 * time.Minute
+
 func main() {
 	if versionRequested() {
 		fmt.Fprintf(os.Stdout, "vault-api %s\n", version.Version)
@@ -615,6 +621,10 @@ func (a *application) refresh(
 		// write. Seeded empty on purpose: one redundant save at startup is cheaper
 		// than threading the loaded value through and getting the comparison wrong.
 		savedBaseline := ""
+		// Seeded to now so a freshly started process does not immediately rebuild on
+		// top of its own startup build; the first HEAD move after the interval is what
+		// triggers the next one.
+		lastRebuild := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
@@ -625,8 +635,17 @@ func (a *application) refresh(
 				// and rebuilding every tick for a tree that has not moved would spend
 				// the file reads the HEAD check exists to avoid.
 				if !index.Built() || index.Head() != current {
-					if err := index.Build(ctx, store); err != nil {
-						glog.Warningf("index rebuild failed: %v", err)
+					// Rate-limit the rebuild. A vault that commits continuously would
+					// otherwise re-read the whole index on every commit: measured on
+					// vault-api-openclaw, 31 full rebuilds in 30 minutes at ~15-20s each,
+					// holding 336m of a 1000m CPU limit against 2-3m on quiet siblings.
+					// The tree stays behind for at most one interval, which is the
+					// freshness cost this trades for the rebuild rate.
+					if time.Since(lastRebuild) >= rebuildInterval {
+						if err := index.Build(ctx, store); err != nil {
+							glog.Warningf("index rebuild failed: %v", err)
+						}
+						lastRebuild = time.Now()
 					}
 				} else {
 					index.Verify()
