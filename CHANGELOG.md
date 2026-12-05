@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.48.2
 
 - fix: **the git-HEAD refresh loop rebuilds at most once per 10 minutes instead of on every commit.** The loop called `index.Build` whenever HEAD moved, so a vault that commits continuously re-read the whole ~15k-page index per commit: measured on `vault-api-openclaw`, 31 full rebuilds in 30 minutes at 15-20s each, holding 336m of a 1000m CPU limit against 2-3m on its quiet siblings. The rebuild is now skipped inside a 10-minute interval and runs on the first tick that clears it, so the tree trails by at most one interval. `Build` itself is unchanged — its export/abandon consistency contract is untouched. Peak memory is NOT reduced by this (each rebuild still allocates a replacement index); that is tracked separately.
 
