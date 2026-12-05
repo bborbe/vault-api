@@ -700,6 +700,17 @@ func (a *application) headTick(
 	if !applied || time.Since(*lastFull) >= attachedFullRebuildInterval {
 		return a.rebuildHead(ctx, index, store, cfg, lastFull)
 	}
+	// The apply reads the live working tree, which git-rest keeps committing to.
+	// Build guards exactly this by abandoning a build whose snapshot moved; the
+	// equivalent here is to refuse the head unless the page set is still the one
+	// applied. Adopting a head the reads may not correspond to would stamp a page
+	// as current that was never indexed, and nothing would rebuild it until the
+	// backstop. Returning next without adopting leaves the loop's HEAD gate true,
+	// so the next tick diffs the remainder.
+	after, err := vaultapi.ScanPageState(cfg)
+	if err != nil || len(vaultapi.DiffPageState(next, after)) != 0 {
+		return next
+	}
 	index.AdoptHead(current)
 	return next
 }
