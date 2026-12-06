@@ -111,7 +111,12 @@ type Index struct {
 	// previous data in place and clears this, so the read path keeps serving while
 	// Readiness reports the index unusable.
 	built bool
-	head  string
+	// scanUnavailable records that the last page scan failed with a permission
+	// error. A scan that cannot read the tree leaves the last-good index in place
+	// (built stays true), so without this flag Readiness().UnavailableVaults names
+	// nothing and a consumer serves the frozen index as if it were current.
+	scanUnavailable bool
+	head            string
 	// generation counts every commit to the index — a Build swap and an UpsertTask
 	// alike. A Build reads the tree outside the lock, so it captures this before
 	// reading and refuses its own swap if a write committed in between; without it
@@ -507,6 +512,25 @@ func (i *Index) Built() bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.built
+}
+
+// SetScanUnavailable records whether the last page scan of this vault failed
+// with a permission error, and reports whether the state changed so the caller
+// logs the transition once instead of every tick.
+func (i *Index) SetScanUnavailable(unavailable bool) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	changed := i.scanUnavailable != unavailable
+	i.scanUnavailable = unavailable
+	return changed
+}
+
+// ScanUnavailable reports whether the last page scan of this vault failed with a
+// permission error.
+func (i *Index) ScanUnavailable() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.scanUnavailable
 }
 
 // openTaskJobStateOf reports whether a task carries a claimed job. The test is
@@ -1703,12 +1727,13 @@ func (i *Index) attachedIndexes() []*Index {
 }
 
 // unavailableAttached names every attached vault whose last build did not
-// succeed. Called under i.mu's read lock, so it reads i.attached directly and
-// asks each attached index for its own state through that index's own lock.
+// succeed, or whose last page scan failed with a permission error. Called under
+// i.mu's read lock, so it reads i.attached directly and asks each attached index
+// for its own state through that index's own lock.
 func (i *Index) unavailableAttached() []string {
 	var names []string
 	for _, extra := range i.attached {
-		if !extra.Built() {
+		if !extra.Built() || extra.ScanUnavailable() {
 			names = append(names, extra.cfg.VaultName)
 		}
 	}

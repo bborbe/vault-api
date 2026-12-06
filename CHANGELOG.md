@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **a permission-denied attached-vault scan now surfaces as unavailable instead of silently serving a frozen index.** `attachedTick` logged `scanning %q failed, keeping the index` and returned without touching any readiness signal, while `Readiness().UnavailableVaults` named only vaults whose index had never built — so a vault that built once and then lost Full Disk Access stayed "available" with a frozen index and the board showed no banner (measured 2026-12-06: 84,245 `operation not permitted` lines, index frozen at 11:40, banner never appeared). The tick now sets a `scanUnavailable` flag on `os.ErrPermission` (covering `EPERM` and `EACCES`), logs the `rows_source=unavailable` transition once, clears it on the next successful scan, and `unavailableAttached()` includes scan-failing vaults. Tests: `main_internal_test.go` — an `attachedTick` over a `chmod 000` vault marks it unavailable; verified the spec fails on the pre-fix code because the built index kept the vault "available".
+
 ## v0.48.2
 
 - fix: **the git-HEAD refresh loop rebuilds at most once per 10 minutes instead of on every commit.** The loop called `index.Build` whenever HEAD moved, so a vault that commits continuously re-read the whole ~15k-page index per commit: measured on `vault-api-openclaw`, 31 full rebuilds in 30 minutes at 15-20s each, holding 336m of a 1000m CPU limit against 2-3m on its quiet siblings. The rebuild is now skipped inside a 10-minute interval and runs on the first tick that clears it, so the tree trails by at most one interval. `Build` itself is unchanged — its export/abandon consistency contract is untouched. Peak memory is NOT reduced by this (each rebuild still allocates a replacement index); that is tracked separately.
