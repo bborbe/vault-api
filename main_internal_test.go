@@ -233,3 +233,81 @@ var _ = Describe("attachedRefresh", func() {
 		Expect(items).To(BeEmpty())
 	})
 })
+
+var _ = Describe("attachedTick", func() {
+	var (
+		root  string
+		cfg   vaultapi.Config
+		index *vaultapi.Index
+		store storage.PageStorage
+		state vaultapi.PageState
+	)
+
+	BeforeEach(func() {
+		var err error
+		root, err = os.MkdirTemp("", "vault-api-scan")
+		Expect(err).NotTo(HaveOccurred())
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		cfg = vaultapi.Config{VaultPath: root, VaultName: "denied", TasksDir: "T", GoalsDir: "G", TopicsDir: "P"}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		store = storage.NewPageStorage(storageConfig)
+		index = vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		state, err = vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		// Build first so Built() is true: without it the vault reads unavailable for
+		// a reason unrelated to the permission flag, and the test would pass on the
+		// pre-fix code.
+		Expect(index.Build(context.Background(), store)).To(Succeed())
+	})
+
+	AfterEach(func() {
+		_ = os.Chmod(root, 0o750)
+		_ = os.RemoveAll(root)
+	})
+
+	It("marks the vault unavailable when the scan is denied permission", func() {
+		if os.Geteuid() == 0 {
+			Skip("root ignores directory permission bits")
+		}
+		primary := vaultapi.NewIndex(
+			vaultapi.Config{VaultPath: GinkgoT().TempDir(), VaultName: "primary"},
+			vaultapi.NewNoopMetrics(),
+		)
+		primary.Attach(index)
+		Expect(index.Built()).To(BeTrue())
+		Expect(primary.Readiness().UnavailableVaults).To(BeEmpty())
+
+		Expect(os.Chmod(root, 0o000)).To(Succeed())
+
+		app := &application{}
+		unavailable := false
+		lastFull := time.Now()
+		app.attachedTick(
+			context.Background(),
+			attachedVault{index: index, store: store, cfg: cfg, state: state},
+			state,
+			&unavailable,
+			&lastFull,
+		)
+
+		Expect(primary.Readiness().UnavailableVaults).To(ConsistOf("denied"))
+	})
+
+	It("clears the unavailable state when the scan succeeds again", func() {
+		primary := vaultapi.NewIndex(
+			vaultapi.Config{VaultPath: GinkgoT().TempDir(), VaultName: "primary"},
+			vaultapi.NewNoopMetrics(),
+		)
+		primary.Attach(index)
+		Expect(index.Built()).To(BeTrue())
+
+		Expect(index.SetScanUnavailable(true)).To(BeTrue())
+		Expect(primary.Readiness().UnavailableVaults).To(ConsistOf("denied"))
+
+		Expect(index.SetScanUnavailable(false)).To(BeTrue())
+		Expect(primary.Readiness().UnavailableVaults).To(BeEmpty())
+	})
+})

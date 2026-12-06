@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -306,14 +307,28 @@ func (a *application) attachedTick(
 ) vaultapi.PageState {
 	next, err := vaultapi.ScanPageState(extra.cfg)
 	if err != nil {
-		// A read failure must not be diffed as "every page vanished": keep the
-		// current index and try again next tick.
+		// A permission denial is not a transient read failure: the tree stays
+		// unreachable for as long as the grant is missing, so the index will never
+		// refresh. Mark the vault unavailable so /readiness names it and the board
+		// shows its banner, instead of logging "keeping the index" and serving a
+		// frozen index that reads exactly like a current one.
+		if stderrors.Is(err, os.ErrPermission) {
+			if extra.index.SetScanUnavailable(true) {
+				glog.Warningf("%s: %v", vaultapi.UnavailableLine(extra.cfg.VaultName), err)
+			}
+			return state
+		}
+		// Any other read failure is treated as transient: keep the current index and
+		// try again next tick rather than diffing it as "every page vanished".
 		glog.Warningf(
 			"attached watch: scanning %q failed, keeping the index: %v",
 			extra.cfg.VaultName,
 			err,
 		)
 		return state
+	}
+	if extra.index.SetScanUnavailable(false) {
+		glog.V(1).Infof("vault=%s rows_source=available", extra.cfg.VaultName)
 	}
 	if state == nil {
 		// First successful scan after a failed startup scan: rebuild rather than
