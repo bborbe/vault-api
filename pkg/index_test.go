@@ -482,6 +482,54 @@ var _ = Describe("Index", func() {
 		Expect(goal.StopDate.Format("2006-01-02")).To(Equal("2026-11-29"))
 	})
 
+	It("carries a goal's flag_set_at", func() {
+		writeFile(
+			goalsDir,
+			"Reflagged Goal",
+			"---\npage_type: goal\nstatus: in_progress\nflag: true\nflag_set_by: operator\nflag_set_at: 2026-11-30T09:00:00+01:00\nstopped: true\nstop_date: 2026-11-29T12:00:00+01:00\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		goal, found, _ := index.GetGoal("Reflagged Goal")
+		Expect(found).To(BeTrue())
+		Expect(goal.FlagSetAt).NotTo(BeNil())
+		Expect(goal.FlagSetAt.Format("2006-01-02")).To(Equal("2026-11-30"))
+	})
+
+	It("carries a task's stopped marker, stop_date and flag provenance", func() {
+		writeFile(
+			tasksDir,
+			"Stopped Task",
+			"---\nstatus: in_progress\nphase: execution\nflag: true\nflag_set_by: operator\nflag_set_at: \"2026-12-07T22:57:18.601591+01:00\"\nstopped: \"true\"\nstop_date: \"2026-12-07T22:51:49+01:00\"\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		task, found, _ := index.GetTask("stopped-task")
+		Expect(found).To(BeTrue())
+		Expect(task.Stopped).To(BeTrue())
+		Expect(task.StopDate).NotTo(BeNil())
+		Expect(task.StopDate.UTC().Format(time.RFC3339)).To(Equal("2026-12-07T21:51:49Z"))
+		Expect(task.FlagSetBy).To(Equal("operator"))
+		Expect(task.FlagSetAt).NotTo(BeNil())
+		Expect(task.FlagSetAt.After(*task.StopDate)).To(BeTrue())
+	})
+
+	It("leaves a task's stopped marker false when the page declares none", func() {
+		writeFile(
+			tasksDir,
+			"Open Task",
+			"---\nstatus: in_progress\nphase: execution\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		task, found, _ := index.GetTask("open-task")
+		Expect(found).To(BeTrue())
+		Expect(task.Stopped).To(BeFalse())
+		Expect(task.StopDate).To(BeNil())
+		Expect(task.FlagSetBy).To(Equal(""))
+		Expect(task.FlagSetAt).To(BeNil())
+	})
+
 	It("leaves a goal's stopped marker false when the page declares none", func() {
 		writeFile(
 			goalsDir,

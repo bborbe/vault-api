@@ -928,6 +928,10 @@ func (i *Index) taskItem(
 		Jira:            optionalString(task.GetString("jira")),
 		Mode:            optionalString(task.GetString("mode")),
 		Role:            optionalString(task.GetString("role")),
+		Stopped:         task.GetBool("stopped"),
+		StopDate:        task.GetTime("stop_date"),
+		FlagSetBy:       task.GetString("flag_set_by"),
+		FlagSetAt:       task.GetTime("flag_set_at"),
 		OpenQuestions:   nonNilOpenQuestions(openQuestions),
 	}, "", true
 }
@@ -1074,6 +1078,7 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		Jira:      optionalString(page.GetString("jira")),
 		Stopped:   page.GetBool("stopped"),
 		StopDate:  page.GetTime("stop_date"),
+		FlagSetAt: page.GetTime("flag_set_at"),
 	}
 }
 

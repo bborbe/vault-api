@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **tasks now carry their stop marker and flag provenance, and goals their `flag_set_at`.** `TaskItem` gains `stopped`, `stop_date` (omitted when absent), `flag_set_by` and `flag_set_at` (omitted when absent); `GoalItem` gains `flag_set_at`. `stopped` is the raw truthy read of the page's `stopped:` key (a string `"true"`, as the stand-down writes it, reads true). Without these a board reload could not tell a stopped-but-still-live task from any other live one, and a caller could not apply the re-flag ordering (an operator flag strictly newer than `stop_date` un-stops the row) without reading the page. Additive; no existing field changes. Tests: `index_test.go`. Task: 086e1553-ca6f-4c92-892f-749c0fc0513d
+
 ## v0.50.0
 
 - perf: **bump vault-cli v0.197.0 → v0.206.1 so index builds split frontmatter with a byte scan instead of a regexp.** vault-cli v0.206.1 replaces the body-capturing `(?s)^---\n(.*?)\n---\n(.*)$` frontmatter regexp, which walked every page body through the NFA, with a `bytes.HasPrefix` / `bytes.Index` scan that produces identical output (equivalence-tested against the old regexp). Measured on the live vaults: the split over private-personal (14,846 files) dropped from 5.00 s to 5 ms and over private-agent (32,155 files) from 6.46 s to 7 ms — the dominant CPU cost of every full index rebuild. No vault-api API change, but the bump also carries vault-cli v0.198–v0.206.0 behaviour that reaches vault-api through `pkg/index` and `pkg/storage`: the page-index rebuild timeout rises from 2 to 10 minutes (v0.203.1), a truthy `flag` write promotes a `next`/`backlog` task or goal to `in_progress` in the same write (v0.205.0), and a task lookup whose name matches no filename falls back to the frontmatter `task_identifier` (v0.205.1). Task: 45f8bfb1-6062-4d92-aad3-dcde2ec3ee33
