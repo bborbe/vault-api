@@ -148,9 +148,15 @@ type GoalItem struct {
 	// read the page itself or silently apply the task rule to goals and topics.
 	// Both outcomes are wrong: the first defeats the index, the second lets a
 	// future-deferred goal open a manager early.
-	Role      string   `json:"role"`
-	Mode      string   `json:"mode"`
-	DeferDate string   `json:"defer_date,omitempty"`
+	Role      string `json:"role"`
+	Mode      string `json:"mode"`
+	DeferDate string `json:"defer_date,omitempty"`
+	// Completed is the page's `completed:` value — the date `vault-cli goal
+	// complete` stamps — carried verbatim and omitted when absent. Goals and
+	// topics store their finish date under this key, not the task key
+	// `completed_date`, so without it a consumer cannot tell a goal completed
+	// today from one completed months ago.
+	Completed string   `json:"completed,omitempty"`
 	BlockedBy []string `json:"blocked_by,omitempty"`
 	// FlagSetBy is the page's `flag_set_by`, empty when absent. Empty is a real
 	// value here — it means the page carries no provenance, which a consumer may
@@ -192,11 +198,14 @@ type TopicItem struct {
 	// same reason: a topic can be flagged, and its manager's recorded session is
 	// what a consumer resolves a subject's liveness from. The enrichment fields
 	// are documented on GoalItem and apply identically here.
-	Flag      bool     `json:"flag"`
-	SessionID string   `json:"claude_session_id"`
-	Role      string   `json:"role"`
-	Mode      string   `json:"mode"`
-	DeferDate string   `json:"defer_date,omitempty"`
+	Flag      bool   `json:"flag"`
+	SessionID string `json:"claude_session_id"`
+	Role      string `json:"role"`
+	Mode      string `json:"mode"`
+	DeferDate string `json:"defer_date,omitempty"`
+	// Completed is the topic's `completed:` value, on the same terms as
+	// GoalItem.Completed.
+	Completed string   `json:"completed,omitempty"`
 	BlockedBy []string `json:"blocked_by,omitempty"`
 	FlagSetBy string   `json:"flag_set_by"`
 	// Jira is the topic's own `jira:` value, on the same terms as GoalItem.Jira.

@@ -99,4 +99,28 @@ var _ = Describe("Index.UpsertGoal and UpsertTopic", func() {
 		topics, _, _ := index.QueryTopics()
 		Expect(topics).To(HaveLen(1))
 	})
+
+	It("a goal carries its completed: value and omits it when the page has none", func() {
+		index.UpsertGoal(ctx, pageAt("24 Goals", "Done Goal", map[string]any{
+			"status": "completed", "completed": "2026-10-10",
+		}))
+		index.UpsertGoal(ctx, pageAt("24 Goals", "Undated Goal", map[string]any{
+			"status": "completed",
+		}))
+		done, found, _ := index.GetGoal("done-goal")
+		Expect(found).To(BeTrue())
+		Expect(done.Completed).To(Equal("2026-10-10"))
+		undated, found, _ := index.GetGoal("undated-goal")
+		Expect(found).To(BeTrue())
+		Expect(undated.Completed).To(BeEmpty())
+	})
+
+	It("a topic carries its completed: value", func() {
+		index.UpsertTopic(ctx, pageAt("23 Topics", "Done Topic", map[string]any{
+			"status": "completed", "completed": "2026-10-08",
+		}))
+		topic, found := index.GetTopic("done-topic")
+		Expect(found).To(BeTrue())
+		Expect(topic.Completed).To(Equal("2026-10-08"))
+	})
 })
