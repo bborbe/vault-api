@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- feat: **serve the profiling endpoints on the admin router.** `libhttp.RegisterPprofIfLoopbackRequest(router)` mounts `/debug/pprof/` behind a per-request loopback gate: a request from a loopback address is served, every other caller gets `404`, and forwarded headers are ignored so a proxy cannot launder a remote caller into a local one. The per-request form is deliberate — this service binds `:9090` on every interface, so the bind-time gate would mount nothing. Bumps `github.com/bborbe/http` to v1.29.0. Reach it with `curl localhost:9090/debug/pprof/heap?debug=1`.
+
 - fix: **a permission-denied attached-vault scan now surfaces as unavailable instead of silently serving a frozen index.** `attachedTick` logged `scanning %q failed, keeping the index` and returned without touching any readiness signal, while `Readiness().UnavailableVaults` named only vaults whose index had never built — so a vault that built once and then lost Full Disk Access stayed "available" with a frozen index and the board showed no banner (measured 2026-12-06: 84,245 `operation not permitted` lines, index frozen at 11:40, banner never appeared). The tick now sets a `scanUnavailable` flag on `os.ErrPermission` (covering `EPERM` and `EACCES`), logs the `rows_source=unavailable` transition once, clears it on the next successful scan, and `unavailableAttached()` includes scan-failing vaults. Tests: `main_internal_test.go` — an `attachedTick` over a `chmod 000` vault marks it unavailable; verified the spec fails on the pre-fix code because the built index kept the vault "available".
 
 ## v0.48.2

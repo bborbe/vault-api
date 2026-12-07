@@ -76,6 +76,12 @@ func NewHandler(
 	router.Path("/setloglevel/{level}").
 		Handler(liblog.NewSetLoglevelHandler(ctx, liblog.NewLogLevelSetter(2, 5*time.Minute)))
 	router.Path("/gc").Handler(libhttp.NewGarbageCollectorHandler())
+	// Profiling, gated per request: the admin server binds :9090 on every
+	// interface, so a bind-time gate would mount nothing. Off-loopback callers
+	// get 404; forwarded headers are ignored, so a proxy cannot launder one in.
+	if libhttp.RegisterPprofIfLoopbackRequest(router) {
+		glog.V(2).Infof("pprof endpoints mounted with a per-request loopback gate")
+	}
 
 	api := router.PathPrefix("/api/v1").Subrouter()
 	if gatewaySecret != "" {
