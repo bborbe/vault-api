@@ -40,7 +40,7 @@ var _ = Describe("shouldRebuild", func() {
 		rebuilds := 0
 		last := start.Add(-time.Hour) // a rebuild is due at the start
 		for _, at := range []time.Time{
-			start,                     // first move: rebuild
+			start,                      // first move: rebuild
 			start.Add(2 * time.Minute), // second move: skipped
 		} {
 			if shouldRebuild(last, at) {

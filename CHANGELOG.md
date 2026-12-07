@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- perf: **bump vault-cli v0.197.0 → v0.206.1 so index builds split frontmatter with a byte scan instead of a regexp.** vault-cli v0.206.1 replaces the body-capturing `(?s)^---\n(.*?)\n---\n(.*)$` frontmatter regexp, which walked every page body through the NFA, with a `bytes.HasPrefix` / `bytes.Index` scan that produces identical output (equivalence-tested against the old regexp). Measured on the live vaults: the split over private-personal (14,846 files) dropped from 5.00 s to 5 ms and over private-agent (32,155 files) from 6.46 s to 7 ms — the dominant CPU cost of every full index rebuild. No vault-api API change, but the bump also carries vault-cli v0.198–v0.206.0 behaviour that reaches vault-api through `pkg/index` and `pkg/storage`: the page-index rebuild timeout rises from 2 to 10 minutes (v0.203.1), a truthy `flag` write promotes a `next`/`backlog` task or goal to `in_progress` in the same write (v0.205.0), and a task lookup whose name matches no filename falls back to the frontmatter `task_identifier` (v0.205.1). Task: 45f8bfb1-6062-4d92-aad3-dcde2ec3ee33
+
 ## v0.49.0
 
 - feat: **goals and topics now carry their `completed:` date.** `GoalItem` and `TopicItem` gain a `completed` JSON field (omitted when absent), read verbatim from the page's `completed:` key — the key `vault-cli goal complete` stamps, distinct from the task key `completed_date`. Without it a consumer could not tell a goal completed today from one completed months ago, so the Vault UI board kept every completed goal and topic in its Done column indefinitely (measured 2026-12-07: 207 goals, 0 with a date on the wire, 173 with one on disk). Additive; no existing field changes. Tests: `upsert_goal_topic_test.go`.
