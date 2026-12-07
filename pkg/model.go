@@ -98,6 +98,20 @@ type TaskItem struct {
 	// default here would report an owner the page never named. A pointer rather than
 	// GoalItem's plain string for exactly that reason.
 	Role *string `json:"role"`
+	// Stopped and StopDate are the operator's Stop mark on the task page
+	// (`stopped:` + `stop_date:`, written by the stand-down), on the same terms as
+	// GoalItem's. Stopped is the raw truthy read — a later operator re-flag
+	// overrides it, and the caller applies that ordering from FlagSetAt and
+	// FlagSetBy. Without them a board reload cannot tell a stopped-but-live task
+	// from any other live one.
+	Stopped  bool       `json:"stopped"`
+	StopDate *time.Time `json:"stop_date,omitempty"`
+	// FlagSetBy is the page's `flag_set_by`, empty when absent; empty is a real
+	// value (no provenance), so it is not omitted. FlagSetAt is the page's
+	// `flag_set_at`, nil when absent or unparseable. Together they let a caller
+	// decide whether an operator re-flag is newer than StopDate.
+	FlagSetBy string     `json:"flag_set_by"`
+	FlagSetAt *time.Time `json:"flag_set_at,omitempty"`
 	// OpenQuestions is the task's Open Questions section in section order, always
 	// non-nil so a task with none serialises as [] rather than null.
 	OpenQuestions []domain.OpenQuestion `json:"open_questions"`
@@ -177,6 +191,10 @@ type GoalItem struct {
 	// StopDate); StopDate is informational.
 	Stopped  bool       `json:"stopped"`
 	StopDate *time.Time `json:"stop_date,omitempty"`
+	// FlagSetAt is the page's `flag_set_at`, nil when absent or unparseable.
+	// Served so a caller can apply the re-flag ordering against StopDate itself
+	// rather than reading the page.
+	FlagSetAt *time.Time `json:"flag_set_at,omitempty"`
 }
 
 // TopicItem is the typed projection of one topic page. It is served by
