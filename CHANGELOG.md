@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **goals and topics now carry their `completed:` date.** `GoalItem` and `TopicItem` gain a `completed` JSON field (omitted when absent), read verbatim from the page's `completed:` key — the key `vault-cli goal complete` stamps, distinct from the task key `completed_date`. Without it a consumer could not tell a goal completed today from one completed months ago, so the Vault UI board kept every completed goal and topic in its Done column indefinitely (measured 2026-12-07: 207 goals, 0 with a date on the wire, 173 with one on disk). Additive; no existing field changes. Tests: `upsert_goal_topic_test.go`.
+
 ## v0.48.3
 
 - fix: **a permission-denied attached-vault scan now surfaces as unavailable instead of silently serving a frozen index.** `attachedTick` logged `scanning %q failed, keeping the index` and returned without touching any readiness signal, while `Readiness().UnavailableVaults` named only vaults whose index had never built — so a vault that built once and then lost Full Disk Access stayed "available" with a frozen index and the board showed no banner (measured 2026-12-06: 84,245 `operation not permitted` lines, index frozen at 11:40, banner never appeared). The tick now sets a `scanUnavailable` flag on `os.ErrPermission` (covering `EPERM` and `EACCES`), logs the `rows_source=unavailable` transition once, clears it on the next successful scan, and `unavailableAttached()` includes scan-failing vaults. Tests: `main_internal_test.go` — an `attachedTick` over a `chmod 000` vault marks it unavailable; verified the spec fails on the pre-fix code because the built index kept the vault "available".
