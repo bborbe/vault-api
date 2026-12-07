@@ -14,7 +14,7 @@ require (
 	github.com/bborbe/sentry v1.10.9
 	github.com/bborbe/service v1.11.4
 	github.com/bborbe/time v1.27.28
-	github.com/bborbe/vault-cli v0.197.0
+	github.com/bborbe/vault-cli v0.206.1
 	github.com/bborbe/vault-markdown v0.1.0
 	github.com/golang/glog v1.2.5
 	github.com/google/uuid v1.6.0

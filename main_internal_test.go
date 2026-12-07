@@ -250,7 +250,13 @@ var _ = Describe("attachedTick", func() {
 		for _, dir := range []string{"T", "G", "P"} {
 			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
 		}
-		cfg = vaultapi.Config{VaultPath: root, VaultName: "denied", TasksDir: "T", GoalsDir: "G", TopicsDir: "P"}
+		cfg = vaultapi.Config{
+			VaultPath: root,
+			VaultName: "denied",
+			TasksDir:  "T",
+			GoalsDir:  "G",
+			TopicsDir: "P",
+		}
 		storageConfig := storage.DefaultConfig()
 		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
 		store = storage.NewPageStorage(storageConfig)
