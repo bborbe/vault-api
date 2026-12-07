@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.51.0
 
 - feat: **tasks now carry their stop marker and flag provenance, and goals their `flag_set_at`.** `TaskItem` gains `stopped`, `stop_date` (omitted when absent), `flag_set_by` and `flag_set_at` (omitted when absent); `GoalItem` gains `flag_set_at`. `stopped` is the raw truthy read of the page's `stopped:` key (a string `"true"`, as the stand-down writes it, reads true). Without these a board reload could not tell a stopped-but-still-live task from any other live one, and a caller could not apply the re-flag ordering (an operator flag strictly newer than `stop_date` un-stops the row) without reading the page. Additive; no existing field changes. Tests: `index_test.go`. Task: 086e1553-ca6f-4c92-892f-749c0fc0513d
 
