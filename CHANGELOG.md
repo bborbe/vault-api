@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.49.0
 
 - feat: **goals and topics now carry their `completed:` date.** `GoalItem` and `TopicItem` gain a `completed` JSON field (omitted when absent), read verbatim from the page's `completed:` key — the key `vault-cli goal complete` stamps, distinct from the task key `completed_date`. Without it a consumer could not tell a goal completed today from one completed months ago, so the Vault UI board kept every completed goal and topic in its Done column indefinitely (measured 2026-12-07: 207 goals, 0 with a date on the wire, 173 with one on disk). Additive; no existing field changes. Tests: `upsert_goal_topic_test.go`.
 
