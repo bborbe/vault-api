@@ -49,7 +49,14 @@ const attachedFullRebuildInterval = 10 * time.Minute
 // refresh loop. A vault that commits continuously would otherwise re-read the whole
 // index on every commit; this bounds the rate at the cost of the tree trailing by at
 // most one interval. Same value as the attached backstop, for the same reason.
-const rebuildInterval = 10 * time.Minute
+var rebuildInterval = 10 * time.Minute
+
+// shouldRebuild reports whether a HEAD move may rebuild now. It is a pure function
+// so the rate-limit decision is testable without running the loop or waiting out
+// a real interval: two moves inside one interval must produce one rebuild.
+func shouldRebuild(lastRebuild, now time.Time) bool {
+	return now.Sub(lastRebuild) >= rebuildInterval
+}
 
 func main() {
 	if versionRequested() {
@@ -663,7 +670,7 @@ func (a *application) refresh(
 					// holding 336m of a 1000m CPU limit against 2-3m on quiet siblings.
 					// The tree stays behind for at most one interval, which is the
 					// freshness cost this trades for the rebuild rate.
-					if time.Since(lastRebuild) >= rebuildInterval {
+					if shouldRebuild(lastRebuild, time.Now()) {
 						if err := index.Build(ctx, store); err != nil {
 							glog.Warningf("index rebuild failed: %v", err)
 						}
