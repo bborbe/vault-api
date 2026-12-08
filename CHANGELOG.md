@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **a full index rebuild now announces the goal and topic rows it changed, so a write made outside vault-api reaches `/api/v1/events` instead of dying at the index.** The incremental paths already published (`UpsertGoal`, `UpsertTopic` and their removals), but `publishIfUnmoved` — which runs on a git-HEAD change and on the periodic resync when the filesystem watcher is degraded — swapped the whole row set and published nothing. The board consumes the stream, so a goal or topic card stayed stale until vault-ui refreshed by another route: measured 2026-12-07 on this Mac, a goal write produced 0 `kind: goal` frames on a 25 s listen while vault-api's own list already returned it. A first build publishes nothing (no previous rows to diff), and an unchanged rebuild stays silent, so the resync ticker does not flood the stream. Tests: `rebuild_delta_test.go` (goal change, topic change, delete, no-change), which fail without the fix. Task: 6f0c2b7e-3a4d-4c8e-9b15-7d2e8a1f5c93
+
 ## v0.51.0
 
 - feat: **tasks now carry their stop marker and flag provenance, and goals their `flag_set_at`.** `TaskItem` gains `stopped`, `stop_date` (omitted when absent), `flag_set_by` and `flag_set_at` (omitted when absent); `GoalItem` gains `flag_set_at`. `stopped` is the raw truthy read of the page's `stopped:` key (a string `"true"`, as the stand-down writes it, reads true). Without these a board reload could not tell a stopped-but-still-live task from any other live one, and a caller could not apply the re-flag ordering (an operator flag strictly newer than `stop_date` un-stops the row) without reading the page. Additive; no existing field changes. Tests: `index_test.go`. Task: 086e1553-ca6f-4c92-892f-749c0fc0513d

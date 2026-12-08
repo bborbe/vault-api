@@ -462,6 +462,11 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 			snap.head,
 		)
 	}
+	// A first build has no previous rows to diff against: announcing every goal
+	// and topic as "changed" would flood the stream on every daemon start.
+	previousBuilt := i.built
+	previousGoals := i.goals
+	previousTopics := i.topics
 	i.generation++
 	i.publishes++
 	i.publishedFromExport = snap.fromExport
@@ -481,6 +486,16 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.head = snap.head
 	i.built = true
 	i.mu.Unlock()
+	// Published after the lock is released, like every other change: a
+	// subscriber that blocks on its own channel must not hold the index's lock.
+	// A rebuild that changed a goal or topic row is the only path that delivers
+	// such a write when the filesystem watcher is degraded, so without this the
+	// board keeps serving the pre-rebuild card.
+	if previousBuilt {
+		for _, ev := range rebuildDeltaEvents(previousGoals, result.goals, previousTopics, result.topics) {
+			i.publishChange(ev)
+		}
+	}
 	return true
 }
 
