@@ -462,6 +462,18 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 			snap.head,
 		)
 	}
+	// A first build has no previous rows to diff against: announcing every goal
+	// and topic as "changed" would flood the stream on every daemon start.
+	//
+	// The discriminator is publishes, not built: markUnbuilt clears built on a
+	// failed build while goals and topics keep the last good set, so a
+	// success -> failure -> success sequence would compare against real rows and
+	// still skip the delta — dropping exactly the write this change exists to
+	// deliver. publishes counts builds that swapped their set in and is never
+	// reset, so it answers "does the index hold a previously published set".
+	hadPublishedSet := i.publishes > 0
+	previousGoals := i.goals
+	previousTopics := i.topics
 	i.generation++
 	i.publishes++
 	i.publishedFromExport = snap.fromExport
@@ -481,6 +493,16 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.head = snap.head
 	i.built = true
 	i.mu.Unlock()
+	// Published after the lock is released, like every other change: a
+	// subscriber that blocks on its own channel must not hold the index's lock.
+	// A rebuild that changed a goal or topic row is the only path that delivers
+	// such a write when the filesystem watcher is degraded, so without this the
+	// board keeps serving the pre-rebuild card.
+	if hadPublishedSet {
+		for _, ev := range rebuildDeltaEvents(previousGoals, result.goals, previousTopics, result.topics) {
+			i.publishChange(ev)
+		}
+	}
 	return true
 }
 
