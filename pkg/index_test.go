@@ -544,6 +544,37 @@ var _ = Describe("Index", func() {
 		Expect(goal.StopDate).To(BeNil())
 	})
 
+	It("serves the running field on task and goal projections", func() {
+		writeFile(
+			tasksDir,
+			"Running Task",
+			"---\nstatus: in_progress\nphase: execution\nrunning: true\n---\n\nBody\n",
+		)
+		writeFile(
+			tasksDir,
+			"Idle Task",
+			"---\nstatus: in_progress\nphase: execution\nrunning: false\n---\n\nBody\n",
+		)
+		writeFile(
+			goalsDir,
+			"Running Goal",
+			"---\npage_type: goal\nstatus: in_progress\nrunning: true\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		runningTask, found, _ := index.GetTask("running-task")
+		Expect(found).To(BeTrue())
+		Expect(runningTask.Running).To(BeTrue())
+
+		idleTask, found, _ := index.GetTask("idle-task")
+		Expect(found).To(BeTrue())
+		Expect(idleTask.Running).To(BeFalse())
+
+		runningGoal, found, _ := index.GetGoal("Running Goal")
+		Expect(found).To(BeTrue())
+		Expect(runningGoal.Running).To(BeTrue())
+	})
+
 	It("carries a goal's jira key and leaves it nil when the page declares none", func() {
 		writeFile(
 			goalsDir,

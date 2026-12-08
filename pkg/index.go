@@ -931,9 +931,12 @@ func (i *Index) taskItem(
 		Goals:                  goals,
 		Cluster:                optionalString(task.GetString("cluster")),
 		Flag:                   task.Flag(),
-		Vault:                  i.cfg.VaultName,
-		UpdatedAt:              page.ModifiedDate,
-		CompletedDate:          dateString(task.CompletedDate()),
+		// GetBool, not the typed Running() accessor: this repo pins a released
+		// vault-cli, and the promoted FrontmatterMap reader already exists there.
+		Running:       task.GetBool("running"),
+		Vault:         i.cfg.VaultName,
+		UpdatedAt:     page.ModifiedDate,
+		CompletedDate: dateString(task.CompletedDate()),
 		// Raw frontmatter, uncoerced: the gauge maps an empty value onto its
 		// sentinel (JobNone / PRStateUnknown), so the two readings stay distinct
 		// here and one mapping site owns the coercion.
@@ -1090,6 +1093,7 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		Priority:  int(page.Priority()),
 		Vault:     i.cfg.VaultName,
 		Flag:      page.Flag(),
+		Running:   page.GetBool("running"),
 		SessionID: page.ClaudeSessionID(),
 		Role:      page.GetString("role"),
 		Mode:      page.GetString("mode"),
@@ -1136,6 +1140,7 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		Priority:  int(page.Priority()),
 		Vault:     i.cfg.VaultName,
 		Flag:      page.Flag(),
+		Running:   page.GetBool("running"),
 		SessionID: page.ClaudeSessionID(),
 		Role:      page.GetString("role"),
 		Mode:      page.GetString("mode"),

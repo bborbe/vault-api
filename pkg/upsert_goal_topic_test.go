@@ -123,4 +123,27 @@ var _ = Describe("Index.UpsertGoal and UpsertTopic", func() {
 		Expect(found).To(BeTrue())
 		Expect(topic.Completed).To(Equal("2026-10-08"))
 	})
+
+	It("a topic serves its running field, and a goal edit updates it", func() {
+		index.UpsertTopic(ctx, pageAt("23 Topics", "Live Topic", map[string]any{
+			"status": "in_progress", "running": true,
+		}))
+		topic, found := index.GetTopic("live-topic")
+		Expect(found).To(BeTrue())
+		Expect(topic.Running).To(BeTrue())
+
+		index.UpsertGoal(ctx, pageAt("24 Goals", "Live Goal", map[string]any{
+			"status": "in_progress", "running": true,
+		}))
+		goal, found, _ := index.GetGoal("live-goal")
+		Expect(found).To(BeTrue())
+		Expect(goal.Running).To(BeTrue())
+
+		index.UpsertGoal(ctx, pageAt("24 Goals", "Live Goal", map[string]any{
+			"status": "in_progress",
+		}))
+		goal, found, _ = index.GetGoal("live-goal")
+		Expect(found).To(BeTrue())
+		Expect(goal.Running).To(BeFalse())
+	})
 })

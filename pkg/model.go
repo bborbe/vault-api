@@ -32,7 +32,11 @@ type TaskItem struct {
 	Goals                  []string `json:"goals"`
 	Cluster                *string  `json:"cluster"`
 	Flag                   bool     `json:"flag"`
-	Vault                  string   `json:"vault"`
+	// Running is the page's frontmatter `running:`, "a session should be alive on
+	// this page". Served so the fleet tick can read the positive signal from the
+	// index instead of re-parsing each task page.
+	Running bool   `json:"running"`
+	Vault   string `json:"vault"`
 	// CurrentJob is the task's raw frontmatter current_job — the id of the job
 	// that claimed it, empty when none has. The gauge reports its presence as
 	// job_state; the id itself is served because a reader chasing a stuck record
@@ -151,6 +155,10 @@ type GoalItem struct {
 	// Without it a goal's flag was invisible to every API consumer, which is why
 	// the flagged tick had to parse goal pages itself.
 	Flag bool `json:"flag"`
+	// Running is the page's frontmatter `running:`, "a session should be alive on
+	// this page". Served on the same terms as Flag so the tick can select goal rows
+	// carrying it without reading each page.
+	Running bool `json:"running"`
 	// SessionID is the page's recorded `claude_session_id`, empty when none. A
 	// consumer resolving a subject's live manager needs the recorded session, and
 	// this is the only field that carries it.
@@ -217,6 +225,7 @@ type TopicItem struct {
 	// what a consumer resolves a subject's liveness from. The enrichment fields
 	// are documented on GoalItem and apply identically here.
 	Flag      bool   `json:"flag"`
+	Running   bool   `json:"running"`
 	SessionID string `json:"claude_session_id"`
 	Role      string `json:"role"`
 	Mode      string `json:"mode"`
