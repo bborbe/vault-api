@@ -13,12 +13,18 @@ import (
 // rebuildDeltaEvents returns the row-change events a full rebuild must publish.
 //
 // The incremental paths already announce their own writes — UpsertGoal,
-// UpsertTopic and their removals each call publishChange — but a rebuild swaps
-// the whole row set at once and announced nothing, so any write delivered by a
-// rebuild (a git-HEAD change, or the periodic resync when the filesystem watcher
-// is degraded) reached the index and never the stream. The board consumes the
-// stream, so a goal or topic card stayed stale until vault-ui refreshed by
-// another route.
+// UpsertTopic, UpsertTask and their removals each call publishChange — but a
+// rebuild swaps the whole row set at once and announced nothing, so any write
+// delivered by a rebuild (a git-HEAD change, or the periodic resync when the
+// filesystem watcher is degraded) reached the index and never the stream. The
+// board consumes the stream, so a goal or topic card stayed stale until vault-ui
+// refreshed by another route.
+//
+// Task rows are deliberately out of scope: they carry per-row state the board
+// refreshes on its own task poll, and widening this delta to them is a separate
+// change. A task write delivered only by a rebuild is therefore still
+// unpublished — filed separately rather than fixed here, so this diff stays the
+// goal-and-topic fix its task describes.
 //
 // Only rows that differ are returned, compared by reflect.DeepEqual because the
 // row types carry slices and are not comparable. An unchanged rebuild therefore

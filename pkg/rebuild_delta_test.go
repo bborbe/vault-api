@@ -143,4 +143,48 @@ var _ = Describe("Index rebuild change stream", func() {
 		Expect(eventsOfKind("goal")).To(BeEmpty())
 		Expect(eventsOfKind("topic")).To(BeEmpty())
 	})
+
+	It("publishes a topic delete when a rebuild no longer sees the page", func() {
+		writePage(topicsDir(), "Gone Topic",
+			"---\npage_type: topic\nstatus: in_progress\n---\n\nBody\n")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		sink.events = nil
+
+		Expect(os.Remove(filepath.Join(topicsDir(), "Gone Topic.md"))).To(Succeed())
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		topics := eventsOfKind("topic")
+		Expect(topics).To(HaveLen(1))
+		Expect(topics[0].Deleted).To(BeTrue())
+		Expect(topics[0].ID).To(Equal("gone-topic"))
+	})
+
+	// A failed build clears the index's "built" flag but leaves the last good
+	// rows in place, so the delta must key off "a set was published before",
+	// not "the last build succeeded". Keying off the latter drops the change in
+	// exactly the degraded-watcher scenario this fix exists for.
+	It("publishes the delta across a failed build in between", func() {
+		writePage(goalsDir(), "A Goal",
+			"---\npage_type: goal\nstatus: in_progress\nflag: false\n---\n\nBody\n")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		sink.events = nil
+
+		// An unreadable goal directory fails the build's pre-read capture, which
+		// marks the index unbuilt while the previously published rows stay put.
+		Expect(os.Chmod(goalsDir(), 0o000)).To(Succeed())
+		Expect(index.Build(ctx, store)).ToNot(Succeed())
+		Expect(os.Chmod(goalsDir(), 0o700)).To(Succeed())
+
+		writePage(
+			goalsDir(),
+			"A Goal",
+			"---\npage_type: goal\nstatus: in_progress\nflag: true\nflag_set_by: operator\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		goals := eventsOfKind("goal")
+		Expect(goals).To(HaveLen(1))
+		Expect(goals[0].ID).To(Equal("a-goal"))
+		Expect(goals[0].Deleted).To(BeFalse())
+	})
 })
