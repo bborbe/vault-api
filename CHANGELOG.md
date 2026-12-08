@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **serve the profiling endpoints on the admin router.** `libhttp.RegisterPprofIfLoopbackRequest(router)` mounts `/debug/pprof/` behind a per-request loopback gate: a request from a loopback address is served, every other caller gets `404`, and forwarded headers are ignored so a proxy cannot launder a remote caller into a local one. The per-request form is deliberate — this service binds `:9090` on every interface, so the bind-time gate would mount nothing. Bumps `github.com/bborbe/http` to v1.29.0. Reach it with `curl localhost:9090/debug/pprof/heap?debug=1`.
+
 ## v0.51.1
 
 - fix: **a full index rebuild now announces the goal and topic rows it changed, so a write made outside vault-api reaches `/api/v1/events` instead of dying at the index.** The incremental paths already published (`UpsertGoal`, `UpsertTopic` and their removals), but `publishIfUnmoved` — which runs on a git-HEAD change and on the periodic resync when the filesystem watcher is degraded — swapped the whole row set and published nothing. The board consumes the stream, so a goal or topic card stayed stale until vault-ui refreshed by another route: measured 2026-12-07 on this Mac, a goal write produced 0 `kind: goal` frames on a 25 s listen while vault-api's own list already returned it. A first build publishes nothing (no previous rows to diff), and an unchanged rebuild stays silent, so the resync ticker does not flood the stream. Tests: `rebuild_delta_test.go` (goal change, topic change, delete, no-change), which fail without the fix. Task: 6f0c2b7e-3a4d-4c8e-9b15-7d2e8a1f5c93
