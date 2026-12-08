@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.51.1
 
 - fix: **a full index rebuild now announces the goal and topic rows it changed, so a write made outside vault-api reaches `/api/v1/events` instead of dying at the index.** The incremental paths already published (`UpsertGoal`, `UpsertTopic` and their removals), but `publishIfUnmoved` — which runs on a git-HEAD change and on the periodic resync when the filesystem watcher is degraded — swapped the whole row set and published nothing. The board consumes the stream, so a goal or topic card stayed stale until vault-ui refreshed by another route: measured 2026-12-07 on this Mac, a goal write produced 0 `kind: goal` frames on a 25 s listen while vault-api's own list already returned it. A first build publishes nothing (no previous rows to diff), and an unchanged rebuild stays silent, so the resync ticker does not flood the stream. Tests: `rebuild_delta_test.go` (goal change, topic change, delete, no-change), which fail without the fix. Task: 6f0c2b7e-3a4d-4c8e-9b15-7d2e8a1f5c93
 
