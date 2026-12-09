@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **serve a vault's hierarchy folders at `GET /api/v1/folders`.** The endpoint returns the vault's Themes/Objectives/Goals/Tasks directories, ordered by category then numeric prefix, both as one ordered list and partitioned per category. The vault is the same `?vault=` parameter the page routes take, defaulting to the primary. This is the read that lets vault-ui drop its own `pkg/hierarchy` vault-root scan: the board's only consumer needed "the Goals folder name" and was listing the vault root itself to find it. An unreadable or missing vault path returns an empty set rather than an error, matching the behaviour it replaces. Tests: `hierarchy_test.go`, `handler/folders_test.go`. Task: 03586e67-7d76-4976-892c-b3e227468f82
+
 ## v0.53.1
 
 - fix: **the task PATCH route reads its body under the task-body cap, not the 64 KiB write cap.** `PATCH /api/v1/tasks/{id}` accepts a whole document under `body`, but was decoded with `maxWriteBodyBytes`, so a result publish larger than 64 KiB was refused `400 invalid_body: http: request body too large`. The task then never gained its `## Result`, stayed non-terminal, and was re-dispatched until its trigger cap parked it — measured 2026-12-09 on `Release bborbe-echo-sky-run a71d403`, whose ~130 KB result was rejected on every attempt from 03:48Z to 04:59Z while the job itself reported `succeeded`. The route now shares `maxTaskBodyBytes` with the create and content routes. Tests: `task_content_test.go` (200 KiB accepted, 5 MiB refused). Task: ece59239-7650-4198-bf2e-0f249e4772f0
