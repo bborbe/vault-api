@@ -243,11 +243,19 @@ func loadCommittedDocument(
 // handlePatchTask serves PATCH /api/v1/tasks/{id}: a typed partial update of the
 // frontmatter. Status and phase go through the same transition graph the
 // dedicated endpoints use, so a PATCH cannot reach a state those refuse.
+//
+// The request may carry a whole document body under "body" (see below), so this
+// route reads under maxTaskBodyBytes rather than the 64 KiB write-endpoint cap.
+// Under the small cap a ~130 KB result publish was refused with
+// `400 invalid_body: http: request body too large`; the task never gained its
+// `## Result`, stayed non-terminal, and was re-dispatched until its trigger cap
+// parked it — so a release job that had actually run looked like three silent
+// failures.
 func handlePatchTask(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var request map[string]any
-		if !decodeBody(w, r, &request) {
+		if !decodeBodyLimited(w, r, &request, maxTaskBodyBytes) {
 			return
 		}
 		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])

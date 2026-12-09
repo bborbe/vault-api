@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## v0.37.3
+
+- fix: **the task PATCH route reads its body under the task-body cap, not the 64 KiB write cap.** `PATCH /api/v1/tasks/{id}` accepts a whole document under `body`, but was decoded with `maxWriteBodyBytes`, so a result publish larger than 64 KiB was refused `400 invalid_body: http: request body too large` — the task never gained its `## Result`, stayed non-terminal, and was re-dispatched until its trigger cap parked it. The route now shares `maxTaskBodyBytes` with the create and content routes. Backport of `99a196fe` (PR #120). Tests: `task_content_test.go` (200 KiB accepted, 5 MiB refused). Task: 5760f2af-a1c8-4146-b40f-f0b0241e88b9
+
 ## v0.37.2
 
 - chore: remove stale vulnerability ignore IDs that no longer apply (govulncheck, trivy)
