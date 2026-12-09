@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.53.1
 
 - fix: **the task PATCH route reads its body under the task-body cap, not the 64 KiB write cap.** `PATCH /api/v1/tasks/{id}` accepts a whole document under `body`, but was decoded with `maxWriteBodyBytes`, so a result publish larger than 64 KiB was refused `400 invalid_body: http: request body too large`. The task then never gained its `## Result`, stayed non-terminal, and was re-dispatched until its trigger cap parked it — measured 2026-12-09 on `Release bborbe-echo-sky-run a71d403`, whose ~130 KB result was rejected on every attempt from 03:48Z to 04:59Z while the job itself reported `succeeded`. The route now shares `maxTaskBodyBytes` with the create and content routes. Tests: `task_content_test.go` (200 KiB accepted, 5 MiB refused). Task: ece59239-7650-4198-bf2e-0f249e4772f0
 
