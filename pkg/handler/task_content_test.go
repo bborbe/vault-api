@@ -199,6 +199,40 @@ var _ = Describe("Task content endpoints", func() {
 			Expect(written).NotTo(ContainSubstring("body:"))
 		})
 
+		// A result publish carries the task's whole markdown body: the
+		// github-releaser's result for bborbe/echo-sky-run at a71d4037 was ~130 KB.
+		// Under the shared 64 KiB write-endpoint cap every publish was refused with
+		// `400 invalid_body: http: request body too large`, so the task never gained
+		// its `## Result`, stayed non-terminal, and was re-dispatched until its
+		// trigger cap parked it — a release that had actually run read as three
+		// silent failures. The route therefore shares the create route's cap.
+		It("accepts a body far past the 64 KiB write-endpoint cap", func() {
+			seed("task_identifier: task-1\nstatus: in_progress\n")
+			body := strings.Repeat("a", 200*1024)
+			payload, err := json.Marshal(map[string]any{
+				"priority": 5,
+				"body":     body,
+			})
+			Expect(err).To(BeNil())
+			recorder := call(http.MethodPatch, "/api/v1/tasks/task-1", string(payload))
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+			Expect(writer.calls).To(HaveLen(1))
+			Expect(writer.calls[0].content).To(ContainSubstring(body))
+		})
+
+		It("still refuses a patch body past the task cap", func() {
+			seed("task_identifier: task-1\nstatus: in_progress\n")
+			payload, err := json.Marshal(map[string]any{
+				"priority": 5,
+				"body":     strings.Repeat("a", 5*1024*1024),
+			})
+			Expect(err).To(BeNil())
+			recorder := call(http.MethodPatch, "/api/v1/tasks/task-1", string(payload))
+			Expect(recorder.Code).To(Equal(http.StatusBadRequest))
+			Expect(decode(recorder)["error"]).To(Equal("invalid_body"))
+			Expect(writer.calls).To(BeEmpty())
+		})
+
 		It("leaves the body untouched when the request carries none", func() {
 			seed("task_identifier: task-1\nstatus: in_progress\npriority: 2\n")
 			recorder := call(http.MethodPatch, "/api/v1/tasks/task-1", `{"priority":5}`)
