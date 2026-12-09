@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.54.0
 
 - feat: **serve a vault's hierarchy folders at `GET /api/v1/folders`.** The endpoint returns the vault's Themes/Objectives/Goals/Tasks directories, ordered by category then numeric prefix, both as one ordered list and partitioned per category. The vault is the same `?vault=` parameter the page routes take, defaulting to the primary. This is the read that lets vault-ui drop its own `pkg/hierarchy` vault-root scan: the board's only consumer needed "the Goals folder name" and was listing the vault root itself to find it. An unreadable or missing vault path returns an empty set rather than an error, matching the behaviour it replaces. Tests: `hierarchy_test.go`, `handler/folders_test.go`. Task: 03586e67-7d76-4976-892c-b3e227468f82
 
