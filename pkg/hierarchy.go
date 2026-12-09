@@ -132,23 +132,28 @@ type key struct {
 // numeric prefix, and the lower-cased name.
 func sortKey(name string) key {
 	suffix := suffixFor(name)
-	prefix := missingPrefix
-	if suffix != "" {
-		raw := strings.TrimSpace(strings.TrimSuffix(name, suffix))
-		if raw != "" {
-			fields := strings.Fields(raw)
-			if len(fields) > 0 {
-				if parsed, err := strconv.Atoi(fields[0]); err == nil {
-					prefix = parsed
-				}
-			}
-		}
-	}
 	return key{
 		category: categoryFor(suffix),
-		prefix:   prefix,
+		prefix:   folderPrefix(name, suffix),
 		name:     strings.ToLower(name),
 	}
+}
+
+// folderPrefix reads the numeric prefix a folder name carries before its
+// category suffix — "24 Goals" is 24 — or missingPrefix when it carries none.
+func folderPrefix(name, suffix string) int {
+	if suffix == "" {
+		return missingPrefix
+	}
+	fields := strings.Fields(strings.TrimSpace(strings.TrimSuffix(name, suffix)))
+	if len(fields) == 0 {
+		return missingPrefix
+	}
+	parsed, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return missingPrefix
+	}
+	return parsed
 }
 
 // suffixFor returns the first Suffixes entry the name ends with, or "" when none
