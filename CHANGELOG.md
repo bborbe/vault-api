@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **enforce the PATCH/DELETE write guards.** `PATCH /api/v1/tasks/{id}` now enforces flag provenance (`flag_set_by`/`flag_set_at`), session-UUID immutability (`409 session_uuid_immutable`), the complete gate (`409 complete_gate_failed`), defer rules (`409 defer_date_required` / `409 hold_with_defer_date`), and TDR boss-only decision fields (`409 tdr_decision_is_boss_only` — the TDR check now runs before the allowlist refusal, so a decision field gets the named code, not `400 unknown_field`). New `DELETE /api/v1/tasks/{id}/fields/{key}` clears a field, requiring `?reset=true` for `claude_session_id` (`409 session_reset_required`). The `answer` mutation is a body edit (Open Questions) and is out of scope. Tests: `patch_guards_test.go`. Task: 9927d5d2-5d4b-4957-8254-f1a59b380439
+
 ## v0.53.1
 
 - fix: **the task PATCH route reads its body under the task-body cap, not the 64 KiB write cap.** `PATCH /api/v1/tasks/{id}` accepts a whole document under `body`, but was decoded with `maxWriteBodyBytes`, so a result publish larger than 64 KiB was refused `400 invalid_body: http: request body too large`. The task then never gained its `## Result`, stayed non-terminal, and was re-dispatched until its trigger cap parked it — measured 2026-12-09 on `Release bborbe-echo-sky-run a71d403`, whose ~130 KB result was rejected on every attempt from 03:48Z to 04:59Z while the job itself reported `succeeded`. The route now shares `maxTaskBodyBytes` with the create and content routes. Tests: `task_content_test.go` (200 KiB accepted, 5 MiB refused). Task: ece59239-7650-4198-bf2e-0f249e4772f0

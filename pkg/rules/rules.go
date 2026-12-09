@@ -279,6 +279,78 @@ func UnknownStatus(raw string) error {
 	}
 }
 
+// Codes for the collapsed PATCH/DELETE guards.
+const (
+	// CodeSessionUUIDImmutable refuses overwriting a valid session UUID.
+	CodeSessionUUIDImmutable = "session_uuid_immutable"
+	// CodeSessionResetRequired refuses a session clear without an explicit reset.
+	CodeSessionResetRequired = "session_reset_required"
+	// CodeTDRDecisionBossOnly refuses a TDR decision field on a generic PATCH.
+	CodeTDRDecisionBossOnly = "tdr_decision_is_boss_only"
+	// CodeDeferDateRequired refuses a missing or past defer date.
+	CodeDeferDateRequired = "defer_date_required"
+	// CodeHoldWithDeferDate refuses a hold status alongside a defer date.
+	CodeHoldWithDeferDate = "hold_with_defer_date"
+	// CodeCompleteGateFailed refuses status: completed while the gate is open.
+	CodeCompleteGateFailed = "complete_gate_failed"
+)
+
+// RefuseSessionOverwrite is the refusal for replacing a live session UUID.
+func RefuseSessionOverwrite(current, next string) error {
+	return &RefusalError{
+		Code: CodeSessionUUIDImmutable,
+		Detail: fmt.Sprintf(
+			"refusing to overwrite claude_session_id %q with %q: a valid UUID is immutable; clear it through DELETE …/fields/claude_session_id?reset=true",
+			current,
+			next,
+		),
+	}
+}
+
+// RefuseTDRDecisionField is the refusal for a TDR decision field on a PATCH.
+func RefuseTDRDecisionField(key string) error {
+	return &RefusalError{
+		Code: CodeTDRDecisionBossOnly,
+		Detail: fmt.Sprintf(
+			"refusing to write %q: decision fields on a Trading Decision Record are Boss-only (vault-cli decision ack)",
+			key,
+		),
+	}
+}
+
+// RefuseDeferDate is the refusal for a missing or past defer date.
+func RefuseDeferDate(raw string) error {
+	return &RefusalError{
+		Code:   CodeDeferDateRequired,
+		Detail: fmt.Sprintf("refusing defer_date %q: a future ISO date is required", raw),
+	}
+}
+
+// RefuseHoldWithDeferDate is the refusal for hold plus a defer date.
+func RefuseHoldWithDeferDate() error {
+	return &RefusalError{
+		Code:   CodeHoldWithDeferDate,
+		Detail: "refusing status hold alongside a defer_date: a deferred task stays in_progress",
+	}
+}
+
+// RefuseCompleteGate is the refusal for status: completed while the gate is open.
+func RefuseCompleteGate() error {
+	return &RefusalError{
+		Code:   CodeCompleteGateFailed,
+		Detail: "refusing status completed: an open Success Criteria box or a missing evidence section",
+	}
+}
+
+// RefuseSessionResetRequired is the refusal for clearing a session id without an
+// explicit reset marker. A bare field-clear must not silently drop a session.
+func RefuseSessionResetRequired() error {
+	return &RefusalError{
+		Code:   CodeSessionResetRequired,
+		Detail: "refusing to clear claude_session_id without ?reset=true: a session clear must be explicit",
+	}
+}
+
 // phasePastTodo reports whether a phase is at or beyond planning. An unset phase
 // is not past todo: a task without a phase has never been approved either.
 func phasePastTodo(phase domain.TaskPhase) bool {

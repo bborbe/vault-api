@@ -262,10 +262,13 @@ func handlePatchTask(deps writeDeps) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if code := patchFieldRefusal(w, request, document.item.Path); code != "" {
+		if code := patchFieldRefusal(w, request, document); code != "" {
 			return
 		}
 		if !patchTransitions(w, request, document) {
+			return
+		}
+		if !applyPatchGuards(w, request, &document, deps.clock.Now().Time()) {
 			return
 		}
 		// "body" is the one key that is not frontmatter: it replaces the file's
@@ -464,8 +467,11 @@ const patchBodyKey = "body"
 // create route and every other consumer keep seeing the fields-only list.
 var patchAcceptedFields = unionFields(patchFields, map[string]bool{patchBodyKey: true})
 
-func patchFieldRefusal(w http.ResponseWriter, request map[string]any, path string) string {
-	return fieldRefusal(w, request, patchAcceptedFields, path)
+func patchFieldRefusal(w http.ResponseWriter, request map[string]any, doc document) string {
+	if !guardTDRDecisionFields(w, request, doc) {
+		return "tdr"
+	}
+	return fieldRefusal(w, request, patchAcceptedFields, doc.item.Path)
 }
 
 // createFields is the PATCH allowlist plus task_identifier, which only a create

@@ -14,11 +14,12 @@ import (
 	"time"
 
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-api/pkg/handler"
-	vaultapi "github.com/bborbe/vault-api/pkg"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/handler"
 )
 
 var _ = Describe("pprof gate", func() {
