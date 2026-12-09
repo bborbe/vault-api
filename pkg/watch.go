@@ -7,7 +7,6 @@ package vaultapi
 import (
 	"context"
 	stderrors "errors"
-	"sync"
 	"time"
 
 	"github.com/bborbe/vault-cli/pkg/ops"
@@ -20,6 +19,11 @@ import (
 // for one logical change, and a rebuild reads the whole tree, so one rebuild per
 // burst is what keeps a save from costing a rebuild per event.
 const watchCoalesce = 200 * time.Millisecond
+
+// rebuildShutdownWait bounds how long WatchRefresh waits for an in-flight rebuild
+// on shutdown. A fresh query can hold the index's build lock for minutes, and the
+// process exits either way, so the wait is bounded rather than absolute.
+const rebuildShutdownWait = 5 * time.Second
 
 // WatchTargets returns the directories a local-mode instance watches: the same
 // task, goal and topic directories the index reads. It is the vault-cli
@@ -79,14 +83,19 @@ func WatchRefresh(
 		}
 	}()
 
-	// Full rebuilds run on their own goroutine. A rebuild over a 15k-page vault
-	// takes tens of seconds, and running it on this loop held every change behind
-	// it: a write arriving mid-rebuild waited out the rest of the rebuild before
-	// its row event was published, which is the 15-42 s wait a board write saw.
-	// The loop keeps applying changes one page at a time while the rebuild runs,
-	// and a rebuild that finds a write committed mid-read abandons its own swap
-	// (see Index.publishIfUnmoved), so overlapping them loses nothing.
-	requestRebuild, stopRebuilder := startRebuilder(ctx, index, store, onHead)
+	// Full rebuilds run on their own goroutine. A rebuild over a 15,690-page vault
+	// takes ~8-10 s (measured), and running it on this loop held every change
+	// behind it: a write arriving mid-rebuild waited out the rest of the rebuild
+	// before its row event was published, which is the 15-42 s wait a board write
+	// saw. The loop keeps applying changes one page at a time while the rebuild
+	// runs, and a rebuild that finds a write committed mid-read abandons its own
+	// swap (see Index.publishIfUnmoved), so overlapping them loses nothing.
+	requestRebuild, requestRebuildAfterResync, stopRebuilder := startRebuilder(
+		ctx,
+		index,
+		store,
+		onHead,
+	)
 	defer stopRebuilder()
 
 	heartbeat := time.NewTicker(refreshInterval)
@@ -122,11 +131,19 @@ func WatchRefresh(
 			}
 			requestRebuild()
 		case <-dropped:
-			// A change was lost on the buffer. A consumer must not keep applying a
-			// stream with a hole in it, so announce a resync and rebuild: the resync
-			// makes the consumer reload, and the rebuild makes what it reloads current.
+			// A change was lost on the buffer, so a consumer must not keep applying
+			// a stream with a hole in it: announce a resync now, then rebuild and
+			// announce a second one once the index is actually current. The first
+			// resync reloads a view that is still missing the dropped change — the
+			// second is what makes the reload correct, and it is why the rebuild
+			// reports whether it published.
 			index.PublishResync()
-			requestRebuild()
+			// Coalesce first: the burst that overflowed the buffer is still landing,
+			// and a rebuild started under it would only abandon its own read.
+			if !waitQuiet(ctx, changed) {
+				return nil
+			}
+			requestRebuildAfterResync()
 		case <-heartbeat.C:
 			index.Verify()
 		case <-resync.C:
@@ -135,36 +152,78 @@ func WatchRefresh(
 	}
 }
 
-// startRebuilder runs full rebuilds on their own goroutine and returns a request
-// function plus the wait that joins it. Requests coalesce: a queued rebuild reads
-// the whole tree, so a second one adds nothing. The wait returns only after the
-// in-flight rebuild does, and a cancelled ctx ends the loop at the next request.
+// rebuilder runs full index rebuilds off the watcher loop, so a rebuild over a
+// large vault never delays a change's row event.
+type rebuilder struct {
+	index  *Index
+	store  storage.PageStorage
+	onHead func(head string)
+	// resyncAfterBuild records that a queued request must be followed by a resync
+	// once a rebuild actually publishes. It survives an abandoned build: a resync
+	// over an abandoned one would reload the same stale view again, so the next
+	// build that publishes is what announces it.
+	resyncAfterBuild bool
+}
+
+// run serves rebuild requests until ctx is cancelled. Requests coalesce in the
+// cap-1 channel: a queued rebuild reads the whole tree, so a second request adds
+// nothing.
+func (r *rebuilder) run(ctx context.Context, requests <-chan bool, done chan<- struct{}) {
+	defer close(done)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case announce := <-requests:
+			if ctx.Err() != nil {
+				return
+			}
+			r.resyncAfterBuild = r.resyncAfterBuild || announce
+			r.rebuildOnce(ctx)
+		}
+	}
+}
+
+// rebuildOnce performs one rebuild and publishes the deferred resync when the
+// build actually published its set.
+func (r *rebuilder) rebuildOnce(ctx context.Context) {
+	published := rebuildIndex(ctx, r.index, r.store, r.onHead)
+	if r.resyncAfterBuild && published {
+		r.index.PublishResync()
+	}
+	if published {
+		r.resyncAfterBuild = false
+	}
+}
+
+// startRebuilder starts a rebuilder and returns its two request functions plus the
+// wait that joins it. A request that must be followed by a resync (one answering a
+// dropped event) uses the second function. The wait is bounded — a fresh query can
+// hold the index's build lock for minutes, and a shutdown must not wait that out;
+// the process exits with the goroutine alive.
 func startRebuilder(
 	ctx context.Context,
 	index *Index,
 	store storage.PageStorage,
 	onHead func(head string),
-) (request func(), wait func()) {
-	rebuild := make(chan struct{}, 1)
-	var done sync.WaitGroup
-	done.Add(1)
-	go func() {
-		defer done.Done()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-rebuild:
-				rebuildIndex(ctx, index, store, onHead)
-			}
-		}
-	}()
-	return func() {
+) (request func(), requestWithResync func(), wait func()) {
+	requests := make(chan bool, 1)
+	done := make(chan struct{})
+	worker := &rebuilder{index: index, store: store, onHead: onHead}
+	go worker.run(ctx, requests, done)
+	send := func(announce bool) {
 		select {
-		case rebuild <- struct{}{}:
+		case requests <- announce:
 		default:
 		}
-	}, done.Wait
+	}
+	return func() { send(false) }, func() { send(true) }, func() {
+		select {
+		case <-done:
+		case <-time.After(rebuildShutdownWait):
+			glog.Warningf("watch rebuild still running after the shutdown wait; leaving it")
+		}
+	}
 }
 
 // startWatcher spawns the shared-library file watcher and returns a channel that
@@ -289,21 +348,25 @@ func joinWatcher(done <-chan error) error {
 	return <-done
 }
 
-// rebuildIndex rebuilds the index and advances the change-event baseline. A
-// failed build leaves the previous index serving and is logged, not fatal.
+// rebuildIndex rebuilds the index, advances the change-event baseline and reports
+// whether the build actually published its set. A build that abandoned — the page
+// set moved, or a write committed mid-read — leaves the previous index serving and
+// publishes no delta, so the caller cannot assume the index is now current.
 func rebuildIndex(
 	ctx context.Context,
 	index *Index,
 	store storage.PageStorage,
 	onHead func(string),
-) {
+) bool {
+	before := index.Publishes()
 	if err := index.Build(ctx, store); err != nil {
 		glog.Warningf("watch index rebuild failed: %v", err)
-		return
+		return false
 	}
 	if onHead != nil {
 		onHead(ResolveHead(index.cfg.VaultPath))
 	}
+	return index.Publishes() > before
 }
 
 // waitQuiet blocks until no change has arrived for watchCoalesce, collapsing a

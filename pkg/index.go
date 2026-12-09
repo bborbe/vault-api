@@ -174,6 +174,15 @@ func (i *Index) publishChange(ev stream.Event) {
 	sink.Publish(ev)
 }
 
+// Publishes reports how many builds have swapped their row set in. A caller that
+// starts a rebuild compares it before and after to tell a published build from an
+// abandoned one: Build returns nil for both.
+func (i *Index) Publishes() uint64 {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.publishes
+}
+
 // PublishResync tells every consumer to discard its model and reload. The caller
 // uses it when it knows a change will never be announced as a row event — a
 // watcher buffer overflow drops the event before the index ever sees it — so the
@@ -509,15 +518,24 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	// through this stream — so without the delta the board keeps serving the
 	// pre-rebuild card and a task write can go unannounced entirely.
 	if hadPublishedSet {
-		for _, ev := range rebuildDeltaEvents(
+		events := rebuildDeltaEvents(
 			previousTasks,
 			result.tasks,
 			previousGoals,
 			result.goals,
 			previousTopics,
 			result.topics,
-		) {
-			i.publishChange(ev)
+		)
+		// A bulk rewrite — a checkout or a merge in the vault — moves every page's
+		// mtime, which is the row's UpdatedAt, so the delta would announce the whole
+		// vault. One resync is the same information at a bounded cost, and it keeps
+		// the stream from flushing every consumer's replay buffer.
+		if len(events) > maxRebuildDeltaEvents {
+			i.PublishResync()
+		} else {
+			for _, ev := range events {
+				i.publishChange(ev)
+			}
 		}
 	}
 	return true

@@ -6,10 +6,12 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -17,6 +19,32 @@ import (
 
 	"github.com/bborbe/vault-api/pkg/stream"
 )
+
+// lockedBuffer is an http.ResponseWriter and http.Flusher a spec can read while a
+// pump goroutine writes it. httptest.ResponseRecorder's buffer is not safe for
+// that, and reading it from an Eventually poller races the writer.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Header() http.Header { return http.Header{} }
+
+func (b *lockedBuffer) WriteHeader(int) {}
+
+func (b *lockedBuffer) Write(data []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(data)
+}
+
+func (b *lockedBuffer) Flush() {}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // readUntilData collects SSE lines from body until one carries want or the
 // deadline passes, so a test does not block on a stream that is designed never to
@@ -154,21 +182,23 @@ var _ = Describe("handleEvents", func() {
 			hub.Publish(stream.Event{ID: "dropped"})
 		}
 
-		recorder := httptest.NewRecorder()
+		// The pump writes from its own goroutine while the spec reads, so the
+		// recorder is guarded: httptest.ResponseRecorder is not safe for that.
+		sink := &lockedBuffer{}
 		ctx, stop := context.WithCancel(context.Background())
 		defer stop()
-		go pumpEvents(ctx, recorder, recorder, hub, ch, 0)
+		go pumpEvents(ctx, sink, sink, hub, ch, 0)
 
 		// The pump drains what the buffer kept; the first event published after
 		// that arrives with a sequence number past the dropped range, which is the
 		// gap the handler must answer with a resync.
 		Eventually(func() int {
-			return strings.Count(recorder.Body.String(), "event: change")
+			return strings.Count(sink.String(), "event: change")
 		}, 2*time.Second).Should(Equal(256))
 		hub.Publish(stream.Event{ID: "after-gap"})
 
 		Eventually(func() string {
-			return recorder.Body.String()
+			return sink.String()
 		}, 2*time.Second).Should(ContainSubstring("event: resync"))
 	})
 

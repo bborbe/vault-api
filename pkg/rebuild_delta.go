@@ -10,6 +10,12 @@ import (
 	"github.com/bborbe/vault-api/pkg/stream"
 )
 
+// maxRebuildDeltaEvents bounds how many row events one rebuild may publish. Past
+// it the caller announces a single resync instead: a checkout or a merge moves
+// every page's mtime — which is a row's UpdatedAt — so a full rebuild over a large
+// vault would otherwise announce every row at once.
+const maxRebuildDeltaEvents = 100
+
 // rebuildDeltaEvents returns the row-change events a full rebuild must publish.
 //
 // The incremental paths already announce their own writes — UpsertGoal,
