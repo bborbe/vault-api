@@ -16,6 +16,11 @@ import (
 // removed (Deleted true). Seq is assigned by the Hub on publish and increases by
 // one per event, so a consumer that sees a gap knows it missed events and must
 // resync rather than apply a partial stream.
+//
+// Resync marks an event that carries no row: it tells every consumer to discard
+// its model and reload, because a change it would otherwise have applied was lost
+// before it could be published (a watcher buffer overflow). It consumes a sequence
+// number like any other event, so the numbering stays contiguous across it.
 type Event struct {
 	Seq     uint64 `json:"seq"`
 	Vault   string `json:"vault"`
@@ -23,6 +28,7 @@ type Event struct {
 	ID      string `json:"id"`
 	Path    string `json:"path"`
 	Deleted bool   `json:"deleted"`
+	Resync  bool   `json:"resync,omitempty"`
 	Item    any    `json:"item,omitempty"`
 }
 

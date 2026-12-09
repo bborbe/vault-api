@@ -93,7 +93,7 @@ func writeReplay(
 	}
 	last := since
 	for _, ev := range replay {
-		writeEvent(w, flusher, ev)
+		writeFrame(w, flusher, ev)
 		last = ev.Seq
 	}
 	return last
@@ -130,7 +130,7 @@ func pumpEvents(
 			if last != 0 && ev.Seq != last+1 {
 				writeResync(w, flusher, hub.CurrentSeq())
 			}
-			writeEvent(w, flusher, ev)
+			writeFrame(w, flusher, ev)
 			last = ev.Seq
 		case <-heartbeat.C:
 			fmt.Fprint(w, ": keepalive\n\n")
@@ -187,6 +187,18 @@ func writeEvent(w http.ResponseWriter, flusher http.Flusher, ev stream.Event) {
 	}
 	fmt.Fprintf(w, "event: change\nid: %d\ndata: %s\n\n", ev.Seq, data)
 	flusher.Flush()
+}
+
+// writeFrame renders one published event. A resync event carries no row — it is
+// the index saying a change it could not announce was lost before it reached the
+// index — so it is written as the same resync frame a truncated buffer produces,
+// and the consumer reloads instead of applying a stream with a hole in it.
+func writeFrame(w http.ResponseWriter, flusher http.Flusher, ev stream.Event) {
+	if ev.Resync {
+		writeResync(w, flusher, ev.Seq)
+		return
+	}
+	writeEvent(w, flusher, ev)
 }
 
 // writeResync tells the caller to discard its model and full-load the view. It

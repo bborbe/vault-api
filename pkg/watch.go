@@ -7,6 +7,7 @@ package vaultapi
 import (
 	"context"
 	stderrors "errors"
+	"sync"
 	"time"
 
 	"github.com/bborbe/vault-cli/pkg/ops"
@@ -42,11 +43,14 @@ func WatchTargets(cfg Config) []ops.WatchTarget {
 	}}
 }
 
-// WatchRefresh runs the local-mode refresh loop: it rebuilds the index whenever
-// the file watcher reports a change, with no git-HEAD gate, and falls back to a
-// periodic full rebuild so a dropped filesystem event cannot leave the index
-// stale forever. onHead is called with the working tree's HEAD after each
+// WatchRefresh runs the local-mode refresh loop: it applies a filesystem event to
+// the one page it names, with no git-HEAD gate, and falls back to a full rebuild
+// off this loop when a change cannot be applied incrementally or a periodic
+// resync is due. onHead is called with the working tree's HEAD after each
 // rebuild, which is where the change-event feed advances its baseline.
+//
+// A full rebuild is never run on this loop: it takes tens of seconds over a large
+// vault, and running it here delayed every change behind it.
 //
 // refreshInterval spaces the readiness heartbeat (index.Verify) and bounds the
 // resync; a value <= 0 falls back to 30s.
@@ -63,7 +67,10 @@ func WatchRefresh(
 	}
 
 	changed := make(chan ops.WatchEvent, 16)
-	watchDone := startWatcher(ctx, targets, changed)
+	// dropped carries one signal per burst that overflowed changed, so a lost
+	// change is announced to consumers as a resync instead of disappearing.
+	dropped := make(chan struct{}, 1)
+	watchDone := startWatcher(ctx, targets, changed, dropped)
 	// Joined on every exit path, so the goroutine is never left unjoined and its
 	// error is never silently dropped.
 	defer func() {
@@ -71,6 +78,16 @@ func WatchRefresh(
 			glog.Warningf("file watcher stopped: %v", err)
 		}
 	}()
+
+	// Full rebuilds run on their own goroutine. A rebuild over a 15k-page vault
+	// takes tens of seconds, and running it on this loop held every change behind
+	// it: a write arriving mid-rebuild waited out the rest of the rebuild before
+	// its row event was published, which is the 15-42 s wait a board write saw.
+	// The loop keeps applying changes one page at a time while the rebuild runs,
+	// and a rebuild that finds a write committed mid-read abandons its own swap
+	// (see Index.publishIfUnmoved), so overlapping them loses nothing.
+	requestRebuild, stopRebuilder := startRebuilder(ctx, index, store, onHead)
+	defer stopRebuilder()
 
 	heartbeat := time.NewTicker(refreshInterval)
 	defer heartbeat.Stop()
@@ -103,34 +120,92 @@ func WatchRefresh(
 			if !waitQuiet(ctx, changed) {
 				return nil
 			}
-			rebuildIndex(ctx, index, store, onHead)
+			requestRebuild()
+		case <-dropped:
+			// A change was lost on the buffer. A consumer must not keep applying a
+			// stream with a hole in it, so announce a resync and rebuild: the resync
+			// makes the consumer reload, and the rebuild makes what it reloads current.
+			index.PublishResync()
+			requestRebuild()
 		case <-heartbeat.C:
 			index.Verify()
 		case <-resync.C:
-			rebuildIndex(ctx, index, store, onHead)
+			requestRebuild()
 		}
 	}
 }
 
+// startRebuilder runs full rebuilds on their own goroutine and returns a request
+// function plus the wait that joins it. Requests coalesce: a queued rebuild reads
+// the whole tree, so a second one adds nothing. The wait returns only after the
+// in-flight rebuild does, and a cancelled ctx ends the loop at the next request.
+func startRebuilder(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	onHead func(head string),
+) (request func(), wait func()) {
+	rebuild := make(chan struct{}, 1)
+	var done sync.WaitGroup
+	done.Add(1)
+	go func() {
+		defer done.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-rebuild:
+				rebuildIndex(ctx, index, store, onHead)
+			}
+		}
+	}()
+	return func() {
+		select {
+		case rebuild <- struct{}{}:
+		default:
+		}
+	}, done.Wait
+}
+
 // startWatcher spawns the shared-library file watcher and returns a channel that
-// carries its exit. A change sends one signal on changed, dropping it when the
-// buffer is full so a burst cannot stall the watcher.
+// carries its exit. A change sends one signal on changed, reporting a drop on
+// dropped when the buffer is full so a burst cannot stall the watcher.
 func startWatcher(
 	ctx context.Context,
 	targets []ops.WatchTarget,
 	changed chan<- ops.WatchEvent,
+	dropped chan<- struct{},
 ) <-chan error {
 	done := make(chan error, 1)
 	go func() {
 		done <- ops.NewWatchOperation().Execute(ctx, targets, func(ev ops.WatchEvent) error {
-			select {
-			case changed <- ev:
-			default:
-			}
+			deliverEvent(changed, dropped, ev)
 			return nil
 		})
 	}()
 	return done
+}
+
+// deliverEvent hands one watcher event to the refresh loop and reports whether it
+// was accepted. The buffer is bounded so a burst cannot stall the watcher; what
+// makes the bound safe is that a drop is announced on dropped — the loop answers
+// it with a resync frame and a rebuild, so a consumer reloads instead of applying
+// a stream with a hole in it.
+func deliverEvent(
+	changed chan<- ops.WatchEvent,
+	dropped chan<- struct{},
+	ev ops.WatchEvent,
+) bool {
+	select {
+	case changed <- ev:
+		return true
+	default:
+		select {
+		case dropped <- struct{}{}:
+		default:
+		}
+		return false
+	}
 }
 
 // applyOneEvent updates the index for a single task, goal or topic page, returning false when

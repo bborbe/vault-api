@@ -32,6 +32,7 @@ var _ = Describe("Index rebuild change stream", func() {
 
 	goalsDir := func() string { return filepath.Join(vaultPath, "24 Goals") }
 	topicsDir := func() string { return filepath.Join(vaultPath, "23 Topics") }
+	tasksDir := func() string { return filepath.Join(vaultPath, "25 Tasks") }
 
 	writePage := func(dir, name, body string) {
 		Expect(os.MkdirAll(dir, 0o700)).To(Succeed())
@@ -75,6 +76,56 @@ var _ = Describe("Index rebuild change stream", func() {
 
 	AfterEach(func() {
 		Expect(os.RemoveAll(vaultPath)).To(Succeed())
+	})
+
+	// A task row reaches the board through this stream alone: the watcher applies a
+	// task edit incrementally when it can, so a task write delivered only by a
+	// rebuild is exactly the change a degraded watcher lost. Leaving tasks out of
+	// the delta left the board serving the pre-rebuild card with no event coming.
+	It("publishes a task event when a rebuild sees a changed task page", func() {
+		writePage(tasksDir(), "A Task", taskFrontmatter("status: in_progress"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		sink.events = nil
+
+		writePage(tasksDir(), "A Task", taskFrontmatter(
+			"status: in_progress",
+			"flag: true",
+			"flag_set_by: operator",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		tasks := eventsOfKind("task")
+		Expect(tasks).To(HaveLen(1))
+		Expect(tasks[0].ID).NotTo(BeEmpty())
+		Expect(tasks[0].Deleted).To(BeFalse())
+		Expect(tasks[0].Path).To(Equal("25 Tasks/A Task.md"))
+	})
+
+	It("publishes a task delete when a rebuild no longer sees the page", func() {
+		writePage(tasksDir(), "Gone Task", taskFrontmatter("status: in_progress"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		tasks, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(tasks).To(HaveLen(1))
+		goneID := tasks[0].ID
+		sink.events = nil
+
+		Expect(os.Remove(filepath.Join(tasksDir(), "Gone Task.md"))).To(Succeed())
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		deleted := eventsOfKind("task")
+		Expect(deleted).To(HaveLen(1))
+		Expect(deleted[0].Deleted).To(BeTrue())
+		Expect(deleted[0].ID).To(Equal(goneID))
+	})
+
+	It("publishes nothing when a rebuild changes no task row", func() {
+		writePage(tasksDir(), "Unchanged Task", taskFrontmatter("status: in_progress"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		sink.events = nil
+
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		Expect(eventsOfKind("task")).To(BeEmpty())
 	})
 
 	It("publishes a goal event when a rebuild sees a changed goal page", func() {

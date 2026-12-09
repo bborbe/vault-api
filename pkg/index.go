@@ -174,6 +174,14 @@ func (i *Index) publishChange(ev stream.Event) {
 	sink.Publish(ev)
 }
 
+// PublishResync tells every consumer to discard its model and reload. The caller
+// uses it when it knows a change will never be announced as a row event — a
+// watcher buffer overflow drops the event before the index ever sees it — so the
+// consumer reloads instead of silently keeping a stale row.
+func (i *Index) PublishResync() {
+	i.publishChange(stream.Event{Resync: true})
+}
+
 // currentGeneration reads the commit counter under the lock.
 func (i *Index) currentGeneration() uint64 {
 	i.mu.RLock()
@@ -472,6 +480,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	// deliver. publishes counts builds that swapped their set in and is never
 	// reset, so it answers "does the index hold a previously published set".
 	hadPublishedSet := i.publishes > 0
+	previousTasks := i.tasks
 	previousGoals := i.goals
 	previousTopics := i.topics
 	i.generation++
@@ -495,11 +504,19 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.mu.Unlock()
 	// Published after the lock is released, like every other change: a
 	// subscriber that blocks on its own channel must not hold the index's lock.
-	// A rebuild that changed a goal or topic row is the only path that delivers
-	// such a write when the filesystem watcher is degraded, so without this the
-	// board keeps serving the pre-rebuild card.
+	// A rebuild that changed a row is the only path that delivers such a write when
+	// the filesystem watcher is degraded, and a task row reaches the board only
+	// through this stream — so without the delta the board keeps serving the
+	// pre-rebuild card and a task write can go unannounced entirely.
 	if hadPublishedSet {
-		for _, ev := range rebuildDeltaEvents(previousGoals, result.goals, previousTopics, result.topics) {
+		for _, ev := range rebuildDeltaEvents(
+			previousTasks,
+			result.tasks,
+			previousGoals,
+			result.goals,
+			previousTopics,
+			result.topics,
+		) {
 			i.publishChange(ev)
 		}
 	}

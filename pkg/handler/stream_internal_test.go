@@ -6,6 +6,7 @@ package handler
 
 import (
 	"bufio"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -120,6 +121,55 @@ var _ = Describe("handleEvents", func() {
 
 		lines := readUntilData(response.Body, `"id":"late"`)
 		Expect(strings.Join(lines, "\n")).To(ContainSubstring(`"id":"late"`))
+	})
+
+	It("writes a resync frame for a resync event", func() {
+		hub := stream.NewHub(10)
+		hub.Publish(stream.Event{Resync: true})
+
+		server := httptest.NewServer(http.HandlerFunc(handleEvents(hub)))
+		defer server.Close()
+
+		// since=0 so the buffered resync event is replayed, whatever the ordering
+		// between the publish and the handler's Subscribe.
+		response, err := http.Get(server.URL + "?since=0")
+		Expect(err).To(BeNil())
+		defer response.Body.Close()
+
+		lines := readUntilData(response.Body, "event: resync")
+		Expect(strings.Join(lines, "\n")).To(ContainSubstring("event: resync"))
+	})
+
+	// The SSE subscriber buffer is the second place an event can be lost: Publish
+	// drops rather than block when a subscriber's channel is full. The dropped
+	// events leave a gap in Seq, and the gap is what makes the consumer reload
+	// instead of applying a stream missing rows it never learned about.
+	It("writes a resync when a subscriber's buffer overflowed", func() {
+		hub := stream.NewHub(1000)
+		_, ch, cancel, _ := hub.Subscribe(0)
+		defer cancel()
+
+		// 300 events into a 256-slot subscriber channel: the tail is dropped.
+		for i := 0; i < 300; i++ {
+			hub.Publish(stream.Event{ID: "dropped"})
+		}
+
+		recorder := httptest.NewRecorder()
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		go pumpEvents(ctx, recorder, recorder, hub, ch, 0)
+
+		// The pump drains what the buffer kept; the first event published after
+		// that arrives with a sequence number past the dropped range, which is the
+		// gap the handler must answer with a resync.
+		Eventually(func() int {
+			return strings.Count(recorder.Body.String(), "event: change")
+		}, 2*time.Second).Should(Equal(256))
+		hub.Publish(stream.Event{ID: "after-gap"})
+
+		Eventually(func() string {
+			return recorder.Body.String()
+		}, 2*time.Second).Should(ContainSubstring("event: resync"))
 	})
 
 	It("serves the current sequence number", func() {
