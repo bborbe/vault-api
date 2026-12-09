@@ -6,6 +6,7 @@ package vaultapi_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -32,6 +33,7 @@ var _ = Describe("Index rebuild change stream", func() {
 
 	goalsDir := func() string { return filepath.Join(vaultPath, "24 Goals") }
 	topicsDir := func() string { return filepath.Join(vaultPath, "23 Topics") }
+	tasksDir := func() string { return filepath.Join(vaultPath, "25 Tasks") }
 
 	writePage := func(dir, name, body string) {
 		Expect(os.MkdirAll(dir, 0o700)).To(Succeed())
@@ -75,6 +77,114 @@ var _ = Describe("Index rebuild change stream", func() {
 
 	AfterEach(func() {
 		Expect(os.RemoveAll(vaultPath)).To(Succeed())
+	})
+
+	// A task row reaches the board through this stream alone: the watcher applies a
+	// task edit incrementally when it can, so a task write delivered only by a
+	// rebuild is exactly the change a degraded watcher lost. Leaving tasks out of
+	// the delta left the board serving the pre-rebuild card with no event coming.
+	It("publishes a task event when a rebuild sees a changed task page", func() {
+		writePage(tasksDir(), "A Task", taskFrontmatter("status: in_progress"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		sink.events = nil
+
+		writePage(tasksDir(), "A Task", taskFrontmatter(
+			"status: in_progress",
+			"flag: true",
+			"flag_set_by: operator",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		tasks := eventsOfKind("task")
+		Expect(tasks).To(HaveLen(1))
+		Expect(tasks[0].ID).NotTo(BeEmpty())
+		Expect(tasks[0].Deleted).To(BeFalse())
+		Expect(tasks[0].Path).To(Equal("25 Tasks/A Task.md"))
+	})
+
+	It("publishes a task delete when a rebuild no longer sees the page", func() {
+		writePage(tasksDir(), "Gone Task", taskFrontmatter("status: in_progress"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		tasks, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(tasks).To(HaveLen(1))
+		goneID := tasks[0].ID
+		sink.events = nil
+
+		Expect(os.Remove(filepath.Join(tasksDir(), "Gone Task.md"))).To(Succeed())
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		deleted := eventsOfKind("task")
+		Expect(deleted).To(HaveLen(1))
+		Expect(deleted[0].Deleted).To(BeTrue())
+		Expect(deleted[0].ID).To(Equal(goneID))
+	})
+
+	It("publishes nothing when a rebuild changes no task row", func() {
+		writePage(tasksDir(), "Unchanged Task", taskFrontmatter("status: in_progress"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		sink.events = nil
+
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		Expect(eventsOfKind("task")).To(BeEmpty())
+	})
+
+	// A row whose identifier moved is a delete of the old row plus a create of the
+	// new one, and a consumer keyed by identifier drops the row when it applies the
+	// delete — so an upsert applied first would be erased by the delete after it.
+	It("publishes the delete before the upsert when a task identifier moves", func() {
+		writePage(tasksDir(), "Moving Task", taskFrontmatter(
+			"status: in_progress",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		sink.events = nil
+
+		writePage(tasksDir(), "Moving Task", taskFrontmatter(
+			"status: in_progress",
+			"task_identifier: 22222222-2222-2222-2222-222222222222",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		tasks := eventsOfKind("task")
+		Expect(tasks).To(HaveLen(2))
+		Expect(tasks[0].Deleted).To(BeTrue())
+		Expect(tasks[0].ID).To(Equal("11111111-1111-1111-1111-111111111111"))
+		Expect(tasks[1].Deleted).To(BeFalse())
+		Expect(tasks[1].ID).To(Equal("22222222-2222-2222-2222-222222222222"))
+	})
+
+	// A checkout or a merge moves every page's mtime, which is a row's UpdatedAt,
+	// so a rebuild can find the whole vault changed. One resync carries the same
+	// information at a bounded cost instead of flushing every consumer's replay
+	// buffer with one event per row.
+	It("publishes one resync instead of a row storm past the delta cap", func() {
+		const pages = 120
+		for i := 0; i < pages; i++ {
+			writePage(tasksDir(), fmt.Sprintf("Bulk %03d", i), taskFrontmatter(
+				"status: in_progress",
+				"flag: false",
+			))
+		}
+		Expect(index.Build(ctx, store)).To(Succeed())
+		sink.events = nil
+
+		for i := 0; i < pages; i++ {
+			writePage(tasksDir(), fmt.Sprintf("Bulk %03d", i), taskFrontmatter(
+				"status: in_progress",
+				"flag: true",
+			))
+		}
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		Expect(eventsOfKind("task")).To(BeEmpty())
+		resyncs := 0
+		for _, ev := range sink.events {
+			if ev.Resync {
+				resyncs++
+			}
+		}
+		Expect(resyncs).To(Equal(1))
 	})
 
 	It("publishes a goal event when a rebuild sees a changed goal page", func() {

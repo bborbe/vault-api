@@ -174,6 +174,23 @@ func (i *Index) publishChange(ev stream.Event) {
 	sink.Publish(ev)
 }
 
+// Publishes reports how many builds have swapped their row set in. A caller that
+// starts a rebuild compares it before and after to tell a published build from an
+// abandoned one: Build returns nil for both.
+func (i *Index) Publishes() uint64 {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.publishes
+}
+
+// PublishResync tells every consumer to discard its model and reload. The caller
+// uses it when it knows a change will never be announced as a row event — a
+// watcher buffer overflow drops the event before the index ever sees it — so the
+// consumer reloads instead of silently keeping a stale row.
+func (i *Index) PublishResync() {
+	i.publishChange(stream.Event{Resync: true})
+}
+
 // currentGeneration reads the commit counter under the lock.
 func (i *Index) currentGeneration() uint64 {
 	i.mu.RLock()
@@ -472,6 +489,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	// deliver. publishes counts builds that swapped their set in and is never
 	// reset, so it answers "does the index hold a previously published set".
 	hadPublishedSet := i.publishes > 0
+	previousTasks := i.tasks
 	previousGoals := i.goals
 	previousTopics := i.topics
 	i.generation++
@@ -495,12 +513,29 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.mu.Unlock()
 	// Published after the lock is released, like every other change: a
 	// subscriber that blocks on its own channel must not hold the index's lock.
-	// A rebuild that changed a goal or topic row is the only path that delivers
-	// such a write when the filesystem watcher is degraded, so without this the
-	// board keeps serving the pre-rebuild card.
+	// A rebuild that changed a row is the only path that delivers such a write when
+	// the filesystem watcher is degraded, and a task row reaches the board only
+	// through this stream — so without the delta the board keeps serving the
+	// pre-rebuild card and a task write can go unannounced entirely.
 	if hadPublishedSet {
-		for _, ev := range rebuildDeltaEvents(previousGoals, result.goals, previousTopics, result.topics) {
-			i.publishChange(ev)
+		events := rebuildDeltaEvents(
+			previousTasks,
+			result.tasks,
+			previousGoals,
+			result.goals,
+			previousTopics,
+			result.topics,
+		)
+		// A bulk rewrite — a checkout or a merge in the vault — moves every page's
+		// mtime, which is the row's UpdatedAt, so the delta would announce the whole
+		// vault. One resync is the same information at a bounded cost, and it keeps
+		// the stream from flushing every consumer's replay buffer.
+		if len(events) > maxRebuildDeltaEvents {
+			i.PublishResync()
+		} else {
+			for _, ev := range events {
+				i.publishChange(ev)
+			}
 		}
 	}
 	return true
