@@ -176,4 +176,10 @@ var _ = Describe("Patch and delete guards", func() {
 		Expect(recorder.Code).To(Equal(http.StatusNoContent))
 		Expect(writer.calls).To(HaveLen(1))
 	})
+	It("admits claude_session_started on the PATCH path", func() {
+		seed("status: in_progress\nphase: execution\n", taskBody)
+		recorder := call(http.MethodPatch, taskPath, `{"claude_session_started":"2026-12-10T00:00:00Z"}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+	})
 })
