@@ -115,6 +115,7 @@ func NewHandler(
 	api.Path("/goals/{id}").HandlerFunc(handleGetGoal(index))
 	api.Path("/topics").Methods(http.MethodGet).HandlerFunc(handleListTopics(index))
 	api.Path("/topics/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTopic(index))
+	api.Path("/folders").Methods(http.MethodGet).HandlerFunc(handleFolders(PageDeps{Links: links}))
 
 	registerClaimRoutes(api, ClaimDeps{Refs: refs, Clock: clock}, index)
 	registerPageRoutes(api, PageDeps{Links: links})
