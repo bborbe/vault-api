@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the task PATCH route reads its body under the task-body cap, not the 64 KiB write cap.** `PATCH /api/v1/tasks/{id}` accepts a whole document under `body`, but was decoded with `maxWriteBodyBytes`, so a result publish larger than 64 KiB was refused `400 invalid_body: http: request body too large`. The task then never gained its `## Result`, stayed non-terminal, and was re-dispatched until its trigger cap parked it — measured 2026-12-09 on `Release bborbe-echo-sky-run a71d403`, whose ~130 KB result was rejected on every attempt from 03:48Z to 04:59Z while the job itself reported `succeeded`. The route now shares `maxTaskBodyBytes` with the create and content routes. Tests: `task_content_test.go` (200 KiB accepted, 5 MiB refused). Task: ece59239-7650-4198-bf2e-0f249e4772f0
+
 ## v0.53.0
 
 - feat: **serve the `running` field on task, goal and topic projections.** `TaskItem`, `GoalItem` and `TopicItem` gain a `running` boolean read from the page's `running:` frontmatter — "a session should be alive on this page". Without it the fleet tick had to re-parse each page to read the positive signal the field carries. Additive; no existing field changes. Tests: `index_test.go`, `upsert_goal_topic_test.go`. Task: 938f46db-aeff-43a0-a417-9888e9684097
