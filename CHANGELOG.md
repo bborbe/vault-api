@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.53.0
 
 - feat: **serve the `running` field on task, goal and topic projections.** `TaskItem`, `GoalItem` and `TopicItem` gain a `running` boolean read from the page's `running:` frontmatter — "a session should be alive on this page". Without it the fleet tick had to re-parse each page to read the positive signal the field carries. Additive; no existing field changes. Tests: `index_test.go`, `upsert_goal_topic_test.go`. Task: 938f46db-aeff-43a0-a417-9888e9684097
 
