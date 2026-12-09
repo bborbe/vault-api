@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **serve the `running` field on task, goal and topic projections.** `TaskItem`, `GoalItem` and `TopicItem` gain a `running` boolean read from the page's `running:` frontmatter — "a session should be alive on this page". Without it the fleet tick had to re-parse each page to read the positive signal the field carries. Additive; no existing field changes. Tests: `index_test.go`, `upsert_goal_topic_test.go`. Task: 938f46db-aeff-43a0-a417-9888e9684097
+
 ## v0.52.0
 
 - feat: **serve the profiling endpoints on the admin router.** `libhttp.RegisterPprofIfLoopbackRequest(router)` mounts `/debug/pprof/` behind a per-request loopback gate: a request from a loopback address is served, every other caller gets `404`, and forwarded headers are ignored so a proxy cannot launder a remote caller into a local one. The per-request form is deliberate — this service binds `:9090` on every interface, so the bind-time gate would mount nothing. Bumps `github.com/bborbe/http` to v1.29.0. Reach it with `curl localhost:9090/debug/pprof/heap?debug=1`.

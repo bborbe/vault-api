@@ -653,38 +653,7 @@ func (a *application) refresh(
 				return nil
 			case <-ticker.C:
 				current := vaultapi.ResolveHead(a.VaultPath)
-				// Built(), not Readiness().Ready: Ready also fails on a stale tree,
-				// and rebuilding every tick for a tree that has not moved would spend
-				// the file reads the HEAD check exists to avoid.
-				if !index.Built() {
-					// A never-built or failed startup build must retry every tick, not
-					// wait out the rate limit: until it succeeds the index serves nothing.
-					if err := index.Build(ctx, store); err != nil {
-						glog.Warningf("index rebuild failed: %v", err)
-					}
-					lastRebuild = time.Now()
-				} else if index.Head() != current {
-					// Rate-limit the rebuild. A vault that commits continuously would
-					// otherwise re-read the whole index on every commit: measured on
-					// vault-api-openclaw, 31 full rebuilds in 30 minutes at ~15-20s each,
-					// holding 336m of a 1000m CPU limit against 2-3m on quiet siblings.
-					// The tree stays behind for at most one interval, which is the
-					// freshness cost this trades for the rebuild rate.
-					if shouldRebuild(lastRebuild, time.Now()) {
-						if err := index.Build(ctx, store); err != nil {
-							glog.Warningf("index rebuild failed: %v", err)
-						}
-						lastRebuild = time.Now()
-					} else {
-						// Skipping the rebuild must not stop the liveness signal: the index
-						// is still the one the read path serves, and without this verifiedAt
-						// stops advancing so /readiness flips to 503 once StaleAfter (5m by
-						// default) passes inside the 10m interval — a self-inflicted outage.
-						index.Verify()
-					}
-				} else {
-					index.Verify()
-				}
+				rebuildOrVerify(ctx, index, store, current, &lastRebuild)
 				// Publish after the rebuild, never before it. Building the producer
 				// blocks on an unreachable broker (sarama dials and retries), so
 				// publishing first would stall the index the read path serves for the
@@ -701,6 +670,48 @@ func (a *application) refresh(
 			}
 		}
 	}
+}
+
+// rebuildOrVerify applies the HEAD-change rebuild rule for one refresh tick.
+// Built(), not Readiness().Ready, gates the first branch: Ready also fails on a
+// stale tree, and rebuilding every tick for a tree that has not moved would spend
+// the file reads the HEAD check exists to avoid.
+//
+// A never-built or failed startup build retries every tick rather than waiting out
+// the rate limit, because until it succeeds the index serves nothing. Once built,
+// a moved HEAD rebuilds only when the rate limit allows it; a skipped rebuild still
+// verifies the index, because otherwise verifiedAt stops advancing and /readiness
+// flips to 503 once StaleAfter (5m by default) passes inside the 10m interval — a
+// self-inflicted outage.
+func rebuildOrVerify(
+	ctx context.Context,
+	index *vaultapi.Index,
+	store storage.PageStorage,
+	current string,
+	lastRebuild *time.Time,
+) {
+	if !index.Built() {
+		if err := index.Build(ctx, store); err != nil {
+			glog.Warningf("index rebuild failed: %v", err)
+		}
+		*lastRebuild = time.Now()
+		return
+	}
+	if index.Head() != current {
+		// Rate-limit the rebuild. A vault that commits continuously would otherwise
+		// re-read the whole index on every commit: measured on vault-api-openclaw, 31
+		// full rebuilds in 30 minutes at ~15-20s each, holding 336m of a 1000m CPU
+		// limit against 2-3m on quiet siblings. The tree stays behind for at most one
+		// interval, which is the freshness cost this trades for the rebuild rate.
+		if shouldRebuild(*lastRebuild, time.Now()) {
+			if err := index.Build(ctx, store); err != nil {
+				glog.Warningf("index rebuild failed: %v", err)
+			}
+			*lastRebuild = time.Now()
+			return
+		}
+	}
+	index.Verify()
 }
 
 // watchRefresh is the local-mode refresh: the filesystem watch drives rebuilds,
