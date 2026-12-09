@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- chore: update Go to 1.27.5 and github.com/IBM/sarama to v1.62.0, github.com/bborbe/agent to v0.151.0, github.com/bborbe/cqrs to v0.6.20, github.com/bborbe/errors to v1.7.2, github.com/bborbe/http to v1.29.1, github.com/bborbe/kafka to v1.30.6, github.com/bborbe/log to v1.7.12, github.com/bborbe/run to v1.13.1, github.com/bborbe/sentry to v1.11.3, github.com/bborbe/service to v1.12.3, github.com/bborbe/time to v1.27.32, github.com/bborbe/vault-cli to v0.210.0, github.com/onsi/ginkgo/v2 to v2.36.0, github.com/onsi/gomega to v1.45.0
+
 ## v0.53.0
 
 - feat: **serve the `running` field on task, goal and topic projections.** `TaskItem`, `GoalItem` and `TopicItem` gain a `running` boolean read from the page's `running:` frontmatter — "a session should be alive on this page". Without it the fleet tick had to re-parse each page to read the positive signal the field carries. Additive; no existing field changes. Tests: `index_test.go`, `upsert_goal_topic_test.go`. Task: 938f46db-aeff-43a0-a417-9888e9684097
