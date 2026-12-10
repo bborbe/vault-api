@@ -29,7 +29,11 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		if !clearableField(key) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "field_not_clearable", "field": key})
+			writeJSON(
+				w,
+				http.StatusBadRequest,
+				map[string]string{"error": "field_not_clearable", "field": key},
+			)
 			return
 		}
 		if key == "claude_session_id" && r.URL.Query().Get("reset") != "true" {

@@ -178,7 +178,11 @@ var _ = Describe("Patch and delete guards", func() {
 	})
 	It("admits claude_session_started on the PATCH path", func() {
 		seed("status: in_progress\nphase: execution\n", taskBody)
-		recorder := call(http.MethodPatch, taskPath, `{"claude_session_started":"2026-12-10T00:00:00Z"}`)
+		recorder := call(
+			http.MethodPatch,
+			taskPath,
+			`{"claude_session_started":"2026-12-10T00:00:00Z"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 	})
@@ -191,7 +195,10 @@ var _ = Describe("Patch and delete guards", func() {
 	})
 
 	It("refuses a null session overwrite", func() {
-		seed("status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n", taskBody)
+		seed(
+			"status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n",
+			taskBody,
+		)
 		recorder := call(http.MethodPatch, taskPath, `{"claude_session_id":""}`)
 		Expect(recorder.Code).To(Equal(http.StatusConflict))
 		Expect(decode(recorder)["error"]).To(Equal("session_uuid_immutable"))
@@ -199,8 +206,15 @@ var _ = Describe("Patch and delete guards", func() {
 	})
 
 	It("gates completion on a replacement body", func() {
-		seed("status: in_progress\nphase: execution\n", "# Success Criteria\n\n- [x] done\n\n# Results\n\nevidence\n")
-		recorder := call(http.MethodPatch, taskPath, `{"body":"# Success Criteria\n\n- [ ] open\n","status":"completed"}`)
+		seed(
+			"status: in_progress\nphase: execution\n",
+			"# Success Criteria\n\n- [x] done\n\n# Results\n\nevidence\n",
+		)
+		recorder := call(
+			http.MethodPatch,
+			taskPath,
+			`{"body":"# Success Criteria\n\n- [ ] open\n","status":"completed"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusConflict))
 		Expect(decode(recorder)["error"]).To(Equal("complete_gate_failed"))
 	})

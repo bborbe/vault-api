@@ -89,49 +89,7 @@ func NewHandler(
 	if gatewaySecret != "" {
 		api.Use(gatewaySecretMiddleware(gatewaySecret))
 	}
-	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, store, clock))
-	api.Path("/assignees").Methods(http.MethodGet).HandlerFunc(handleListAssignees(index))
-	api.Path("/tasks").Methods(http.MethodPost).HandlerFunc(handleCreateTask(deps))
-	api.Path("/tasks/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTaskDocument(deps))
-	api.Path("/tasks/{id}").Methods(http.MethodPatch).HandlerFunc(handlePatchTask(deps))
-	api.Path("/tasks/{id}/readdress").
-		Methods(http.MethodPost).
-		HandlerFunc(handleReaddressTask(deps))
-	api.Path("/tasks/{id}/content").
-		Methods(http.MethodPut).
-		HandlerFunc(handlePutTaskContent(deps))
-	api.Path("/tasks/{id}/answers").
-		Methods(http.MethodPatch).
-		HandlerFunc(handlePatchTaskAnswers(deps))
-	api.Path("/tasks/{id}/phase").
-		Methods(http.MethodPatch).
-		HandlerFunc(handlePatchPhase(deps))
-	api.Path("/tasks/{id}/status").
-		Methods(http.MethodPatch).
-		HandlerFunc(handlePatchStatus(deps))
-	api.Path("/tasks/{id}/approve").
-		Methods(http.MethodPost).
-		HandlerFunc(handleApprove(deps))
-	registerFieldRoutes(api, deps)
-	api.Path("/merge").
-		Methods(http.MethodPost).
-		HandlerFunc(handleMerge(deps))
-	api.Path("/goals").Methods(http.MethodGet).HandlerFunc(handleListGoals(index))
-	api.Path("/goals/{id}").Methods(http.MethodGet).HandlerFunc(handleGetGoal(index))
-	api.Path("/topics").Methods(http.MethodGet).HandlerFunc(handleListTopics(index))
-	api.Path("/topics/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTopic(index))
-	registerEntityWriteRoutes(api, deps)
-	api.Path("/folders").Methods(http.MethodGet).HandlerFunc(handleFolders(PageDeps{Links: links}))
-
-	registerClaimRoutes(api, ClaimDeps{Refs: refs, Clock: clock}, index)
-	registerPageRoutes(api, PageDeps{Links: links})
-
-	// The stream is optional so a test or a read-only deployment keeps the read
-	// surface without a change hub behind it.
-	if len(changes) > 0 && changes[0] != nil {
-		api.Path("/events").Methods(http.MethodGet).HandlerFunc(handleEvents(changes[0]))
-		api.Path("/events/seq").Methods(http.MethodGet).HandlerFunc(handleEventSeq(changes[0]))
-	}
+	registerAPIRoutes(api, deps, index, store, clock, links, refs, changes)
 
 	return router
 }
@@ -676,7 +634,54 @@ func registerEntityWriteRoutes(api *mux.Router, deps writeDeps) {
 		k := kind
 		base := "/" + segment + "/{id}"
 		api.Path(base).Methods(http.MethodPatch).HandlerFunc(handlePatchEntity(deps, k))
-		api.Path(base + "/approve").Methods(http.MethodPost).HandlerFunc(handleApproveEntity(deps, k))
-		api.Path(base + "/fields/{key}").Methods(http.MethodDelete).HandlerFunc(handleDeleteEntityField(deps, k))
+		api.Path(base + "/approve").
+			Methods(http.MethodPost).
+			HandlerFunc(handleApproveEntity(deps, k))
+		api.Path(base + "/fields/{key}").
+			Methods(http.MethodDelete).
+			HandlerFunc(handleDeleteEntityField(deps, k))
+	}
+}
+
+// registerAPIRoutes registers every /api/v1 route. It lives outside NewHandler so
+// the constructor stays under the funlen limit.
+func registerAPIRoutes(
+	api *mux.Router,
+	deps writeDeps,
+	index *vaultapi.Index,
+	store storage.PageStorage,
+	clock libtime.CurrentDateTime,
+	links *vaultapi.LinkRegistry,
+	refs gitrest.RefClient,
+	changes []*stream.Hub,
+) {
+	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, store, clock))
+	api.Path("/assignees").Methods(http.MethodGet).HandlerFunc(handleListAssignees(index))
+	api.Path("/tasks").Methods(http.MethodPost).HandlerFunc(handleCreateTask(deps))
+	api.Path("/tasks/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTaskDocument(deps))
+	api.Path("/tasks/{id}").Methods(http.MethodPatch).HandlerFunc(handlePatchTask(deps))
+	api.Path("/tasks/{id}/readdress").
+		Methods(http.MethodPost).
+		HandlerFunc(handleReaddressTask(deps))
+	api.Path("/tasks/{id}/content").Methods(http.MethodPut).HandlerFunc(handlePutTaskContent(deps))
+	api.Path("/tasks/{id}/answers").
+		Methods(http.MethodPatch).
+		HandlerFunc(handlePatchTaskAnswers(deps))
+	api.Path("/tasks/{id}/phase").Methods(http.MethodPatch).HandlerFunc(handlePatchPhase(deps))
+	api.Path("/tasks/{id}/status").Methods(http.MethodPatch).HandlerFunc(handlePatchStatus(deps))
+	api.Path("/tasks/{id}/approve").Methods(http.MethodPost).HandlerFunc(handleApprove(deps))
+	registerFieldRoutes(api, deps)
+	api.Path("/merge").Methods(http.MethodPost).HandlerFunc(handleMerge(deps))
+	api.Path("/goals").Methods(http.MethodGet).HandlerFunc(handleListGoals(index))
+	api.Path("/goals/{id}").Methods(http.MethodGet).HandlerFunc(handleGetGoal(index))
+	api.Path("/topics").Methods(http.MethodGet).HandlerFunc(handleListTopics(index))
+	api.Path("/topics/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTopic(index))
+	registerEntityWriteRoutes(api, deps)
+	api.Path("/folders").Methods(http.MethodGet).HandlerFunc(handleFolders(PageDeps{Links: links}))
+	registerClaimRoutes(api, ClaimDeps{Refs: refs, Clock: clock}, index)
+	registerPageRoutes(api, PageDeps{Links: links})
+	if len(changes) > 0 && changes[0] != nil {
+		api.Path("/events").Methods(http.MethodGet).HandlerFunc(handleEvents(changes[0]))
+		api.Path("/events/seq").Methods(http.MethodGet).HandlerFunc(handleEventSeq(changes[0]))
 	}
 }

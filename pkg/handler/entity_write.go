@@ -95,7 +95,12 @@ func loadEntityDocument(
 		})
 		return entityDocument{}, false
 	}
-	return entityDocument{path: path, raw: raw, frontmatter: frontmatter, changed: map[string]any{}}, true
+	return entityDocument{
+		path:        path,
+		raw:         raw,
+		frontmatter: frontmatter,
+		changed:     map[string]any{},
+	}, true
 }
 
 // persist renders the changed keys into the original bytes and hands the file to
@@ -178,30 +183,55 @@ func entityEnumValidation(
 	path string,
 ) bool {
 	if raw, present := request["status"]; present {
-		rawValue := fmt.Sprint(raw)
-		if rawValue != "" {
-			if err := domain.GoalStatus(rawValue).Validate(ctx); err != nil {
-				writeRefusalError(w, rules.UnknownStatus(rawValue), path)
-				return false
-			}
-			value := canonicalGoalStatus(rawValue)
-			if canonical, ok := domain.NormalizeTaskStatus(value); ok {
-				value = string(canonical)
-			}
-			request["status"] = value
+		if !validateEntityStatus(ctx, w, raw, request, path) {
+			return false
 		}
 	}
 	if raw, present := request["phase"]; present {
-		value := fmt.Sprint(raw)
-		if value != "" {
-			target, ok := domain.NormalizeTaskPhase(value)
-			if !ok {
-				writeRefusalError(w, rules.UnknownPhase(value), path)
-				return false
-			}
-			request["phase"] = string(target)
+		if !validateEntityPhase(w, raw, request, path) {
+			return false
 		}
 	}
+	return true
+}
+
+// validateEntityStatus validates and canonicalizes a request status, answering a
+// refusal itself and reporting whether to continue.
+func validateEntityStatus(
+	ctx context.Context,
+	w http.ResponseWriter,
+	raw any,
+	request map[string]any,
+	path string,
+) bool {
+	rawValue := fmt.Sprint(raw)
+	if rawValue == "" {
+		return true
+	}
+	if err := domain.GoalStatus(rawValue).Validate(ctx); err != nil {
+		writeRefusalError(w, rules.UnknownStatus(rawValue), path)
+		return false
+	}
+	value := canonicalGoalStatus(rawValue)
+	if canonical, ok := domain.NormalizeTaskStatus(value); ok {
+		value = string(canonical)
+	}
+	request["status"] = value
+	return true
+}
+
+// validateEntityPhase validates and canonicalizes a request phase.
+func validateEntityPhase(w http.ResponseWriter, raw any, request map[string]any, path string) bool {
+	value := fmt.Sprint(raw)
+	if value == "" {
+		return true
+	}
+	target, ok := domain.NormalizeTaskPhase(value)
+	if !ok {
+		writeRefusalError(w, rules.UnknownPhase(value), path)
+		return false
+	}
+	request["phase"] = string(target)
 	return true
 }
 
@@ -262,7 +292,11 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 		ctx := r.Context()
 		key := mux.Vars(r)["key"]
 		if !clearableField(key) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "field_not_clearable", "field": key})
+			writeJSON(
+				w,
+				http.StatusBadRequest,
+				map[string]string{"error": "field_not_clearable", "field": key},
+			)
 			return
 		}
 		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
@@ -303,41 +337,7 @@ func applyEntityGuards(
 		doc.set("flag_set_at", now)
 	}
 	// Resolve the effective defer_date and status from the request or the file,
-	// so hold+defer is refused whichever side carries each key. When neither key
-	// is in the request there is nothing to check, and a pre-existing hold+defer
-	// page is not re-refused on an unrelated PATCH.
-	rawDefer, deferPresent := request["defer_date"]
-	rawStatus, statusPresent := request["status"]
-	if !deferPresent && !statusPresent {
-		return true
-	}
-	hasDefer := false
-	if deferPresent {
-		value, _ := rawDefer.(string)
-		if value != "" {
-			date, ok := parseDate(value)
-			if !ok || date.Before(now.Truncate(24*time.Hour)) {
-				writeRefusalError(w, rules.RefuseDeferDate(value), doc.path)
-				return false
-			}
-			hasDefer = true
-		}
-	} else if existing, ok := doc.frontmatter["defer_date"].(string); ok && existing != "" {
-		hasDefer = true
-	}
-	status := ""
-	if statusPresent {
-		status, _ = rawStatus.(string)
-	} else {
-		status, _ = doc.frontmatter["status"].(string)
-	}
-	// Canonicalize whichever side supplied it: the request is already canonical
-	// from entityEnumValidation, but the file fallback is raw and may carry the
-	// legacy "on_hold" alias.
-	status = canonicalGoalStatus(status)
-	if status == string(domain.TaskStatusHold) && hasDefer {
-		writeRefusalError(w, rules.RefuseHoldWithDeferDate(), doc.path)
-		return false
-	}
-	return true
+	// so hold+defer is refused whichever side carries each key. A pre-existing
+	// hold+defer page is not re-refused on an unrelated PATCH.
+	return resolveDeferHold(w, request, doc.frontmatter, doc.path, now)
 }

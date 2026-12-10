@@ -110,38 +110,66 @@ func guardDeferDate(
 	doc document,
 	now time.Time,
 ) bool {
+	return resolveDeferHold(w, request, doc.frontmatter, doc.item.Path, now)
+}
+
+// resolveDeferHold refuses a past/missing defer date and a hold status alongside a
+// defer date, resolving each side from the request or the file. It returns false
+// when it refused (the response is already written). Shared by the task and
+// entity guards so the two paths cannot drift.
+func resolveDeferHold(
+	w http.ResponseWriter,
+	request map[string]any,
+	frontmatter map[string]any,
+	path string,
+	now time.Time,
+) bool {
 	rawDefer, deferPresent := request["defer_date"]
 	rawStatus, statusPresent := request["status"]
 	if !deferPresent && !statusPresent {
 		return true
 	}
-	// Resolve the effective defer_date: the request wins; "" is an explicit clear.
-	hasDefer := false
-	if deferPresent {
-		value, _ := rawDefer.(string)
-		if value != "" {
-			date, ok := parseDate(value)
-			if !ok || date.Before(now.Truncate(24*time.Hour)) {
-				writeRefusalError(w, rules.RefuseDeferDate(value), doc.item.Path)
-				return false
-			}
-			hasDefer = true
-		}
-	} else if existing, ok := doc.frontmatter["defer_date"].(string); ok && existing != "" {
-		hasDefer = true
+	hasDefer, ok := hasEffectiveDefer(w, rawDefer, deferPresent, frontmatter, path, now)
+	if !ok {
+		return false
 	}
-	// Resolve the effective status: the request wins, else the file's own.
 	status := ""
 	if statusPresent {
 		status, _ = rawStatus.(string)
 	} else {
-		status, _ = doc.frontmatter["status"].(string)
+		status, _ = frontmatter["status"].(string)
 	}
-	if status == string(domain.TaskStatusHold) && hasDefer {
-		writeRefusalError(w, rules.RefuseHoldWithDeferDate(), doc.item.Path)
+	if canonicalGoalStatus(status) == string(domain.TaskStatusHold) && hasDefer {
+		writeRefusalError(w, rules.RefuseHoldWithDeferDate(), path)
 		return false
 	}
 	return true
+}
+
+// hasEffectiveDefer reports whether a defer_date is in effect, validating a
+// request-supplied one. ok=false means the date is invalid and the caller refuses.
+func hasEffectiveDefer(
+	w http.ResponseWriter,
+	rawDefer any,
+	deferPresent bool,
+	frontmatter map[string]any,
+	path string,
+	now time.Time,
+) (bool, bool) {
+	if !deferPresent {
+		existing, _ := frontmatter["defer_date"].(string)
+		return existing != "", true
+	}
+	value, _ := rawDefer.(string)
+	if value == "" {
+		return false, true
+	}
+	date, valid := parseDate(value)
+	if !valid || date.Before(now.Truncate(24*time.Hour)) {
+		writeRefusalError(w, rules.RefuseDeferDate(value), path)
+		return false, false
+	}
+	return true, true
 }
 
 // guardCompleteGate refuses a write that sets status: completed unless the task's

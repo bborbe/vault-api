@@ -87,11 +87,11 @@ var _ = Describe("Endpoint → emitter seam (SC4)", func() {
 	const taskID = "11111111-1111-1111-1111-111111111111"
 
 	var (
-		ctx     context.Context
-		repo    string
-		index   *vaultapi.Index
-		router  http.Handler
-		pub     *recordingTaskPublisher
+		ctx    context.Context
+		repo   string
+		index  *vaultapi.Index
+		router http.Handler
+		pub    *recordingTaskPublisher
 	)
 
 	BeforeEach(func() {
@@ -103,7 +103,9 @@ var _ = Describe("Endpoint → emitter seam (SC4)", func() {
 		Expect(gitRun(repo, "init", "-q")).To(Succeed())
 		Expect(os.WriteFile(
 			filepath.Join(repo, "25 Tasks", "Alpha.md"),
-			[]byte("---\ntask_identifier: "+taskID+"\nstatus: in_progress\nphase: execution\n---\n\nBody\n"),
+			[]byte(
+				"---\ntask_identifier: "+taskID+"\nstatus: in_progress\nphase: execution\n---\n\nBody\n",
+			),
 			0o600,
 		)).To(Succeed())
 		Expect(gitRun(repo, "add", "-A")).To(Succeed())
