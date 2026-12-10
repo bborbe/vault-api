@@ -110,18 +110,34 @@ func guardDeferDate(
 	doc document,
 	now time.Time,
 ) bool {
-	raw, present := request["defer_date"]
-	if !present {
+	rawDefer, deferPresent := request["defer_date"]
+	rawStatus, statusPresent := request["status"]
+	if !deferPresent && !statusPresent {
 		return true
 	}
-	value, _ := raw.(string)
-	date, ok := parseDate(value)
-	if !ok || date.Before(now.Truncate(24*time.Hour)) {
-		writeRefusalError(w, rules.RefuseDeferDate(value), doc.item.Path)
-		return false
+	// Resolve the effective defer_date: the request wins; "" is an explicit clear.
+	hasDefer := false
+	if deferPresent {
+		value, _ := rawDefer.(string)
+		if value != "" {
+			date, ok := parseDate(value)
+			if !ok || date.Before(now.Truncate(24*time.Hour)) {
+				writeRefusalError(w, rules.RefuseDeferDate(value), doc.item.Path)
+				return false
+			}
+			hasDefer = true
+		}
+	} else if existing, ok := doc.frontmatter["defer_date"].(string); ok && existing != "" {
+		hasDefer = true
 	}
-	status, _ := request["status"].(string)
-	if status == string(domain.TaskStatusHold) {
+	// Resolve the effective status: the request wins, else the file's own.
+	status := ""
+	if statusPresent {
+		status, _ = rawStatus.(string)
+	} else {
+		status, _ = doc.frontmatter["status"].(string)
+	}
+	if status == string(domain.TaskStatusHold) && hasDefer {
 		writeRefusalError(w, rules.RefuseHoldWithDeferDate(), doc.item.Path)
 		return false
 	}
