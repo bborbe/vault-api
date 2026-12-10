@@ -1,0 +1,238 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package handler
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/gorilla/mux"
+
+	"github.com/bborbe/vault-api/pkg/rules"
+)
+
+// entityKind names a goal or topic resource written by the goal/topic routes.
+type entityKind string
+
+const (
+	kindGoal  entityKind = "goal"
+	kindTopic entityKind = "topic"
+)
+
+// entityAllowedFields is the frontmatter a goal/topic PATCH may name. It mirrors
+// the task allowlist minus the task-only keys, and deliberately excludes
+// flag_set_by/flag_set_at: provenance is written by the same invocation that sets
+// `flag`, never by a standalone field write.
+var entityAllowedFields = map[string]bool{
+	"status": true, "phase": true, "assignee": true, "claude_session_id": true,
+	"claude_session_started": true, "flag": true, "defer_date": true,
+	"due_date": true, "target_date": true, "planned_date": true, "start_date": true,
+	"priority": true, "category": true, "themes": true, "page_type": true,
+	"stopped": true, "stop_date": true, "goals": true,
+}
+
+// entityDocument is a goal or topic page loaded for writing.
+type entityDocument struct {
+	path        string
+	raw         []byte
+	frontmatter map[string]any
+	changed     map[string]any
+}
+
+// set records a frontmatter change; only changed keys are written back.
+func (d *entityDocument) set(key string, value any) {
+	d.frontmatter[key] = value
+	d.changed[key] = value
+}
+
+// loadEntityDocument resolves a goal/topic id to its page, reads it and parses
+// its frontmatter. It writes the failure response and reports whether to go on.
+func loadEntityDocument(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	kind entityKind,
+	id string,
+) (entityDocument, bool) {
+	var path, title, dir, invalid string
+	found := false
+	switch kind {
+	case kindGoal:
+		item, ok, inv := deps.index.GetGoal(id)
+		found, path, title, dir, invalid = ok, item.Path, item.Title, deps.goalsDir, inv
+	case kindTopic:
+		item, ok := deps.index.GetTopic(id)
+		found, path, title, dir = ok, item.Path, item.Title, deps.topicsDir
+	}
+	if !found {
+		if invalid != "" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error": "invalid_frontmatter", "reason": invalid, "path": id,
+			})
+			return entityDocument{}, false
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return entityDocument{}, false
+	}
+	page, err := deps.store.ReadPage(ctx, deps.vaultPath, dir, title)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "read_failed", "reason": err.Error(), "path": path,
+		})
+		return entityDocument{}, false
+	}
+	raw := []byte(string(page.Content))
+	frontmatter, err := storage.ParseFrontmatterMap(ctx, raw)
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error": "invalid_frontmatter", "reason": err.Error(), "path": path,
+		})
+		return entityDocument{}, false
+	}
+	return entityDocument{path: path, raw: raw, frontmatter: frontmatter, changed: map[string]any{}}, true
+}
+
+// persist renders the changed keys into the original bytes and hands the file to
+// git-rest. It answers its own failures.
+func (d *entityDocument) persist(ctx context.Context, w http.ResponseWriter, deps writeDeps) bool {
+	rendered, err := storage.PatchFrontmatter(ctx, d.changed, string(d.raw))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "render_failed", "reason": err.Error(), "path": d.path,
+		})
+		return false
+	}
+	if err := deps.writer.WriteFile(ctx, d.path, []byte(rendered)); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"error": "git_rest_failed", "reason": err.Error(), "path": d.path,
+		})
+		return false
+	}
+	return true
+}
+
+// handlePatchEntity serves PATCH /api/v1/{goals,topics}/{id}: a typed partial
+// frontmatter write with the goal/topic allowlist and guards.
+func handlePatchEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		var request map[string]any
+		if !decodeBodyLimited(w, r, &request, maxTaskBodyBytes) {
+			return
+		}
+		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
+		if !ok {
+			return
+		}
+		for key := range request {
+			if !entityAllowedFields[key] {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": "unknown_field", "field": key, "path": document.path,
+				})
+				return
+			}
+		}
+		if !applyEntityGuards(w, request, document, deps.clock.Now().Time()) {
+			return
+		}
+		for key, value := range request {
+			document.set(key, value)
+		}
+		if !document.persist(ctx, w, deps) {
+			return
+		}
+		writeJSON(w, http.StatusOK, document.frontmatter)
+	}
+}
+
+// handleApproveEntity serves POST /api/v1/{goals,topics}/{id}/approve: it records
+// the approval and moves the page into planning. Approval is a verb, never a
+// field write.
+func handleApproveEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		var request approveRequest
+		if !decodeBody(w, r, &request) {
+			return
+		}
+		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
+		if !ok {
+			return
+		}
+		if request.ApprovedBy == "" {
+			writeRefusalError(w, rules.RefuseApprovalRecordWrite(), document.path)
+			return
+		}
+		now := deps.clock.Now().Time()
+		document.set("approved_by", request.ApprovedBy)
+		document.set("approved_at", now)
+		document.set("phase", "planning")
+		if !document.persist(ctx, w, deps) {
+			return
+		}
+		writeJSON(w, http.StatusOK, document.frontmatter)
+	}
+}
+
+// handleDeleteEntityField serves DELETE /api/v1/{goals,topics}/{id}/fields/{key}.
+func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		key := mux.Vars(r)["key"]
+		if !clearableField(key) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "field_not_clearable", "field": key})
+			return
+		}
+		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
+		if !ok {
+			return
+		}
+		if key == "claude_session_id" && r.URL.Query().Get("reset") != "true" {
+			writeRefusalError(w, rules.RefuseSessionResetRequired(), document.path)
+			return
+		}
+		document.set(key, nil)
+		if !document.persist(ctx, w, deps) {
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// applyEntityGuards runs the goal/topic guard set: flag provenance, session
+// immutability and defer. It mirrors the task guards minus the task-only complete
+// gate and the phase graph.
+func applyEntityGuards(
+	w http.ResponseWriter,
+	request map[string]any,
+	doc entityDocument,
+	now time.Time,
+) bool {
+	if raw, present := request["claude_session_id"]; present {
+		current, _ := doc.frontmatter["claude_session_id"].(string)
+		next, _ := raw.(string)
+		if uuidPattern.MatchString(current) && next != current {
+			writeRefusalError(w, rules.RefuseSessionOverwrite(current, next), doc.path)
+			return false
+		}
+	}
+	if raw, present := request["defer_date"]; present {
+		value, _ := raw.(string)
+		if value != "" {
+			date, ok := parseDate(value)
+			if !ok || date.Before(now.Truncate(24*time.Hour)) {
+				writeRefusalError(w, rules.RefuseDeferDate(value), doc.path)
+				return false
+			}
+		}
+	}
+	if _, present := request["flag"]; present {
+		doc.set("flag_set_by", "operator")
+		doc.set("flag_set_at", now)
+	}
+	return true
+}

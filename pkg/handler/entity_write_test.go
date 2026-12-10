@@ -1,0 +1,144 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package handler_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"time"
+
+	libtime "github.com/bborbe/time"
+	"github.com/bborbe/vault-cli/pkg/storage"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/handler"
+)
+
+const goalIdentifier = "22222222-2222-2222-2222-222222222222"
+
+// Goal write-route tests: PATCH allowlist + guards, approve, DELETE field.
+var _ = Describe("Goal write routes", func() {
+	const secret = "test-secret"
+
+	var (
+		ctx       context.Context
+		vaultPath string
+		goalsDir  string
+		index     *vaultapi.Index
+		writer    *fakeWriter
+		router    http.Handler
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-goal")
+		Expect(err).To(BeNil())
+		goalsDir = filepath.Join(vaultPath, "24 Goals")
+		Expect(os.MkdirAll(goalsDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "23 Topics"), 0o700)).To(Succeed())
+
+		index = vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath, VaultName: "test",
+			TasksDir: "25 Tasks", GoalsDir: "24 Goals", TopicsDir: "23 Topics",
+		}, fakeMetrics{})
+		writer = &fakeWriter{}
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.NewDateTime(2026, time.October, 23, 12, 0, 0, 0, time.UTC))
+		router = handler.NewHandler(
+			ctx, index, newTestStore(), secret, vaultPath, "25 Tasks", "test",
+			writer, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+		)
+	})
+
+	AfterEach(func() {
+		Expect(os.RemoveAll(vaultPath)).To(Succeed())
+	})
+
+	store := func() storage.PageStorage {
+		config := storage.DefaultConfig()
+		config.TasksDir = "25 Tasks"
+		config.GoalsDir = "24 Goals"
+		return storage.NewPageStorage(config)
+	}
+
+	seedGoal := func(frontmatter string) {
+		content := "---\n" + frontmatter + "goal_identifier: " + goalIdentifier + "\n---\n\nBody\n"
+		Expect(os.WriteFile(filepath.Join(goalsDir, "Goal.md"), []byte(content), 0o600)).To(Succeed())
+		Expect(index.Build(ctx, store())).To(Succeed())
+	}
+
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		request.Header.Set("X-Gateway-Secret", secret)
+		request.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	decode := func(r *httptest.ResponseRecorder) map[string]any {
+		var body map[string]any
+		_ = json.Unmarshal(r.Body.Bytes(), &body)
+		return body
+	}
+
+	goalPath := "/api/v1/goals/" + goalIdentifier
+
+	It("patches a goal status", func() {
+		seedGoal("status: next\n")
+		recorder := call(http.MethodPatch, goalPath, `{"status":"in_progress"}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring("status: in_progress"))
+	})
+
+	It("refuses a non-allowlisted goal field", func() {
+		seedGoal("status: next\n")
+		recorder := call(http.MethodPatch, goalPath, `{"task_identifier":"x"}`)
+		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
+		Expect(decode(recorder)["error"]).To(Equal("unknown_field"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses flag_set_by on a goal", func() {
+		seedGoal("status: next\n")
+		recorder := call(http.MethodPatch, goalPath, `{"flag_set_by":"operator"}`)
+		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
+		Expect(decode(recorder)["error"]).To(Equal("unknown_field"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses a session overwrite on a goal", func() {
+		seedGoal("status: next\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n")
+		recorder := call(http.MethodPatch, goalPath, `{"claude_session_id":"22222222-2222-2222-2222-222222222222"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("session_uuid_immutable"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("clears a goal session with reset", func() {
+		seedGoal("status: next\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n")
+		recorder := call(http.MethodDelete, goalPath+"/fields/claude_session_id?reset=true", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+	})
+
+	It("approves a goal", func() {
+		seedGoal("status: next\nphase: todo\n")
+		recorder := call(http.MethodPost, goalPath+"/approve", `{"approved_by":"operator"}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring("phase: planning"))
+	})
+})

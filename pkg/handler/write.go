@@ -61,6 +61,8 @@ type writeDeps struct {
 	store         storage.PageStorage
 	vaultPath     string
 	tasksDir      string
+	goalsDir      string
+	topicsDir     string
 	vault         string
 	writer        gitrest.Client
 	clock         libtime.CurrentDateTime
