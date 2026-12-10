@@ -945,8 +945,6 @@ func writeFile(dir, name, content string) {
 	Expect(os.WriteFile(filepath.Join(dir, name+".md"), []byte(content), 0o600)).To(Succeed())
 }
 
-// writeFetchHead gives the test vault a fetch heartbeat at the given time, which
-// is what FetchAge measures. The content is irrelevant — only the mtime is read.
 // initGitRepo makes vaultPath a real repository so ResolveHead can read a head.
 func initGitRepo(vaultPath string) {
 	runGit(vaultPath, "init", "-q")
@@ -966,6 +964,8 @@ func runGit(vaultPath string, args ...string) {
 	Expect(err).To(BeNil(), "git %v: %s", args, string(out))
 }
 
+// writeFetchHead gives the test vault a fetch heartbeat at the given time, which
+// is what FetchAge measures. The content is irrelevant — only the mtime is read.
 func writeFetchHead(vaultPath string, fetchedAt time.Time) {
 	Expect(os.MkdirAll(filepath.Join(vaultPath, ".git"), 0o700)).To(Succeed())
 	path := filepath.Join(vaultPath, ".git", "FETCH_HEAD")
