@@ -178,15 +178,17 @@ func entityEnumValidation(
 	path string,
 ) bool {
 	if raw, present := request["status"]; present {
-		value := fmt.Sprint(raw)
-		if value != "" {
-			if err := domain.GoalStatus(value).Validate(ctx); err != nil {
-				writeRefusalError(w, rules.UnknownStatus(value), path)
+		rawValue := fmt.Sprint(raw)
+		if rawValue != "" {
+			if err := domain.GoalStatus(rawValue).Validate(ctx); err != nil {
+				writeRefusalError(w, rules.UnknownStatus(rawValue), path)
 				return false
 			}
+			value := canonicalGoalStatus(rawValue)
 			if canonical, ok := domain.NormalizeTaskStatus(value); ok {
-				request["status"] = string(canonical)
+				value = string(canonical)
 			}
+			request["status"] = value
 		}
 	}
 	if raw, present := request["phase"]; present {
@@ -201,6 +203,20 @@ func entityEnumValidation(
 		}
 	}
 	return true
+}
+
+// canonicalGoalStatus maps the legacy goal-status aliases onto the canonical
+// spelling the guards and the board expect, so a guard comparing "hold" also
+// catches the "on_hold" alias (which GoalStatus accepts but NormalizeTaskStatus
+// does not map).
+func canonicalGoalStatus(value string) string {
+	switch value {
+	case "on_hold":
+		return "hold"
+	case "active":
+		return "in_progress"
+	}
+	return value
 }
 
 // handleApproveEntity serves POST /api/v1/{goals,topics}/{id}/approve: it records
@@ -315,6 +331,10 @@ func applyEntityGuards(
 	} else {
 		status, _ = doc.frontmatter["status"].(string)
 	}
+	// Canonicalize whichever side supplied it: the request is already canonical
+	// from entityEnumValidation, but the file fallback is raw and may carry the
+	// legacy "on_hold" alias.
+	status = canonicalGoalStatus(status)
 	if status == string(domain.TaskStatusHold) && hasDefer {
 		writeRefusalError(w, rules.RefuseHoldWithDeferDate(), doc.path)
 		return false

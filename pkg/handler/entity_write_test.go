@@ -221,4 +221,12 @@ var _ = Describe("Entity write routes", func() {
 		Expect(decode(recorder)["error"]).To(Equal("already_approved"))
 		Expect(writer.calls).To(BeEmpty())
 	})
+
+	It("refuses a defer date on an on_hold goal", func() {
+		seedGoal("status: on_hold\n")
+		recorder := call(http.MethodPatch, goalPath, `{"defer_date":"2030-01-01"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("hold_with_defer_date"))
+		Expect(writer.calls).To(BeEmpty())
+	})
 })
