@@ -16,7 +16,7 @@ import (
 )
 
 var _ = Describe("BootGate", func() {
-	var gate handler.BootGate
+	var gate *handler.BootGate
 
 	serve := func(path string) *httptest.ResponseRecorder {
 		recorder := httptest.NewRecorder()

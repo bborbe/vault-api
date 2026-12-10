@@ -24,26 +24,22 @@ const StartingStatus = "starting"
 // Open hands it the real handler it answers /healthz with 200 — the process is
 // alive — and every other path, /readiness included, with 503
 // {"status":"starting"} plus Retry-After. Once open it delegates everything.
-type BootGate interface {
-	http.Handler
-	// Open installs the real handler; every later request is served by it.
-	Open(next http.Handler)
-}
-
-// NewBootGate returns a closed gate.
-func NewBootGate() BootGate {
-	return &bootGate{}
-}
-
-type bootGate struct {
+type BootGate struct {
 	next atomic.Pointer[http.Handler]
 }
 
-func (g *bootGate) Open(next http.Handler) {
+// NewBootGate returns a closed gate.
+func NewBootGate() *BootGate {
+	return &BootGate{}
+}
+
+// Open installs the real handler; every later request is served by it.
+func (g *BootGate) Open(next http.Handler) {
 	g.next.Store(&next)
 }
 
-func (g *bootGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// ServeHTTP delegates once open, and answers the boot responses until then.
+func (g *BootGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if next := g.next.Load(); next != nil {
 		(*next).ServeHTTP(w, r)
 		return

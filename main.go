@@ -421,7 +421,7 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 
 // boot builds the indexes, opens the gate onto the real handler, and runs the
 // background loops until ctx ends.
-func (a *application) boot(ctx context.Context, gate handler.BootGate) error {
+func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	metrics := vaultapi.NewMetrics(a.InstanceStage, a.VaultName)
 
 	storageConfig := storage.DefaultConfig()
