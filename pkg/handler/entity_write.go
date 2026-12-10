@@ -6,6 +6,7 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -177,19 +178,26 @@ func entityEnumValidation(
 	path string,
 ) bool {
 	if raw, present := request["status"]; present {
-		value, _ := raw.(string)
-		if value != "" && domain.GoalStatus(value).Validate(ctx) != nil {
-			writeRefusalError(w, rules.UnknownStatus(value), path)
-			return false
+		value := fmt.Sprint(raw)
+		if value != "" {
+			if err := domain.GoalStatus(value).Validate(ctx); err != nil {
+				writeRefusalError(w, rules.UnknownStatus(value), path)
+				return false
+			}
+			if canonical, ok := domain.NormalizeTaskStatus(value); ok {
+				request["status"] = string(canonical)
+			}
 		}
 	}
 	if raw, present := request["phase"]; present {
-		value, _ := raw.(string)
+		value := fmt.Sprint(raw)
 		if value != "" {
-			if _, ok := domain.NormalizeTaskPhase(value); !ok {
+			target, ok := domain.NormalizeTaskPhase(value)
+			if !ok {
 				writeRefusalError(w, rules.UnknownPhase(value), path)
 				return false
 			}
+			request["phase"] = string(target)
 		}
 	}
 	return true
@@ -274,10 +282,19 @@ func applyEntityGuards(
 			return false
 		}
 	}
+	if _, present := request["flag"]; present {
+		doc.set("flag_set_by", "operator")
+		doc.set("flag_set_at", now)
+	}
 	// Resolve the effective defer_date and status from the request or the file,
-	// so hold+defer is refused whichever side carries each key.
+	// so hold+defer is refused whichever side carries each key. When neither key
+	// is in the request there is nothing to check, and a pre-existing hold+defer
+	// page is not re-refused on an unrelated PATCH.
 	rawDefer, deferPresent := request["defer_date"]
 	rawStatus, statusPresent := request["status"]
+	if !deferPresent && !statusPresent {
+		return true
+	}
 	hasDefer := false
 	if deferPresent {
 		value, _ := rawDefer.(string)
@@ -301,10 +318,6 @@ func applyEntityGuards(
 	if status == string(domain.TaskStatusHold) && hasDefer {
 		writeRefusalError(w, rules.RefuseHoldWithDeferDate(), doc.path)
 		return false
-	}
-	if _, present := request["flag"]; present {
-		doc.set("flag_set_by", "operator")
-		doc.set("flag_set_at", now)
 	}
 	return true
 }

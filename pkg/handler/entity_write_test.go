@@ -197,4 +197,28 @@ var _ = Describe("Entity write routes", func() {
 		Expect(decode(recorder)["error"]).To(Equal("not_approvable"))
 		Expect(writer.calls).To(BeEmpty())
 	})
+
+	It("refuses a defer date on a hold goal", func() {
+		seedGoal("status: hold\n")
+		recorder := call(http.MethodPatch, goalPath, `{"defer_date":"2030-01-01"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("hold_with_defer_date"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses an unknown goal phase", func() {
+		seedGoal("status: next\n")
+		recorder := call(http.MethodPatch, goalPath, `{"phase":"bogus"}`)
+		Expect(recorder.Code).To(Equal(http.StatusUnprocessableEntity))
+		Expect(decode(recorder)["error"]).To(Equal("unknown_phase"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses re-approving a goal that already carries a record", func() {
+		seedGoal("status: next\nphase: todo\napproved_by: operator\napproved_at: \"2026-10-01T00:00:00Z\"\n")
+		recorder := call(http.MethodPost, goalPath+"/approve", `{"approved_by":"operator"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("already_approved"))
+		Expect(writer.calls).To(BeEmpty())
+	})
 })
