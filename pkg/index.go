@@ -1692,6 +1692,17 @@ func (i *Index) VaultName() string {
 	return i.cfg.VaultName
 }
 
+// GoalsDir is the configured goals directory. It is exposed so a writer can
+// resolve a goal's page path without threading the config through every caller.
+func (i *Index) GoalsDir() string {
+	return i.cfg.GoalsDir
+}
+
+// TopicsDir is the configured topics directory, on the same terms as GoalsDir.
+func (i *Index) TopicsDir() string {
+	return i.cfg.TopicsDir
+}
+
 // IndexedVaults names every vault this instance serves — the primary first,
 // then each attached vault in attach order. It is the coverage signal a
 // consumer joins against its own configured set: a list query cannot express

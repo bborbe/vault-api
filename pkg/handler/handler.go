@@ -59,6 +59,8 @@ func NewHandler(
 		store:         store,
 		vaultPath:     vaultPath,
 		tasksDir:      tasksDir,
+		goalsDir:      index.GoalsDir(),
+		topicsDir:     index.TopicsDir(),
 		vault:         vaultName,
 		writer:        writer,
 		clock:         clock,
@@ -111,10 +113,11 @@ func NewHandler(
 	api.Path("/merge").
 		Methods(http.MethodPost).
 		HandlerFunc(handleMerge(deps))
-	api.Path("/goals").HandlerFunc(handleListGoals(index))
-	api.Path("/goals/{id}").HandlerFunc(handleGetGoal(index))
+	api.Path("/goals").Methods(http.MethodGet).HandlerFunc(handleListGoals(index))
+	api.Path("/goals/{id}").Methods(http.MethodGet).HandlerFunc(handleGetGoal(index))
 	api.Path("/topics").Methods(http.MethodGet).HandlerFunc(handleListTopics(index))
 	api.Path("/topics/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTopic(index))
+	registerEntityWriteRoutes(api, deps)
 	api.Path("/folders").Methods(http.MethodGet).HandlerFunc(handleFolders(PageDeps{Links: links}))
 
 	registerClaimRoutes(api, ClaimDeps{Refs: refs, Clock: clock}, index)
@@ -661,4 +664,16 @@ func registerFieldRoutes(api *mux.Router, deps writeDeps) {
 	api.Path("/tasks/{id}/fields/{key}").
 		Methods(http.MethodDelete).
 		HandlerFunc(handleDeleteField(deps))
+}
+
+// registerEntityWriteRoutes registers the goal/topic write routes (PATCH, approve,
+// DELETE field). Kept out of NewHandler so the constructor stays under funlen.
+func registerEntityWriteRoutes(api *mux.Router, deps writeDeps) {
+	for kind, segment := range map[entityKind]string{kindGoal: "goals", kindTopic: "topics"} {
+		k := kind
+		base := "/" + segment + "/{id}"
+		api.Path(base).Methods(http.MethodPatch).HandlerFunc(handlePatchEntity(deps, k))
+		api.Path(base + "/approve").Methods(http.MethodPost).HandlerFunc(handleApproveEntity(deps, k))
+		api.Path(base + "/fields/{key}").Methods(http.MethodDelete).HandlerFunc(handleDeleteEntityField(deps, k))
+	}
 }
