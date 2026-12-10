@@ -107,6 +107,7 @@ func NewHandler(
 	api.Path("/tasks/{id}/approve").
 		Methods(http.MethodPost).
 		HandlerFunc(handleApprove(deps))
+	registerFieldRoutes(api, deps)
 	api.Path("/merge").
 		Methods(http.MethodPost).
 		HandlerFunc(handleMerge(deps))
@@ -652,4 +653,12 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// registerFieldRoutes registers the field-clear route. It lives outside NewHandler
+// so the constructor stays under the funlen limit.
+func registerFieldRoutes(api *mux.Router, deps writeDeps) {
+	api.Path("/tasks/{id}/fields/{key}").
+		Methods(http.MethodDelete).
+		HandlerFunc(handleDeleteField(deps))
 }

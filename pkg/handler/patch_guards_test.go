@@ -1,0 +1,221 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package handler_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"time"
+
+	libtime "github.com/bborbe/time"
+	"github.com/bborbe/vault-cli/pkg/storage"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/handler"
+)
+
+// Guard tests for the collapsed PATCH/DELETE path: each guard asserts the named
+// 4xx code and that nothing was written.
+var _ = Describe("Patch and delete guards", func() {
+	const secret = "test-secret"
+
+	var (
+		ctx       context.Context
+		vaultPath string
+		tasksDir  string
+		index     *vaultapi.Index
+		writer    *fakeWriter
+		router    http.Handler
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-guards")
+		Expect(err).To(BeNil())
+		tasksDir = filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+
+		index = vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, fakeMetrics{})
+
+		writer = &fakeWriter{}
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.NewDateTime(2026, time.October, 23, 12, 0, 0, 0, time.UTC))
+
+		router = handler.NewHandler(
+			ctx, index, newTestStore(), secret, vaultPath, "25 Tasks", "test",
+			writer, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+		)
+	})
+
+	AfterEach(func() {
+		Expect(os.RemoveAll(vaultPath)).To(Succeed())
+	})
+
+	store := func() storage.PageStorage {
+		config := storage.DefaultConfig()
+		config.TasksDir = "25 Tasks"
+		config.GoalsDir = "24 Goals"
+		return storage.NewPageStorage(config)
+	}
+
+	seed := func(frontmatter, body string) {
+		content := "---\n" + frontmatter + "task_identifier: " + taskIdentifier + "\n---\n" + body
+		Expect(
+			os.WriteFile(filepath.Join(tasksDir, "Alpha.md"), []byte(content), 0o600),
+		).To(Succeed())
+		Expect(index.Build(ctx, store())).To(Succeed())
+	}
+
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		request.Header.Set("X-Gateway-Secret", secret)
+		request.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	decode := func(r *httptest.ResponseRecorder) map[string]any {
+		var body map[string]any
+		_ = json.Unmarshal(r.Body.Bytes(), &body)
+		return body
+	}
+
+	taskPath := "/api/v1/tasks/" + taskIdentifier
+
+	It("writes flag provenance on a flag PATCH", func() {
+		seed("status: in_progress\nphase: execution\n", taskBody)
+		recorder := call(http.MethodPatch, taskPath, `{"flag":true}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring("flag_set_by: operator"))
+	})
+
+	It("refuses overwriting a live session UUID", func() {
+		seed(
+			"status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n",
+			taskBody,
+		)
+		recorder := call(
+			http.MethodPatch,
+			taskPath,
+			`{"claude_session_id":"22222222-2222-2222-2222-222222222222"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("session_uuid_immutable"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses a past defer date", func() {
+		seed("status: in_progress\nphase: execution\n", taskBody)
+		recorder := call(http.MethodPatch, taskPath, `{"defer_date":"2020-01-01"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("defer_date_required"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses status completed while a Success Criteria box is open", func() {
+		seed("status: in_progress\nphase: execution\n", "# Success Criteria\n\n- [ ] open\n")
+		recorder := call(http.MethodPatch, taskPath, `{"status":"completed"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("complete_gate_failed"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("allows status completed when the gate is satisfied", func() {
+		seed(
+			"status: in_progress\nphase: execution\n",
+			"# Success Criteria\n\n- [x] done\n\n# Results\n\nevidence\n",
+		)
+		recorder := call(http.MethodPatch, taskPath, `{"status":"completed"}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+	})
+
+	It("refuses a TDR decision field on a generic PATCH", func() {
+		seed("type: Trading Decision Record\nstatus: in_progress\n", taskBody)
+		recorder := call(http.MethodPatch, taskPath, `{"selected_option":"x"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("tdr_decision_is_boss_only"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses a bare session clear without reset", func() {
+		seed(
+			"status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n",
+			taskBody,
+		)
+		recorder := call(http.MethodDelete, taskPath+"/fields/claude_session_id", "")
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("session_reset_required"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("allows a session clear with reset", func() {
+		seed(
+			"status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n",
+			taskBody,
+		)
+		recorder := call(http.MethodDelete, taskPath+"/fields/claude_session_id?reset=true", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+	})
+	It("admits claude_session_started on the PATCH path", func() {
+		seed("status: in_progress\nphase: execution\n", taskBody)
+		recorder := call(http.MethodPatch, taskPath, `{"claude_session_started":"2026-12-10T00:00:00Z"}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+	})
+	It("refuses to clear a non-clearable field", func() {
+		seed("status: in_progress\nphase: execution\n", taskBody)
+		recorder := call(http.MethodDelete, taskPath+"/fields/status", "")
+		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
+		Expect(decode(recorder)["error"]).To(Equal("field_not_clearable"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses a null session overwrite", func() {
+		seed("status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n", taskBody)
+		recorder := call(http.MethodPatch, taskPath, `{"claude_session_id":""}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("session_uuid_immutable"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("gates completion on a replacement body", func() {
+		seed("status: in_progress\nphase: execution\n", "# Success Criteria\n\n- [x] done\n\n# Results\n\nevidence\n")
+		recorder := call(http.MethodPatch, taskPath, `{"body":"# Success Criteria\n\n- [ ] open\n","status":"completed"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("complete_gate_failed"))
+	})
+	It("allows clearing a defer date", func() {
+		seed("status: in_progress\nphase: execution\ndefer_date: \"2030-01-01\"\n", taskBody)
+		recorder := call(http.MethodPatch, taskPath, `{"defer_date":""}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+	})
+
+	It("refuses hold when the file already carries a defer date", func() {
+		seed("status: in_progress\nphase: execution\ndefer_date: \"2030-01-01\"\n", taskBody)
+		recorder := call(http.MethodPatch, taskPath, `{"status":"hold"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("hold_with_defer_date"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+})

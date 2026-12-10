@@ -262,10 +262,13 @@ func handlePatchTask(deps writeDeps) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if code := patchFieldRefusal(w, request, document.item.Path); code != "" {
+		if code := patchFieldRefusal(w, request, document); code != "" {
 			return
 		}
 		if !patchTransitions(w, request, document) {
+			return
+		}
+		if !applyPatchGuards(w, request, &document, deps.clock.Now().Time()) {
 			return
 		}
 		// "body" is the one key that is not frontmatter: it replaces the file's
@@ -451,7 +454,7 @@ func fieldRefusal(
 // keys the agent pipeline owns, unioned once at init. The call site below is
 // handed this flat map, not the two sets — the typed/pipeline distinction lives
 // at the two declarations above, not at the refusal.
-var patchFields = unionFields(typedTaskFields, agentPipelineFields)
+var patchFields = unionFields(typedTaskFields, agentPipelineFields, map[string]bool{"claude_session_started": true})
 
 // patchFieldRefusal answers the request itself when a named field may not be
 // written through PATCH, and returns "" when every field is allowed.
@@ -464,8 +467,11 @@ const patchBodyKey = "body"
 // create route and every other consumer keep seeing the fields-only list.
 var patchAcceptedFields = unionFields(patchFields, map[string]bool{patchBodyKey: true})
 
-func patchFieldRefusal(w http.ResponseWriter, request map[string]any, path string) string {
-	return fieldRefusal(w, request, patchAcceptedFields, path)
+func patchFieldRefusal(w http.ResponseWriter, request map[string]any, doc document) string {
+	if !guardTDRDecisionFields(w, request, doc) {
+		return "tdr"
+	}
+	return fieldRefusal(w, request, patchAcceptedFields, doc.item.Path)
 }
 
 // createFields is the PATCH allowlist plus task_identifier, which only a create
