@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.55.0
 
 - feat: **enforce the PATCH/DELETE write guards.** `PATCH /api/v1/tasks/{id}` now enforces flag provenance (`flag_set_by`/`flag_set_at`), session-UUID immutability (`409 session_uuid_immutable`), the complete gate (`409 complete_gate_failed`), defer rules (`409 defer_date_required` / `409 hold_with_defer_date`), and TDR boss-only decision fields (`409 tdr_decision_is_boss_only` — the TDR check now runs before the allowlist refusal, so a decision field gets the named code, not `400 unknown_field`). New `DELETE /api/v1/tasks/{id}/fields/{key}` clears a field, requiring `?reset=true` for `claude_session_id` (`409 session_reset_required`). The `answer` mutation is a body edit (Open Questions) and is out of scope. Tests: `patch_guards_test.go`. Task: 9927d5d2-5d4b-4957-8254-f1a59b380439
 
