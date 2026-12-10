@@ -289,7 +289,23 @@ type Readiness struct {
 	// operator diagnosing a red pod does: it says which half went stale.
 	TreeAgeSeconds *int64 `json:"tree_age_seconds"`
 	Head           string `json:"head"`
-	Warnings       int    `json:"warnings"`
+	// RepoHead is the repository's HEAD right now, read from disk at request time.
+	// It is reported alongside Head (the commit the index was built from) because
+	// the two diverge for up to a full rebuild interval, and during that window a
+	// caller that reads a row and sees an old value cannot tell "the write never
+	// landed" from "the write landed and the index has not caught up". Head alone
+	// cannot answer that: it names what was indexed, never what is committed.
+	RepoHead string `json:"repo_head,omitempty"`
+	// IndexLagging is true when RepoHead and Head name different commits, i.e. the
+	// index is serving content older than the repository. It is the signal a
+	// caller polls for instead of inferring staleness from a missing value: the
+	// rate limit on rebuilds means this can stay true for minutes while Ready
+	// remains true and IndexAgeSeconds stays small, because verification and
+	// freshness are different questions. Measured 2026-12-10: a write landed in
+	// 0.05 s and the API served the old value for over 180 s while /readiness
+	// reported ready with a fresh index age.
+	IndexLagging bool `json:"index_lagging"`
+	Warnings     int  `json:"warnings"`
 	// UnavailableVaults names every attached vault whose index has not built. It
 	// is empty outside multi-vault mode. An attached vault never gates Ready —
 	// the primary vault's freshness does — but a list query that silently lacks a
