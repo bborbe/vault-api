@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **a task's `answer` mutation gets a typed body route, `PATCH /api/v1/tasks/{id}/answers`.** It takes `{"answers":[{"index":N,"answer":"..."}]}`, records the answers into the task's `Open Questions` section and leaves the frontmatter and every other body line byte-identical. Index is positional — the item's 1-based ordinal among the section's items — and each answer is rendered through vault-cli's own `storage.ParseOpenQuestions` + `storage.FormatOpenQuestionItem`, so the CLI and this route agree on what "the question" is and re-answering replaces an answer in place. The three rules `vault-cli task answer` enforces now hold here too: an index that names no question is `422 unknown_open_question`, a repeated index in one request is `422 duplicate_answer`, and an answer the one-line `→ **…**` form cannot carry (a line break, the delimiter, or `**`) is `400 unrecordable_answer` — the batch is validated whole, so a mixed request writes nothing. Previously the only answer path was the wholesale body replace `PUT …/content`, which cannot see any of the three, leaving vault-ui to re-implement them. Tests: `task_answer_test.go`. Task: 2151411f-8048-4392-b980-f016f18df3c8
+
 ## v0.55.0
 
 - feat: **enforce the PATCH/DELETE write guards.** `PATCH /api/v1/tasks/{id}` now enforces flag provenance (`flag_set_by`/`flag_set_at`), session-UUID immutability (`409 session_uuid_immutable`), the complete gate (`409 complete_gate_failed`), defer rules (`409 defer_date_required` / `409 hold_with_defer_date`), and TDR boss-only decision fields (`409 tdr_decision_is_boss_only` — the TDR check now runs before the allowlist refusal, so a decision field gets the named code, not `400 unknown_field`). New `DELETE /api/v1/tasks/{id}/fields/{key}` clears a field, requiring `?reset=true` for `claude_session_id` (`409 session_reset_required`). The `answer` mutation is a body edit (Open Questions) and is out of scope. Tests: `patch_guards_test.go`. Task: 9927d5d2-5d4b-4957-8254-f1a59b380439

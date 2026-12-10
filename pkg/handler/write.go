@@ -577,11 +577,19 @@ func decodeBodyLimited(
 }
 
 // refusalStatus maps a refusal code to the status the caller should see.
+//
+// The split for the answer codes follows the frontmatter guards: a value the
+// domain does not accept (an index that names no question, a repeated index) is
+// a well-formed request the server cannot satisfy — 422 — while an answer whose
+// own content the format cannot carry is a malformed field — 400, the same
+// status the PATCH route gives a body it cannot decode.
 func refusalStatus(code string) int {
 	switch code {
-	case rules.CodeApprovalIsAVerb, rules.CodeBlankApprover:
+	case rules.CodeApprovalIsAVerb, rules.CodeBlankApprover,
+		rules.CodeUnrecordableAnswer:
 		return http.StatusBadRequest
-	case rules.CodeUnknownPhase, rules.CodeUnknownStatus:
+	case rules.CodeUnknownPhase, rules.CodeUnknownStatus,
+		rules.CodeUnknownOpenQuestion, rules.CodeDuplicateAnswer:
 		return http.StatusUnprocessableEntity
 	case rules.CodeInvalidClock:
 		return http.StatusInternalServerError
