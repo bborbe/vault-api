@@ -182,4 +182,26 @@ var _ = Describe("Patch and delete guards", func() {
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 	})
+	It("refuses to clear a non-clearable field", func() {
+		seed("status: in_progress\nphase: execution\n", taskBody)
+		recorder := call(http.MethodDelete, taskPath+"/fields/status", "")
+		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
+		Expect(decode(recorder)["error"]).To(Equal("field_not_clearable"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses a null session overwrite", func() {
+		seed("status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n", taskBody)
+		recorder := call(http.MethodPatch, taskPath, `{"claude_session_id":""}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("session_uuid_immutable"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("gates completion on a replacement body", func() {
+		seed("status: in_progress\nphase: execution\n", "# Success Criteria\n\n- [x] done\n\n# Results\n\nevidence\n")
+		recorder := call(http.MethodPatch, taskPath, `{"body":"# Success Criteria\n\n- [ ] open\n","status":"completed"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("complete_gate_failed"))
+	})
 })

@@ -40,9 +40,6 @@ func applyPatchGuards(
 	doc *document,
 	now time.Time,
 ) bool {
-	if !guardTDRDecisionFields(w, request, *doc) {
-		return false
-	}
 	if !guardSessionImmutability(w, request, *doc) {
 		return false
 	}
@@ -98,7 +95,7 @@ func guardSessionImmutability(w http.ResponseWriter, request map[string]any, doc
 	}
 	current, _ := doc.frontmatter["claude_session_id"].(string)
 	next, _ := raw.(string)
-	if uuidPattern.MatchString(current) && next != "" && next != current {
+	if uuidPattern.MatchString(current) && next != current {
 		writeRefusalError(w, rules.RefuseSessionOverwrite(current, next), doc.item.Path)
 		return false
 	}
@@ -144,6 +141,9 @@ func guardCompleteGate(w http.ResponseWriter, request map[string]any, doc docume
 		return true
 	}
 	body := taskBody(string(doc.raw))
+	if replaced, ok := request["body"].(string); ok {
+		body = replaced
+	}
 	if completeGateOpen(body) {
 		writeRefusalError(w, rules.RefuseCompleteGate(), doc.item.Path)
 		return false

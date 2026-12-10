@@ -28,6 +28,10 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 		if !ok {
 			return
 		}
+		if !clearableField(key) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "field_not_clearable", "field": key})
+			return
+		}
 		if key == "claude_session_id" && r.URL.Query().Get("reset") != "true" {
 			writeRefusalError(w, rules.RefuseSessionResetRequired(), document.item.Path)
 			return
@@ -38,4 +42,15 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// clearableField reports whether DELETE may remove this key. Only the session
+// fields the cleanup sweep clears are deletable; status, phase, task_identifier,
+// the approval record and TDR decision fields are refused.
+func clearableField(key string) bool {
+	switch key {
+	case "claude_session_id", "claude_session_started":
+		return true
+	}
+	return false
 }

@@ -454,7 +454,7 @@ func fieldRefusal(
 // keys the agent pipeline owns, unioned once at init. The call site below is
 // handed this flat map, not the two sets — the typed/pipeline distinction lives
 // at the two declarations above, not at the refusal.
-var patchFields = unionFields(unionFields(typedTaskFields, agentPipelineFields), map[string]bool{"claude_session_started": true})
+var patchFields = unionFields(typedTaskFields, agentPipelineFields, map[string]bool{"claude_session_started": true})
 
 // patchFieldRefusal answers the request itself when a named field may not be
 // written through PATCH, and returns "" when every field is allowed.
