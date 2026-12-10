@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **serve the goal and topic write routes.** `PATCH /api/v1/goals/{id}` and `/topics/{id}` write the goal/topic field allowlist with the guards the task path already enforces — `409 session_uuid_immutable`, `409 hold_with_defer_date` (both directions, resolved from request or file, including the legacy `on_hold`/`active` aliases), `409 defer_date_required`, `422 unknown_status` / `422 unknown_phase`, `400 unknown_field`, and `400 approval_is_a_verb` for `approved_by`/`approved_at`. `POST …/approve` calls `rules.ValidateApprove` (`400 blank_approver`, `409 not_approvable`, `409 already_approved`). `DELETE …/fields/{key}` accepts only the two session fields and requires `?reset=true` for `claude_session_id`. The `/goals` and `/goals/{id}` read routes are now `.Methods(http.MethodGet)` — without it gorilla/mux let the read handler swallow PATCH, so every goal write returned 200 unguarded. Tests: `entity_write_test.go`. Task: 9927d5d2-5d4b-4957-8254-f1a59b380439
+
 ## v0.55.0
 
 - feat: **enforce the PATCH/DELETE write guards.** `PATCH /api/v1/tasks/{id}` now enforces flag provenance (`flag_set_by`/`flag_set_at`), session-UUID immutability (`409 session_uuid_immutable`), the complete gate (`409 complete_gate_failed`), defer rules (`409 defer_date_required` / `409 hold_with_defer_date`), and TDR boss-only decision fields (`409 tdr_decision_is_boss_only` — the TDR check now runs before the allowlist refusal, so a decision field gets the named code, not `400 unknown_field`). New `DELETE /api/v1/tasks/{id}/fields/{key}` clears a field, requiring `?reset=true` for `claude_session_id` (`409 session_reset_required`). The `answer` mutation is a body edit (Open Questions) and is out of scope. Tests: `patch_guards_test.go`. Task: 9927d5d2-5d4b-4957-8254-f1a59b380439
