@@ -407,7 +407,21 @@ func (a *application) eventVaultName() string {
 	return a.VaultName
 }
 
+// Run opens the listener before anything else: the first index build takes
+// minutes on a large vault, and a port that refuses connections for that long
+// reads as "down" to every caller. Until the build finishes the boot gate
+// answers /healthz 200 and everything else 503 {"status":"starting"}.
 func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
+	gate := handler.NewBootGate()
+	return run.CancelOnFirstFinish(ctx,
+		libhttp.NewServer(a.Listen, gate),
+		func(ctx context.Context) error { return a.boot(ctx, gate) },
+	)
+}
+
+// boot builds the indexes, opens the gate onto the real handler, and runs the
+// background loops until ctx ends.
+func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	metrics := vaultapi.NewMetrics(a.InstanceStage, a.VaultName)
 
 	storageConfig := storage.DefaultConfig()
@@ -466,35 +480,7 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 	if a.EventBaselinePath != "" {
 		baselineStore = vaultapi.NewFileBaselineStore(a.EventBaselinePath)
 	}
-	initialBaseline, err := baselineStore.Load(ctx)
-	if err != nil {
-		// A baseline that cannot be read is not fatal: falling back to the
-		// process-local behaviour is what the instance did before this seam
-		// existed, and failing startup would take the read API down over it.
-		glog.Warningf("load event baseline failed, adopting current HEAD: %v", err)
-		initialBaseline = ""
-	}
-
-	// A baseline naming a commit this repository no longer holds cannot be diffed,
-	// and that failure is not a broker error, so the feed would retry it forever.
-	// Dropping it here — where adopting HEAD is still the safe fallback — is what
-	// keeps a stale file from wedging publishing.
-	initialBaseline = vaultapi.ResolveBaseline(
-		ctx,
-		vaultapi.NewGitDiffer(a.VaultPath),
-		initialBaseline,
-	)
-
-	// Logged on success as well as on failure: the baseline a restart resumes from
-	// is the only observable that separates a persisted baseline from a
-	// process-local one, and a pod's log is readable where its filesystem is not.
-	// "none" is a literal sentinel rather than an empty string so a reader can
-	// never mistake an absent baseline for a commit.
-	loadedBaseline := "none"
-	if initialBaseline != "" {
-		loadedBaseline = initialBaseline
-	}
-	glog.V(1).Infof("event baseline loaded: %s", loadedBaseline)
+	initialBaseline := a.loadBaseline(ctx, baselineStore)
 
 	// Always a Feed, even with a nil factory: the no-broker case then still owns a
 	// baseline and simply publishes nothing, so the loop needs no nil checks.
@@ -507,14 +493,16 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 	// it lost the compare-and-swap — that a file write cannot report.
 	refs := gitrest.NewRefClient(a.GitRestURL, a.GatewaySecret, http.DefaultClient)
 
+	gate.Open(handler.NewHandler(
+		ctx, index, store, a.GatewaySecret, a.VaultPath, a.TasksDir, a.eventVaultName(), writer,
+		libtime.NewCurrentDateTime(), taskPublisher, refs, links, changes,
+	))
+	glog.V(1).Infof("boot gate opened: first index published")
+
 	runners := []run.Func{
 		a.refresh(index, store, feed, baselineStore),
 		a.publishTaskEvents(taskPublisher),
 		a.refreshLinks(links),
-		libhttp.NewServer(a.Listen, handler.NewHandler(
-			ctx, index, store, a.GatewaySecret, a.VaultPath, a.TasksDir, a.eventVaultName(), writer,
-			libtime.NewCurrentDateTime(), taskPublisher, refs, links, changes,
-		)),
 	}
 	for _, extra := range attached {
 		runners = append(runners, a.attachedRefresh(extra))
@@ -768,4 +756,43 @@ func persistBaseline(
 		return
 	}
 	*saved = next
+}
+
+// loadBaseline reads the persisted event baseline, drops one this repository
+// can no longer diff, and logs what the feed resumes from. A read failure is
+// not fatal: it falls back to adopting the current HEAD.
+func (a *application) loadBaseline(
+	ctx context.Context,
+	baselineStore vaultapi.BaselineStore,
+) string {
+	initialBaseline, err := baselineStore.Load(ctx)
+	if err != nil {
+		// A baseline that cannot be read is not fatal: falling back to the
+		// process-local behaviour is what the instance did before this seam
+		// existed, and failing startup would take the read API down over it.
+		glog.Warningf("load event baseline failed, adopting current HEAD: %v", err)
+		initialBaseline = ""
+	}
+
+	// A baseline naming a commit this repository no longer holds cannot be diffed,
+	// and that failure is not a broker error, so the feed would retry it forever.
+	// Dropping it here — where adopting HEAD is still the safe fallback — is what
+	// keeps a stale file from wedging publishing.
+	initialBaseline = vaultapi.ResolveBaseline(
+		ctx,
+		vaultapi.NewGitDiffer(a.VaultPath),
+		initialBaseline,
+	)
+
+	// Logged on success as well as on failure: the baseline a restart resumes from
+	// is the only observable that separates a persisted baseline from a
+	// process-local one, and a pod's log is readable where its filesystem is not.
+	// "none" is a literal sentinel rather than an empty string so a reader can
+	// never mistake an absent baseline for a commit.
+	loadedBaseline := "none"
+	if initialBaseline != "" {
+		loadedBaseline = initialBaseline
+	}
+	glog.V(1).Infof("event baseline loaded: %s", loadedBaseline)
+	return initialBaseline
 }
