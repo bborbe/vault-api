@@ -9,8 +9,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/bborbe/vault-cli/pkg/storage"
 	libtime "github.com/bborbe/time"
+	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -105,7 +105,9 @@ var _ = Describe("IndexingWriter", func() {
 
 	It("does not fail the write when the path belongs to no indexed directory", func() {
 		writer := vaultapi.NewIndexingWriter(inner, index, libtime.NewCurrentDateTime())
-		Expect(writer.WriteFile(ctx, "00 Inbox/note.md", []byte("---\nx: 1\n---\n\nBody\n"))).To(Succeed())
+		Expect(
+			writer.WriteFile(ctx, "00 Inbox/note.md", []byte("---\nx: 1\n---\n\nBody\n")),
+		).To(Succeed())
 		Expect(inner.writes).To(Equal(1))
 	})
 

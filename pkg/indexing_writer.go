@@ -10,9 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/storage"
-	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 
 	"github.com/bborbe/vault-api/pkg/gitrest"
@@ -127,4 +127,5 @@ func (w *indexingWriter) kindOf(filePath string) string {
 // Ensure the decorator satisfies the interface both the handlers and the pull
 // resolver accept.
 var _ FileWriter = &indexingWriter{}
+
 var _ gitrest.Client = &indexingWriter{}
