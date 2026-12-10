@@ -77,13 +77,17 @@ var _ = Describe("Entity write routes", func() {
 
 	seedGoal := func(frontmatter string) {
 		content := "---\n" + frontmatter + "goal_identifier: " + goalIdentifier + "\n---\n\nBody\n"
-		Expect(os.WriteFile(filepath.Join(goalsDir, "Goal.md"), []byte(content), 0o600)).To(Succeed())
+		Expect(
+			os.WriteFile(filepath.Join(goalsDir, "Goal.md"), []byte(content), 0o600),
+		).To(Succeed())
 		Expect(index.Build(ctx, store())).To(Succeed())
 	}
 
 	seedTopic := func(frontmatter string) {
 		content := "---\n" + frontmatter + "---\n\nBody\n"
-		Expect(os.WriteFile(filepath.Join(topicsDir, "Topic.md"), []byte(content), 0o600)).To(Succeed())
+		Expect(
+			os.WriteFile(filepath.Join(topicsDir, "Topic.md"), []byte(content), 0o600),
+		).To(Succeed())
 		Expect(index.Build(ctx, store())).To(Succeed())
 	}
 
@@ -154,7 +158,11 @@ var _ = Describe("Entity write routes", func() {
 
 	It("refuses a session overwrite on a goal", func() {
 		seedGoal("status: next\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n")
-		recorder := call(http.MethodPatch, goalPath, `{"claude_session_id":"33333333-3333-3333-3333-333333333333"}`)
+		recorder := call(
+			http.MethodPatch,
+			goalPath,
+			`{"claude_session_id":"33333333-3333-3333-3333-333333333333"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusConflict))
 		Expect(decode(recorder)["error"]).To(Equal("session_uuid_immutable"))
 		Expect(writer.calls).To(BeEmpty())
@@ -215,7 +223,9 @@ var _ = Describe("Entity write routes", func() {
 	})
 
 	It("refuses re-approving a goal that already carries a record", func() {
-		seedGoal("status: next\nphase: todo\napproved_by: operator\napproved_at: \"2026-10-01T00:00:00Z\"\n")
+		seedGoal(
+			"status: next\nphase: todo\napproved_by: operator\napproved_at: \"2026-10-01T00:00:00Z\"\n",
+		)
 		recorder := call(http.MethodPost, goalPath+"/approve", `{"approved_by":"operator"}`)
 		Expect(recorder.Code).To(Equal(http.StatusConflict))
 		Expect(decode(recorder)["error"]).To(Equal("already_approved"))
