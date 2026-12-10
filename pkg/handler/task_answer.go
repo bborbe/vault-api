@@ -5,6 +5,8 @@
 package handler
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -82,13 +84,16 @@ func handlePatchTaskAnswers(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
-		answerByIndex, err := answersByIndex(document.item.Title, request.Answers, len(items))
+		answerByIndex, err := answersByIndex(ctx, document.item.Title, request.Answers, len(items))
 		if err != nil {
-			writeRefusalError(w, err, document.item.Path)
+			writeAnswerFailure(w, err, document.item.Path)
 			return
 		}
 		lines := strings.Split(body, "\n")
-		applyAnswers(lines, items, answerByIndex)
+		if err := applyAnswers(ctx, lines, items, answerByIndex); err != nil {
+			writeAnswerFailure(w, err, document.item.Path)
+			return
+		}
 		replaced := replaceBody(string(document.raw), strings.Join(lines, "\n"))
 		if err := deps.writer.WriteFile(ctx, document.item.Path, []byte(replaced)); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{
@@ -101,6 +106,21 @@ func handlePatchTaskAnswers(deps writeDeps) http.HandlerFunc {
 		document.raw = []byte(replaced)
 		writeJSON(w, http.StatusOK, document.view())
 	}
+}
+
+// writeAnswerFailure answers a validation failure. A cancellation is reported as
+// its own error rather than as a refusal, because it is not a verdict on the
+// caller's input: the request was abandoned and nothing was written either way.
+func writeAnswerFailure(w http.ResponseWriter, err error, path string) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  "cancelled",
+			"reason": err.Error(),
+			"path":   path,
+		})
+		return
+	}
+	writeRefusalError(w, err, path)
 }
 
 // rawBody returns the markdown body exactly as it follows the frontmatter
@@ -127,12 +147,18 @@ func rawBody(raw string) (string, bool) {
 // (pkg/ops/task_answer.go), so the CLI and this route refuse the same input for
 // the same reason.
 func answersByIndex(
+	ctx context.Context,
 	taskName string,
 	answers []openAnswer,
 	itemCount int,
 ) (map[int]string, error) {
 	answerByIndex := make(map[int]string, len(answers))
 	for _, answer := range answers {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
 		if answer.Index < 1 || answer.Index > itemCount {
 			return nil, rules.UnknownOpenQuestion(taskName, answer.Index, itemCount)
 		}
@@ -167,11 +193,17 @@ func answersByIndex(
 // ` → **…**` suffix is replaced rather than appended to, so answering twice is
 // idempotent.
 func applyAnswers(
+	ctx context.Context,
 	lines []string,
 	items []storage.OpenQuestionItem,
 	answerByIndex map[int]string,
-) {
+) error {
 	for _, item := range items {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
 		answer, answered := answerByIndex[item.Index]
 		if !answered {
 			continue
@@ -184,4 +216,5 @@ func applyAnswers(
 		}
 		lines[item.Line] = storage.FormatOpenQuestionItem(item, answer, ending)
 	}
+	return nil
 }
