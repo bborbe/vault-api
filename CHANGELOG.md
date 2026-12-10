@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.57.0
 
 - feat: **listen from the first second and answer `starting` while the first index builds.** The HTTP server used to start only after the initial index build (~2–3 min on a large vault), so every restart refused connections and callers read vault-api as down. A boot gate now serves from process start: `/healthz` answers `200`, and `/readiness` plus every other path answer `503 {"status":"starting"}` with `Retry-After: 5` until the build finishes and the real router is installed. Tests: `boot_gate_test.go`. Task: 0c7ad531-c67a-4003-bf28-f56b11ca70d1
 
