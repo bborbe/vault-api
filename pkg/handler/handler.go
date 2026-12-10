@@ -100,6 +100,9 @@ func NewHandler(
 	api.Path("/tasks/{id}/content").
 		Methods(http.MethodPut).
 		HandlerFunc(handlePutTaskContent(deps))
+	api.Path("/tasks/{id}/answers").
+		Methods(http.MethodPatch).
+		HandlerFunc(handlePatchTaskAnswers(deps))
 	api.Path("/tasks/{id}/phase").
 		Methods(http.MethodPatch).
 		HandlerFunc(handlePatchPhase(deps))

@@ -351,6 +351,62 @@ func RefuseSessionResetRequired() error {
 	}
 }
 
+// Codes for the answer body write (PATCH /api/v1/tasks/{id}/answers).
+const (
+	// CodeUnknownOpenQuestion refuses an answer index that names no item of the
+	// task's Open Questions section.
+	CodeUnknownOpenQuestion = "unknown_open_question"
+	// CodeDuplicateAnswer refuses two answers for one question in a single
+	// request. Answering an already-answered question in a LATER request is not
+	// a duplicate — it replaces that answer, which is what makes the route
+	// idempotent.
+	CodeDuplicateAnswer = "duplicate_answer"
+	// CodeUnrecordableAnswer refuses an answer the one-line
+	// `<marker><question> → **<answer>**` form cannot hold, because writing it
+	// would produce a line that does not read back as the same question and
+	// answer.
+	CodeUnrecordableAnswer = "unrecordable_answer"
+)
+
+// UnknownOpenQuestion is the refusal for an answer index outside the task's Open
+// Questions section. The wording matches vault-cli's own refusal
+// (pkg/ops/task_answer.go, answerIndex) so a caller switching between the CLI
+// and this route reads one sentence for one condition.
+func UnknownOpenQuestion(taskName string, index, itemCount int) error {
+	return &RefusalError{
+		Code: CodeUnknownOpenQuestion,
+		Detail: fmt.Sprintf(
+			"refusing to answer %q: no open question %d (the Open Questions section has %d item(s))",
+			taskName,
+			index,
+			itemCount,
+		),
+	}
+}
+
+// DuplicateAnswer is the refusal for two answers to one question in one request.
+func DuplicateAnswer(taskName string, index int) error {
+	return &RefusalError{
+		Code: CodeDuplicateAnswer,
+		Detail: fmt.Sprintf(
+			"refusing to answer %q: question %d is answered more than once",
+			taskName, index,
+		),
+	}
+}
+
+// UnrecordableAnswer is the refusal for an answer the one-line format cannot
+// carry. why names the offending sequence's consequence, in the caller's terms.
+func UnrecordableAnswer(taskName string, index int, seq, why string) error {
+	return &RefusalError{
+		Code: CodeUnrecordableAnswer,
+		Detail: fmt.Sprintf(
+			"refusing to answer %q: the answer to question %d contains %q — %s",
+			taskName, index, seq, why,
+		),
+	}
+}
+
 // phasePastTodo reports whether a phase is at or beyond planning. An unset phase
 // is not past todo: a task without a phase has never been approved either.
 func phasePastTodo(phase domain.TaskPhase) bool {
