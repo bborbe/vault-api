@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/gorilla/mux"
 
@@ -116,25 +117,23 @@ func (d *entityDocument) persist(ctx context.Context, w http.ResponseWriter, dep
 }
 
 // handlePatchEntity serves PATCH /api/v1/{goals,topics}/{id}: a typed partial
-// frontmatter write with the goal/topic allowlist and guards.
+// frontmatter write with the goal/topic allowlist, enum validation and guards.
 func handlePatchEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var request map[string]any
-		if !decodeBodyLimited(w, r, &request, maxTaskBodyBytes) {
+		if !decodeBodyLimited(w, r, &request, maxWriteBodyBytes) {
 			return
 		}
 		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
 		if !ok {
 			return
 		}
-		for key := range request {
-			if !entityAllowedFields[key] {
-				writeJSON(w, http.StatusBadRequest, map[string]string{
-					"error": "unknown_field", "field": key, "path": document.path,
-				})
-				return
-			}
+		if !entityFieldRefusal(w, request, document.path) {
+			return
+		}
+		if !entityEnumValidation(ctx, w, request, document.path) {
+			return
 		}
 		if !applyEntityGuards(w, request, document, deps.clock.Now().Time()) {
 			return
@@ -149,9 +148,56 @@ func handlePatchEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
 	}
 }
 
+// entityFieldRefusal refuses a key outside the goal/topic allowlist, and answers
+// the approval record with the actionable approval-is-a-verb code (not a bare
+// unknown_field), matching the task PATCH path.
+func entityFieldRefusal(w http.ResponseWriter, request map[string]any, path string) bool {
+	for key := range request {
+		if key == "approved_by" || key == "approved_at" {
+			writeRefusalError(w, rules.RefuseApprovalRecordWrite(), path)
+			return false
+		}
+		if !entityAllowedFields[key] {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "unknown_field", "field": key, "path": path,
+			})
+			return false
+		}
+	}
+	return true
+}
+
+// entityEnumValidation refuses a status or phase outside the enum, so a bogus
+// value cannot write a page the index then excludes (a goal with an unknown
+// status vanishes from every list and cannot be cleared).
+func entityEnumValidation(
+	ctx context.Context,
+	w http.ResponseWriter,
+	request map[string]any,
+	path string,
+) bool {
+	if raw, present := request["status"]; present {
+		value, _ := raw.(string)
+		if value != "" && domain.GoalStatus(value).Validate(ctx) != nil {
+			writeRefusalError(w, rules.UnknownStatus(value), path)
+			return false
+		}
+	}
+	if raw, present := request["phase"]; present {
+		value, _ := raw.(string)
+		if value != "" {
+			if _, ok := domain.NormalizeTaskPhase(value); !ok {
+				writeRefusalError(w, rules.UnknownPhase(value), path)
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // handleApproveEntity serves POST /api/v1/{goals,topics}/{id}/approve: it records
-// the approval and moves the page into planning. Approval is a verb, never a
-// field write.
+// the approval and moves the page into planning, through the same guards the task
+// approve endpoint uses (blank approver, non-todo phase, existing record).
 func handleApproveEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -163,11 +209,19 @@ func handleApproveEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if request.ApprovedBy == "" {
-			writeRefusalError(w, rules.RefuseApprovalRecordWrite(), document.path)
+		now := deps.clock.Now().Time()
+		phase := domain.TaskPhase("")
+		if raw, ok := document.frontmatter["phase"].(string); ok {
+			if normalized, ok := domain.NormalizeTaskPhase(raw); ok {
+				phase = normalized
+			}
+		}
+		hasRecord := document.frontmatter["approved_by"] != nil ||
+			document.frontmatter["approved_at"] != nil
+		if err := rules.ValidateApprove(request.ApprovedBy, phase, hasRecord, now); err != nil {
+			writeRefusalError(w, err, document.path)
 			return
 		}
-		now := deps.clock.Now().Time()
 		document.set("approved_by", request.ApprovedBy)
 		document.set("approved_at", now)
 		document.set("phase", "planning")
@@ -203,9 +257,9 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 	}
 }
 
-// applyEntityGuards runs the goal/topic guard set: flag provenance, session
-// immutability and defer. It mirrors the task guards minus the task-only complete
-// gate and the phase graph.
+// applyEntityGuards runs the goal/topic guard set: session immutability, the
+// defer rule (including hold+defer resolved across request and file), and flag
+// provenance. It mirrors the task guards minus the task-only complete gate.
 func applyEntityGuards(
 	w http.ResponseWriter,
 	request map[string]any,
@@ -220,15 +274,33 @@ func applyEntityGuards(
 			return false
 		}
 	}
-	if raw, present := request["defer_date"]; present {
-		value, _ := raw.(string)
+	// Resolve the effective defer_date and status from the request or the file,
+	// so hold+defer is refused whichever side carries each key.
+	rawDefer, deferPresent := request["defer_date"]
+	rawStatus, statusPresent := request["status"]
+	hasDefer := false
+	if deferPresent {
+		value, _ := rawDefer.(string)
 		if value != "" {
 			date, ok := parseDate(value)
 			if !ok || date.Before(now.Truncate(24*time.Hour)) {
 				writeRefusalError(w, rules.RefuseDeferDate(value), doc.path)
 				return false
 			}
+			hasDefer = true
 		}
+	} else if existing, ok := doc.frontmatter["defer_date"].(string); ok && existing != "" {
+		hasDefer = true
+	}
+	status := ""
+	if statusPresent {
+		status, _ = rawStatus.(string)
+	} else {
+		status, _ = doc.frontmatter["status"].(string)
+	}
+	if status == string(domain.TaskStatusHold) && hasDefer {
+		writeRefusalError(w, rules.RefuseHoldWithDeferDate(), doc.path)
+		return false
 	}
 	if _, present := request["flag"]; present {
 		doc.set("flag_set_by", "operator")

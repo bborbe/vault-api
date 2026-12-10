@@ -25,14 +25,16 @@ import (
 
 const goalIdentifier = "22222222-2222-2222-2222-222222222222"
 
-// Goal write-route tests: PATCH allowlist + guards, approve, DELETE field.
-var _ = Describe("Goal write routes", func() {
+// Goal/topic write-route tests: PATCH allowlist + enum validation + guards,
+// approve (with the task approve guards), DELETE field.
+var _ = Describe("Entity write routes", func() {
 	const secret = "test-secret"
 
 	var (
 		ctx       context.Context
 		vaultPath string
 		goalsDir  string
+		topicsDir string
 		index     *vaultapi.Index
 		writer    *fakeWriter
 		router    http.Handler
@@ -41,12 +43,13 @@ var _ = Describe("Goal write routes", func() {
 	BeforeEach(func() {
 		ctx = context.Background()
 		var err error
-		vaultPath, err = os.MkdirTemp("", "vault-api-goal")
+		vaultPath, err = os.MkdirTemp("", "vault-api-entity")
 		Expect(err).To(BeNil())
 		goalsDir = filepath.Join(vaultPath, "24 Goals")
+		topicsDir = filepath.Join(vaultPath, "23 Topics")
 		Expect(os.MkdirAll(goalsDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(topicsDir, 0o700)).To(Succeed())
 		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o700)).To(Succeed())
-		Expect(os.MkdirAll(filepath.Join(vaultPath, "23 Topics"), 0o700)).To(Succeed())
 
 		index = vaultapi.NewIndex(vaultapi.Config{
 			VaultPath: vaultPath, VaultName: "test",
@@ -78,6 +81,12 @@ var _ = Describe("Goal write routes", func() {
 		Expect(index.Build(ctx, store())).To(Succeed())
 	}
 
+	seedTopic := func(frontmatter string) {
+		content := "---\n" + frontmatter + "---\n\nBody\n"
+		Expect(os.WriteFile(filepath.Join(topicsDir, "Topic.md"), []byte(content), 0o600)).To(Succeed())
+		Expect(index.Build(ctx, store())).To(Succeed())
+	}
+
 	call := func(method, path, body string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(method, path, bytes.NewBufferString(body))
 		request.Header.Set("X-Gateway-Secret", secret)
@@ -94,6 +103,7 @@ var _ = Describe("Goal write routes", func() {
 	}
 
 	goalPath := "/api/v1/goals/" + goalIdentifier
+	topicPath := "/api/v1/topics/topic"
 
 	It("patches a goal status", func() {
 		seedGoal("status: next\n")
@@ -101,6 +111,13 @@ var _ = Describe("Goal write routes", func() {
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 		Expect(writer.calls[0].content).To(ContainSubstring("status: in_progress"))
+	})
+
+	It("patches a topic status", func() {
+		seedTopic("status: next\n")
+		recorder := call(http.MethodPatch, topicPath, `{"status":"in_progress"}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
 	})
 
 	It("refuses a non-allowlisted goal field", func() {
@@ -119,12 +136,35 @@ var _ = Describe("Goal write routes", func() {
 		Expect(writer.calls).To(BeEmpty())
 	})
 
+	It("refuses an unknown goal status", func() {
+		seedGoal("status: next\n")
+		recorder := call(http.MethodPatch, goalPath, `{"status":"bogus"}`)
+		Expect(recorder.Code).To(Equal(http.StatusUnprocessableEntity))
+		Expect(decode(recorder)["error"]).To(Equal("unknown_status"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses hold when the goal carries a defer date", func() {
+		seedGoal("status: next\ndefer_date: \"2030-01-01\"\n")
+		recorder := call(http.MethodPatch, goalPath, `{"status":"hold"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("hold_with_defer_date"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
 	It("refuses a session overwrite on a goal", func() {
 		seedGoal("status: next\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n")
-		recorder := call(http.MethodPatch, goalPath, `{"claude_session_id":"22222222-2222-2222-2222-222222222222"}`)
+		recorder := call(http.MethodPatch, goalPath, `{"claude_session_id":"33333333-3333-3333-3333-333333333333"}`)
 		Expect(recorder.Code).To(Equal(http.StatusConflict))
 		Expect(decode(recorder)["error"]).To(Equal("session_uuid_immutable"))
 		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses a bare session clear on a goal", func() {
+		seedGoal("status: next\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n")
+		recorder := call(http.MethodDelete, goalPath+"/fields/claude_session_id", "")
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("session_reset_required"))
 	})
 
 	It("clears a goal session with reset", func() {
@@ -140,5 +180,21 @@ var _ = Describe("Goal write routes", func() {
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 		Expect(writer.calls[0].content).To(ContainSubstring("phase: planning"))
+	})
+
+	It("refuses a whitespace approver", func() {
+		seedGoal("status: next\nphase: todo\n")
+		recorder := call(http.MethodPost, goalPath+"/approve", `{"approved_by":"   "}`)
+		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
+		Expect(decode(recorder)["error"]).To(Equal("blank_approver"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("refuses approving a goal not in the inbox", func() {
+		seedGoal("status: in_progress\nphase: execution\n")
+		recorder := call(http.MethodPost, goalPath+"/approve", `{"approved_by":"operator"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("not_approvable"))
+		Expect(writer.calls).To(BeEmpty())
 	})
 })
