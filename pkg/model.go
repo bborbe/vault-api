@@ -127,6 +127,25 @@ type TaskItem struct {
 	// every page whose phase normalised, so a reader can tell "no phase" from "a
 	// phase this index could not normalise".
 	PhaseRaw string `json:"phase_raw,omitempty"`
+	// Cwd is the page's `cwd:` — the directory a session for this row opens in.
+	// It is served because the fleet tick must spawn a session in the row's own
+	// directory, and without a typed field the only way to read the value is the
+	// record endpoint's untyped `frontmatter` map, which is the coupling
+	// vault-api exists to remove.
+	Cwd *string `json:"cwd,omitempty"`
+	// ManagedBy is the page's `managed_by:` — who holds the row. Served on the
+	// same terms as Cwd, and for the same reason: a consumer that has to fall
+	// back to the untyped map keeps a second definition of the page.
+	ManagedBy *string `json:"managed_by,omitempty"`
+	// Launcher is the page's `launcher:` — the launcher family the row opens
+	// under. Served on the same terms as Cwd.
+	Launcher *string `json:"launcher,omitempty"`
+	// MetricsSessions is the `session_id` of every entry in the page's
+	// `metrics_sessions` list, in page order, always non-nil so a page recording
+	// none serialises as [] rather than null. A row can record several sessions,
+	// and a consumer resolving "which sessions worked this row" otherwise has to
+	// parse the page's frontmatter itself.
+	MetricsSessions []string `json:"metrics_sessions"`
 }
 
 // IsTerminalStatus reports whether a task status ends the task's life. The vault
