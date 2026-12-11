@@ -85,7 +85,7 @@ type application struct {
 	SentryDSN   string `required:"false" arg:"sentry-dsn"   env:"SENTRY_DSN"   usage:"Sentry DSN"   display:"length"`
 	SentryProxy string `required:"false" arg:"sentry-proxy" env:"SENTRY_PROXY" usage:"Sentry Proxy"`
 
-	Listen    string `required:"false" arg:"listen"                 env:"LISTEN"                 usage:"HTTP listen address"                                                                                                                                                     default:":9090"`
+	Listen    string `required:"false" arg:"listen"                 env:"LISTEN"                 usage:"HTTP listen address"                                                                                                                                                                                                           default:":9090"`
 	VaultPath string `required:"true"  arg:"vault-path"             env:"VAULT_PATH"             usage:"path to the vault git working tree"`
 	VaultName string `required:"true"  arg:"vault-name"             env:"VAULT_NAME"             usage:"vault name reported in responses"`
 	// EventVaultName is the vault slug stamped on task change events as
@@ -94,33 +94,40 @@ type application struct {
 	// its own, and the agent-task-controller stamps its VAULT_NAME into the same
 	// field. Empty falls back to VaultName, which is correct only where the
 	// display name and the routing slug coincide.
-	EventVaultName  string           `required:"false" arg:"event-vault-name"       env:"EVENT_VAULT_NAME"       usage:"vault slug stamped on task change events; must equal the controller's VAULT_NAME and the executor's TASK_VAULT. Empty = vault-name."`
-	InstanceStage   string           `required:"false" arg:"instance-stage"         env:"INSTANCE_STAGE"         usage:"stage of this vault-api instance, reported as the instance_stage metric label (dev, prod). Distinct from the per-task stage label."                                      default:""`
-	TasksDir        string           `required:"false" arg:"tasks-dir"              env:"TASKS_DIR"              usage:"task directory inside the vault"                                                                                                                                         default:"25 Tasks"`
-	GoalsDir        string           `required:"false" arg:"goals-dir"              env:"GOALS_DIR"              usage:"goal directory inside the vault"                                                                                                                                         default:"24 Goals"`
-	TopicsDir       string           `required:"false" arg:"topics-dir"             env:"TOPICS_DIR"             usage:"topic directory inside the vault"                                                                                                                                        default:"23 Topics"`
-	GatewaySecret   string           `required:"false" arg:"gateway-secret"         env:"GATEWAY_SECRET"         usage:"Secret required in X-Gateway-Secret on inbound /api/v1/* requests. Empty = the inbound gate is open. The outbound git-rest credential is GIT_REST_SECRET, which falls back to this value." display:"length"`
-	GitRestSecret   string           `required:"false" arg:"git-rest-secret"        env:"GIT_REST_SECRET"        usage:"Secret sent to git-rest in X-Gateway-Secret. Empty falls back to GATEWAY_SECRET, so a deployment that sets only the legacy variable is unchanged. Separate from GATEWAY_SECRET so writes can be enabled without gating reads." display:"length"`
-	GitRestURL      string           `required:"false" arg:"git-rest-url"           env:"GIT_REST_URL"           usage:"base URL of the vault's git-rest service; the write endpoints post whole files here"                                                                                     default:"http://vault-obsidian-personal:9090"`
-	RefreshInterval libtime.Duration `required:"false" arg:"refresh-interval"       env:"REFRESH_INTERVAL"       usage:"how often to check the working tree for a new HEAD"                                                                                                                      default:"30s"`
+	EventVaultName string `required:"false" arg:"event-vault-name"       env:"EVENT_VAULT_NAME"       usage:"vault slug stamped on task change events; must equal the controller's VAULT_NAME and the executor's TASK_VAULT. Empty = vault-name."`
+	InstanceStage  string `required:"false" arg:"instance-stage"         env:"INSTANCE_STAGE"         usage:"stage of this vault-api instance, reported as the instance_stage metric label (dev, prod). Distinct from the per-task stage label."                                                                                            default:""`
+	TasksDir       string `required:"false" arg:"tasks-dir"              env:"TASKS_DIR"              usage:"task directory inside the vault"                                                                                                                                                                                               default:"25 Tasks"`
+	GoalsDir       string `required:"false" arg:"goals-dir"              env:"GOALS_DIR"              usage:"goal directory inside the vault"                                                                                                                                                                                               default:"24 Goals"`
+	TopicsDir      string `required:"false" arg:"topics-dir"             env:"TOPICS_DIR"             usage:"topic directory inside the vault"                                                                                                                                                                                              default:"23 Topics"`
+	GatewaySecret  string `required:"false" arg:"gateway-secret"         env:"GATEWAY_SECRET"         usage:"Secret required in X-Gateway-Secret on inbound /api/v1/* requests. Empty = the inbound gate is open. The outbound git-rest credential is GIT_REST_SECRET, which falls back to this value."                                                                                   display:"length"`
+	GitRestSecret  string `required:"false" arg:"git-rest-secret"        env:"GIT_REST_SECRET"        usage:"Secret sent to git-rest in X-Gateway-Secret. Empty falls back to GATEWAY_SECRET, so a deployment that sets only the legacy variable is unchanged. Separate from GATEWAY_SECRET so writes can be enabled without gating reads."                                               display:"length"`
+	// LocalWrite lands every file write straight in VAULT_PATH instead of posting
+	// it to git-rest. It is for a laptop instance, whose vault is a checkout that
+	// git-ai-sync commits and pushes on its own: routing those writes through a
+	// remote git-rest sends them out and back through GitHub before they reach the
+	// local file, and makes every write depend on a remote credential. When set,
+	// GIT_REST_URL is not used for file writes.
+	LocalWrite      bool             `required:"false" arg:"local-write"            env:"LOCAL_WRITE"            usage:"write files directly into VAULT_PATH instead of through git-rest (laptop mode; git-ai-sync commits them)"                                                                                                                      default:"false"`
+	GitRestURL      string           `required:"false" arg:"git-rest-url"           env:"GIT_REST_URL"           usage:"base URL of the vault's git-rest service; the write endpoints post whole files here"                                                                                                                                           default:"http://vault-obsidian-personal:9090"`
+	RefreshInterval libtime.Duration `required:"false" arg:"refresh-interval"       env:"REFRESH_INTERVAL"       usage:"how often to check the working tree for a new HEAD"                                                                                                                                                                            default:"30s"`
 	// AttachedPollInterval is how often each attached (multi-vault) index is
 	// diffed against the page files on disk. A change is applied incrementally and
 	// published as a row change, so this is the attached vault's freshness bound,
 	// not a full-rebuild cadence: the rebuild runs at attachedFullRebuildInterval.
 	// 1s keeps a change well inside the board's 5s target without a filesystem
 	// watch, whose per-file descriptors a 31k-page vault cannot afford.
-	AttachedPollInterval libtime.Duration `required:"false" arg:"attached-poll-interval" env:"ATTACHED_POLL_INTERVAL" usage:"how often an attached vault's pages are diffed and its changed pages applied (incremental); 0 = 1s"                                                                      default:"1s"`
+	AttachedPollInterval libtime.Duration `required:"false" arg:"attached-poll-interval" env:"ATTACHED_POLL_INTERVAL" usage:"how often an attached vault's pages are diffed and its changed pages applied (incremental); 0 = 1s"                                                                                                                            default:"1s"`
 	// Watch drives the index from a filesystem watch instead of the git-HEAD
 	// check. It is the local-mode switch: on a laptop nothing commits on every
 	// edit, so a HEAD-gated refresh would lag edits by git-ai-sync's interval. In
 	// this mode a file write is indexed within a second, with no commit.
-	Watch bool `required:"false" arg:"watch"                  env:"WATCH"                  usage:"drive the index from a filesystem watch instead of a git-HEAD check (local mode)"                                                                                        default:"false"`
+	Watch bool `required:"false" arg:"watch"                  env:"WATCH"                  usage:"drive the index from a filesystem watch instead of a git-HEAD check (local mode)"                                                                                                                                              default:"false"`
 	// StaleAfter bounds both freshness signals /readiness reports on: the index's
 	// own verification and the working tree's last fetch from its remote. It is
 	// ten times the 30s refresh interval, so it tolerates ten missed ticks before
 	// the pod stops reporting ready. Zero disables the rule, which is what a local
 	// run against a tree nothing fetches wants.
-	StaleAfter libtime.Duration `required:"false" arg:"stale-after"            env:"STALE_AFTER"            usage:"how long the index or the tree may go unrefreshed before /readiness answers 503. 0 disables."                                                                            default:"5m"`
+	StaleAfter libtime.Duration `required:"false" arg:"stale-after"            env:"STALE_AFTER"            usage:"how long the index or the tree may go unrefreshed before /readiness answers 503. 0 disables."                                                                                                                                  default:"5m"`
 	// KafkaBrokers enables the change-event producer. Empty disables it, which is
 	// what a local run wants: without a producer the service still serves reads and
 	// writes, it just publishes nothing.
@@ -140,7 +147,7 @@ type application struct {
 	// those vaults: lookups by id, writes and change events stay with
 	// VaultPath/VaultName, the primary. Off by default, so every cluster
 	// deployment keeps serving exactly its one vault.
-	MultiVault bool `required:"false" arg:"multi-vault"            env:"MULTI_VAULT"            usage:"also serve every other vault in vault-cli's config on the list endpoints (read-only); off = single-vault, the cluster mode"                                              default:"false"`
+	MultiVault bool `required:"false" arg:"multi-vault"            env:"MULTI_VAULT"            usage:"also serve every other vault in vault-cli's config on the list endpoints (read-only); off = single-vault, the cluster mode"                                                                                                    default:"false"`
 	// VaultCLIConfig points at a vault-cli config.yaml other than the default.
 	// It exists so a test or a probe can name a broken vault without touching the
 	// live config, which vault-cli, vault-ui and both wrappers also read.
@@ -428,6 +435,26 @@ func (a *application) gitRestSecret() string {
 	return a.GatewaySecret
 }
 
+// fileWriter returns the writer every file write lands through: the vault's
+// working tree itself in local-write mode, git-rest otherwise.
+func (a *application) fileWriter() vaultapi.FileWriter {
+	if a.LocalWrite {
+		// Say it once, at boot: a set GIT_REST_URL reads as "this instance writes
+		// through git-rest", and it is exactly what a half-finished switch to local
+		// mode leaves behind. Silence here would make the two modes indistinguishable
+		// from the configuration alone.
+		if a.GitRestURL != "" {
+			glog.Warningf(
+				"local-write is on: GIT_REST_URL=%q is ignored for file writes, which land in %q",
+				a.GitRestURL,
+				a.VaultPath,
+			)
+		}
+		return vaultapi.NewLocalFileWriter(a.VaultPath)
+	}
+	return gitrest.NewClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient)
+}
+
 // inboundSecret is the secret the inbound gate requires. It is GATEWAY_SECRET
 // alone: GIT_REST_SECRET is the outbound credential and must never widen or
 // narrow the gate, so each role reads its own field at its own call site.
@@ -521,7 +548,7 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	// interval, because a forgotten call site looks exactly like a path that never
 	// needed one.
 	writer := vaultapi.NewIndexingWriter(
-		gitrest.NewClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient),
+		a.fileWriter(),
 		index,
 		libtime.NewCurrentDateTime(),
 	)

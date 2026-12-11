@@ -7,8 +7,11 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	libtime "github.com/bborbe/time"
@@ -69,6 +72,51 @@ var _ = Describe("gitRestSecret", func() {
 		app := &application{}
 
 		Expect(app.gitRestSecret()).To(Equal(""))
+	})
+})
+
+var _ = Describe("fileWriter", func() {
+	// A stub git-rest that counts every request it receives. Local-write mode must
+	// never reach it, even with GIT_REST_URL pointing at it: the laptop instance's
+	// writes land in the working tree and nowhere else.
+	var (
+		requests  atomic.Int64
+		stub      *httptest.Server
+		vaultPath string
+	)
+
+	BeforeEach(func() {
+		requests.Store(0)
+		stub = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		vaultPath = GinkgoT().TempDir()
+	})
+
+	AfterEach(func() {
+		stub.Close()
+	})
+
+	It("writes into the vault and never calls git-rest in local-write mode", func() {
+		app := &application{LocalWrite: true, VaultPath: vaultPath, GitRestURL: stub.URL}
+
+		Expect(app.fileWriter().WriteFile(context.Background(), "25 Tasks/A.md", []byte("x"))).
+			To(Succeed())
+
+		Expect(requests.Load()).To(BeZero())
+		Expect(os.ReadFile(filepath.Join(vaultPath, "25 Tasks", "A.md"))).To(Equal([]byte("x")))
+	})
+
+	It("posts to git-rest and leaves the vault untouched by default", func() {
+		app := &application{VaultPath: vaultPath, GitRestURL: stub.URL}
+
+		Expect(app.fileWriter().WriteFile(context.Background(), "25 Tasks/A.md", []byte("x"))).
+			To(Succeed())
+
+		Expect(requests.Load()).To(Equal(int64(1)))
+		_, err := os.Stat(filepath.Join(vaultPath, "25 Tasks", "A.md"))
+		Expect(os.IsNotExist(err)).To(BeTrue())
 	})
 })
 

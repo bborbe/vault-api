@@ -131,13 +131,13 @@ func flagTruthy(value any) bool {
 // clearKeyAndFlagProvenance removes key, and with `flag` also its provenance.
 // One clear is one act: vault-cli's ClearField("flag") already keeps this
 // contract on disk, and the API is the single writer, so it must keep it too.
-// clear is each document type's own removal verb (both record a frontmatter key
+// clearFn is each document type's own removal verb (both record a frontmatter key
 // removal the same way), passed in so the task and goal/topic handlers share one
 // implementation without an interface of their own.
-func clearKeyAndFlagProvenance(clear func(key string), key string) {
-	clear(key)
+func clearKeyAndFlagProvenance(clearFn func(key string), key string) {
+	clearFn(key)
 	if key == "flag" {
-		clear("flag_set_by")
-		clear("flag_set_at")
+		clearFn("flag_set_by")
+		clearFn("flag_set_at")
 	}
 }
