@@ -820,6 +820,46 @@ var _ = Describe("Readiness", func() {
 		Expect(readiness.TreeAgeSeconds).To(BeNil())
 	})
 
+	It("reports the index as lagging once the repository moves past the built head", func() {
+		// A real repository on disk: ResolveHead shells out to git, and the lag is
+		// defined against what git reports, so a fixture without one cannot express it.
+		initGitRepo(vaultPath)
+		writeFile(filepath.Join(vaultPath, "25 Tasks"), "Alpha", taskFrontmatter(
+			"status: in_progress",
+			"phase: execution",
+			"task_identifier: 11111111-1111-1111-1111-111111111111",
+		))
+		commitAll(vaultPath, "seed")
+
+		index := newIndex(0)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// Nothing has moved yet: the index is level with the repository.
+		level := index.Readiness()
+		Expect(level.RepoHead).NotTo(BeEmpty())
+		Expect(level.RepoHead).To(Equal(level.Head))
+		Expect(level.IndexLagging).To(BeFalse())
+
+		// A commit the index has not read. This is the state that made a landed
+		// write look like a lost one: the value is in git and the index still serves
+		// the old row.
+		writeFile(filepath.Join(vaultPath, "25 Tasks"), "Beta", taskFrontmatter(
+			"status: next",
+			"phase: todo",
+			"task_identifier: 22222222-2222-2222-2222-222222222222",
+		))
+		commitAll(vaultPath, "second")
+
+		lagging := index.Readiness()
+		Expect(lagging.IndexLagging).To(BeTrue())
+		Expect(lagging.RepoHead).NotTo(Equal(lagging.Head))
+		Expect(lagging.RepoHead).NotTo(BeEmpty())
+		// Ready stays true on purpose: a lagging index still serves reads, and
+		// flipping it would report the pod down on every ordinary rebuild window.
+		// The caller is told by IndexLagging, not by a red light.
+		Expect(lagging.IndexAgeSeconds).To(BeNumerically("<=", 1))
+	})
+
 	It("is not ready after a failed rebuild, and recovers on the next good one", func() {
 		writeFile(filepath.Join(vaultPath, "25 Tasks"), "Alpha", taskFrontmatter(
 			"status: in_progress",
@@ -903,6 +943,25 @@ func taskFrontmatter(lines ...string) string {
 
 func writeFile(dir, name, content string) {
 	Expect(os.WriteFile(filepath.Join(dir, name+".md"), []byte(content), 0o600)).To(Succeed())
+}
+
+// initGitRepo makes vaultPath a real repository so ResolveHead can read a head.
+func initGitRepo(vaultPath string) {
+	runGit(vaultPath, "init", "-q")
+	runGit(vaultPath, "config", "user.email", "test@local")
+	runGit(vaultPath, "config", "user.name", "test")
+}
+
+// commitAll stages everything and commits, giving the repository a new head.
+func commitAll(vaultPath, message string) {
+	runGit(vaultPath, "add", "-A")
+	runGit(vaultPath, "commit", "-qm", message)
+}
+
+func runGit(vaultPath string, args ...string) {
+	cmd := exec.Command("git", append([]string{"-C", vaultPath}, args...)...)
+	out, err := cmd.CombinedOutput()
+	Expect(err).To(BeNil(), "git %v: %s", args, string(out))
 }
 
 // writeFetchHead gives the test vault a fetch heartbeat at the given time, which

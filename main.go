@@ -487,7 +487,16 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	feed := vaultapi.NewFeedWithBaseline(factory, publisher.IsPermanent, initialBaseline)
 	defer feed.Close()
 
-	writer := gitrest.NewClient(a.GitRestURL, a.GatewaySecret, http.DefaultClient)
+	// Wrapped so every file this service lands is applied to the index in the same
+	// call. The alternative — an upsert added to each write handler — is what left
+	// every path but create and reopen serving stale rows for up to one rebuild
+	// interval, because a forgotten call site looks exactly like a path that never
+	// needed one.
+	writer := vaultapi.NewIndexingWriter(
+		gitrest.NewClient(a.GitRestURL, a.GatewaySecret, http.DefaultClient),
+		index,
+		libtime.NewCurrentDateTime(),
+	)
 	// The ref client talks to the same git-rest instance on a different route.
 	// It is separate from the writer because a claim write has a third outcome —
 	// it lost the compare-and-swap — that a file write cannot report.

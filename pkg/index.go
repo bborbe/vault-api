@@ -1667,7 +1667,6 @@ func (i *Index) GetTopic(id string) (TopicItem, bool) {
 // can fail on a live tree, and a tree can freeze under a perfectly healthy loop.
 func (i *Index) Readiness() Readiness {
 	i.mu.RLock()
-	defer i.mu.RUnlock()
 	indexAge := ageSeconds(i.verifiedAt)
 	readiness := Readiness{
 		Ready:           i.built && i.fresh(indexAge),
@@ -1681,6 +1680,16 @@ func (i *Index) Readiness() Readiness {
 		readiness.Ready = readiness.Ready && i.fresh(treeAge)
 	}
 	readiness.UnavailableVaults = i.unavailableAttached()
+	i.mu.RUnlock()
+
+	// Resolved after the lock is released on purpose: this shells out to git, and
+	// holding the index read lock across a subprocess would stall every concurrent
+	// read for the duration of the call. The head is re-read under the lock above,
+	// so a rebuild landing in between can only make the reported lag conservative.
+	readiness.RepoHead = ResolveHead(i.cfg.VaultPath)
+	readiness.IndexLagging = readiness.RepoHead != "" &&
+		readiness.Head != "" &&
+		readiness.RepoHead != readiness.Head
 	return readiness
 }
 
