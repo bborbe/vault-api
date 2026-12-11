@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **serve a `running` presence bit on the goal and topic projections.** `GoalItem` and `TopicItem` now carry `running_set`, true when the page declares a `running` key at all. `running` alone could not answer the question a consumer actually asks: an explicit `running: false` — a deliberate stand-down — and a page with no `running` key both decoded to `false`, so claude-supervisor had to keep a kind-scoped `.stopped` marker fallback for goals and topics after it deleted the marker reads for tasks. Presence is read as `page.Get("running") != nil`, not `GetBool`, which collapses the two cases; it is populated in the shared `goalItem`/`topicItem` builders so `UpsertGoal`/`UpsertTopic` and a full `Build` agree, and it flows through `/api/v1/goals`, `/api/v1/goals/{id}` and `/api/v1/topics` because those routes serve the projection itself. Additive: existing consumers that read `running` are unaffected. Tests: `running_presence_test.go`. Task: c6df37ef-1cd5-4861-9dba-706c9219d82a
+
 ## v0.57.0
 
 - feat: **listen from the first second and answer `starting` while the first index builds.** The HTTP server used to start only after the initial index build (~2–3 min on a large vault), so every restart refused connections and callers read vault-api as down. A boot gate now serves from process start: `/healthz` answers `200`, and `/readiness` plus every other path answer `503 {"status":"starting"}` with `Retry-After: 5` until the build finishes and the real router is installed. Tests: `boot_gate_test.go`. Task: 0c7ad531-c67a-4003-bf28-f56b11ca70d1

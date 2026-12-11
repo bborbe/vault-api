@@ -159,6 +159,12 @@ type GoalItem struct {
 	// this page". Served on the same terms as Flag so the tick can select goal rows
 	// carrying it without reading each page.
 	Running bool `json:"running"`
+	// RunningSet reports whether the page carries a `running` key at all, so a
+	// consumer can tell an explicit `running: false` — a deliberate stand-down —
+	// from an absent field, which means the page was never cut over. Without it
+	// the two collapse into the same `running: false` and a stopped goal cannot be
+	// distinguished from a fresh one. Served on the same terms as Running.
+	RunningSet bool `json:"running_set"`
 	// SessionID is the page's recorded `claude_session_id`, empty when none. A
 	// consumer resolving a subject's live manager needs the recorded session, and
 	// this is the only field that carries it.
@@ -224,12 +230,16 @@ type TopicItem struct {
 	// same reason: a topic can be flagged, and its manager's recorded session is
 	// what a consumer resolves a subject's liveness from. The enrichment fields
 	// are documented on GoalItem and apply identically here.
-	Flag      bool   `json:"flag"`
-	Running   bool   `json:"running"`
-	SessionID string `json:"claude_session_id"`
-	Role      string `json:"role"`
-	Mode      string `json:"mode"`
-	DeferDate string `json:"defer_date,omitempty"`
+	Flag bool `json:"flag"`
+	// Running and RunningSet carry the same two fields GoalItem documents, for the
+	// same reason: a topic is held on an explicit `running: false`, and presence is
+	// what tells that apart from a page with no `running` key at all.
+	Running    bool   `json:"running"`
+	RunningSet bool   `json:"running_set"`
+	SessionID  string `json:"claude_session_id"`
+	Role       string `json:"role"`
+	Mode       string `json:"mode"`
+	DeferDate  string `json:"defer_date,omitempty"`
 	// Completed is the topic's `completed:` value, on the same terms as
 	// GoalItem.Completed.
 	Completed string   `json:"completed,omitempty"`
