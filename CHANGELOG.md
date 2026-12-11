@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.60.5
 
 - fix: **the deployed refresh runs on every tick, not only when HEAD moved.** `main.go` `rebuildOrVerify` returned early while `index.Head() == current`, so the periodic tick applied the changed set only once a commit had landed — leaving the index one commit behind a writer that edits the working tree long before committing it, and making the deployed path behave differently from `--watch`, whose refresh deliberately carries no such gate. The diff now runs every tick; it costs one `git diff` (tens of milliseconds on a 15k-page vault), which is the whole point of the changed set: replacing a full archive export with a comparison. The early return also carried `PendingRefresh()`, which existed only because an unmoved HEAD would never drain the failed-page set — running unconditionally drains it without a separate signal. Tests: `main_refresh_internal_test.go`. Task: 61c7fc97-8741-4698-b374-c0e460fe18fc
 
