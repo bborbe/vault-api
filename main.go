@@ -99,7 +99,8 @@ type application struct {
 	TasksDir        string           `required:"false" arg:"tasks-dir"              env:"TASKS_DIR"              usage:"task directory inside the vault"                                                                                                                                         default:"25 Tasks"`
 	GoalsDir        string           `required:"false" arg:"goals-dir"              env:"GOALS_DIR"              usage:"goal directory inside the vault"                                                                                                                                         default:"24 Goals"`
 	TopicsDir       string           `required:"false" arg:"topics-dir"             env:"TOPICS_DIR"             usage:"topic directory inside the vault"                                                                                                                                        default:"23 Topics"`
-	GatewaySecret   string           `required:"false" arg:"gateway-secret"         env:"GATEWAY_SECRET"         usage:"Shared secret required in X-Gateway-Secret for /api/v1/* requests. Empty = no auth."                                                                                                                                   display:"length"`
+	GatewaySecret   string           `required:"false" arg:"gateway-secret"         env:"GATEWAY_SECRET"         usage:"Secret required in X-Gateway-Secret on inbound /api/v1/* requests. Empty = the inbound gate is open. The outbound git-rest credential is GIT_REST_SECRET, which falls back to this value." display:"length"`
+	GitRestSecret   string           `required:"false" arg:"git-rest-secret"        env:"GIT_REST_SECRET"        usage:"Secret sent to git-rest in X-Gateway-Secret. Empty falls back to GATEWAY_SECRET, so a deployment that sets only the legacy variable is unchanged. Separate from GATEWAY_SECRET so writes can be enabled without gating reads." display:"length"`
 	GitRestURL      string           `required:"false" arg:"git-rest-url"           env:"GIT_REST_URL"           usage:"base URL of the vault's git-rest service; the write endpoints post whole files here"                                                                                     default:"http://vault-obsidian-personal:9090"`
 	RefreshInterval libtime.Duration `required:"false" arg:"refresh-interval"       env:"REFRESH_INTERVAL"       usage:"how often to check the working tree for a new HEAD"                                                                                                                      default:"30s"`
 	// AttachedPollInterval is how often each attached (multi-vault) index is
@@ -414,6 +415,26 @@ func (a *application) eventVaultName() string {
 	return a.VaultName
 }
 
+// gitRestSecret resolves the credential this instance sends to git-rest.
+// GIT_REST_SECRET wins; an empty value falls back to GATEWAY_SECRET so a
+// deployment that sets only the legacy single variable keeps today's behaviour.
+// The two are deliberately separate: one variable could not enable writes
+// (git-rest requires its secret) and leave headerless reads open at the same
+// time, so every attempt to fix one half broke the other.
+func (a *application) gitRestSecret() string {
+	if a.GitRestSecret != "" {
+		return a.GitRestSecret
+	}
+	return a.GatewaySecret
+}
+
+// inboundSecret is the secret the inbound gate requires. It is GATEWAY_SECRET
+// alone: GIT_REST_SECRET is the outbound credential and must never widen or
+// narrow the gate, so each role reads its own field at its own call site.
+func (a *application) inboundSecret() string {
+	return a.GatewaySecret
+}
+
 // Run opens the listener before anything else: the first index build takes
 // minutes on a large vault, and a port that refuses connections for that long
 // reads as "down" to every caller. Until the build finishes the boot gate
@@ -500,17 +521,17 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	// interval, because a forgotten call site looks exactly like a path that never
 	// needed one.
 	writer := vaultapi.NewIndexingWriter(
-		gitrest.NewClient(a.GitRestURL, a.GatewaySecret, http.DefaultClient),
+		gitrest.NewClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient),
 		index,
 		libtime.NewCurrentDateTime(),
 	)
 	// The ref client talks to the same git-rest instance on a different route.
 	// It is separate from the writer because a claim write has a third outcome —
 	// it lost the compare-and-swap — that a file write cannot report.
-	refs := gitrest.NewRefClient(a.GitRestURL, a.GatewaySecret, http.DefaultClient)
+	refs := gitrest.NewRefClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient)
 
 	gate.Open(handler.NewHandler(
-		ctx, index, store, a.GatewaySecret, a.VaultPath, a.TasksDir, a.eventVaultName(), writer,
+		ctx, index, store, a.inboundSecret(), a.VaultPath, a.TasksDir, a.eventVaultName(), writer,
 		libtime.NewCurrentDateTime(), taskPublisher, refs, links, changes,
 	))
 	glog.V(1).Infof("boot gate opened: first index published")
