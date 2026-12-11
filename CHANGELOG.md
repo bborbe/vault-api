@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.59.0
 
 - feat: **serve a `running` presence bit on the goal and topic projections.** `GoalItem` and `TopicItem` now carry `running_set`, true when the page declares a `running` key at all. `running` alone could not answer the question a consumer actually asks: an explicit `running: false` — a deliberate stand-down — and a page with no `running` key both decoded to `false`, so claude-supervisor had to keep a kind-scoped `.stopped` marker fallback for goals and topics after it deleted the marker reads for tasks. Presence is read as `page.Get("running") != nil`, not `GetBool`, which collapses the two cases; it is populated in the shared `goalItem`/`topicItem` builders so `UpsertGoal`/`UpsertTopic` and a full `Build` agree, and it flows through `/api/v1/goals`, `/api/v1/goals/{id}` and `/api/v1/topics` because those routes serve the projection itself. Additive: existing consumers that read `running` are unaffected. Tests: `running_presence_test.go`. Task: c6df37ef-1cd5-4861-9dba-706c9219d82a
 ## v0.58.0
