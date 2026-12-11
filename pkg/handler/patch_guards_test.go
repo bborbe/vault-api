@@ -175,6 +175,9 @@ var _ = Describe("Patch and delete guards", func() {
 		recorder := call(http.MethodDelete, taskPath+"/fields/claude_session_id?reset=true", "")
 		Expect(recorder.Code).To(Equal(http.StatusNoContent))
 		Expect(writer.calls).To(HaveLen(1))
+		// A cleared key is removed, not rewritten to null — `claude_session_id: null`
+		// would leave the key present, which is not the same as having no session.
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("claude_session_id:"))
 	})
 	It("admits claude_session_started on the PATCH path", func() {
 		seed("status: in_progress\nphase: execution\n", taskBody)
@@ -192,6 +195,16 @@ var _ = Describe("Patch and delete guards", func() {
 		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
 		Expect(decode(recorder)["error"]).To(Equal("field_not_clearable"))
 		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("clears the running bit", func() {
+		seed("status: in_progress\nphase: execution\nrunning: true\n", taskBody)
+		recorder := call(http.MethodDelete, taskPath+"/fields/running", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		// The rendered file, not the status code: a 204 that left the key in
+		// place would pass a status-only assertion and change nothing.
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("running:"))
 	})
 
 	It("refuses a null session overwrite", func() {
