@@ -198,7 +198,7 @@ func handleListTasks(
 			return
 		}
 		if fresh {
-			items, warnings, age, err := index.RebuildFreshQuery(r.Context(), store, filter)
+			items, _, age, err := index.RebuildFreshQuery(r.Context(), store, filter)
 			if err != nil {
 				// The error can name internal vault paths, so it is logged here and
 				// never echoed to the client; the body carries only the stable code,
@@ -209,20 +209,24 @@ func handleListTasks(
 				})
 				return
 			}
+			excluded := index.ExcludedTasks(vaultValues(query))
 			writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TaskItem]{
 				Items:           items,
 				Total:           len(items),
-				Warnings:        warnings,
+				Warnings:        len(excluded),
+				Excluded:        excluded,
 				IndexAgeSeconds: age,
 				Vaults:          index.IndexedVaults(),
 			})
 			return
 		}
-		items, warnings, age := index.QueryTasks(filter)
+		items, _, age := index.QueryTasks(filter)
+		excluded := index.ExcludedTasks(vaultValues(query))
 		writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TaskItem]{
 			Items:           items,
 			Total:           len(items),
-			Warnings:        warnings,
+			Warnings:        len(excluded),
+			Excluded:        excluded,
 			IndexAgeSeconds: age,
 			Vaults:          index.IndexedVaults(),
 		})

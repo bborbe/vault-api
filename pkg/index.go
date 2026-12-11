@@ -1437,6 +1437,78 @@ func (i *Index) QueryTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 	return items, warnings, age
 }
 
+// ExcludedTasks names every page this index dropped from the task set, with the
+// reason it was dropped, narrowed to the given vaults. An empty vaults means
+// every vault this index serves — the primary first, then each attached one.
+//
+// It exists because the bare warning count is not attributable. A page carrying
+// an open status whose frontmatter fails to parse is excluded exactly like a
+// completed page with a retired phase, and the API reported both as one integer,
+// so an open task could vanish with nothing naming it. Measured 2026-12-11: an
+// open `next` task was missing from 15,527 served titles behind `warnings: 46`.
+func (i *Index) ExcludedTasks(vaults []string) []ExcludedPage {
+	wanted := make(map[string]struct{}, len(vaults))
+	for _, vault := range vaults {
+		if vault != "" {
+			wanted[vault] = struct{}{}
+		}
+	}
+	include := func(vault string) bool {
+		if len(wanted) == 0 {
+			return true
+		}
+		_, ok := wanted[vault]
+		return ok
+	}
+	var excluded []ExcludedPage
+	i.mu.RLock()
+	if include(i.cfg.VaultName) {
+		excluded = append(excluded, excludedPagesOf(i.cfg.VaultName, i.invalidTasks)...)
+	}
+	i.mu.RUnlock()
+	for _, extra := range i.attachedIndexes() {
+		if !include(extra.cfg.VaultName) {
+			continue
+		}
+		extra.mu.RLock()
+		excluded = append(excluded, excludedPagesOf(extra.cfg.VaultName, extra.invalidTasks)...)
+		extra.mu.RUnlock()
+	}
+	sort.Slice(excluded, func(a, b int) bool {
+		if excluded[a].Vault != excluded[b].Vault {
+			return excluded[a].Vault < excluded[b].Vault
+		}
+		return excluded[a].Name < excluded[b].Name
+	})
+	return excluded
+}
+
+// excludedPagesOf turns one index's invalid map into one row per excluded page.
+// The map holds each page under its name AND its slug, so a reader counting rows
+// must drop the slug duplicate or it reports two pages where the index dropped
+// one. A page whose real name already is its slug is kept: only a key that
+// differs from its own slug can be the duplicate.
+func excludedPagesOf(vault string, invalid map[string]string) []ExcludedPage {
+	keys := make([]string, 0, len(invalid))
+	for key := range invalid {
+		keys = append(keys, key)
+	}
+	slugOwner := make(map[string]string, len(keys))
+	for _, key := range keys {
+		if slug := slugify(key); slug != key {
+			slugOwner[slug] = key
+		}
+	}
+	excluded := make([]ExcludedPage, 0, len(keys))
+	for _, key := range keys {
+		if _, duplicated := slugOwner[key]; duplicated {
+			continue
+		}
+		excluded = append(excluded, ExcludedPage{Vault: vault, Name: key, Reason: invalid[key]})
+	}
+	return excluded
+}
+
 // queryOwnTasks answers the task query from this index alone, without the
 // attached vaults.
 func (i *Index) queryOwnTasks(filter TaskFilter) ([]TaskItem, int, int64) {
