@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.60.2
 
 - fix: **a task page whose `phase:` is not a normalised phase is served instead of dropped.** `taskItem` returned `unknown phase <value>` and `buildTasks` filed the page under `invalid[...]`, so the page was absent from `GET /api/v1/tasks` entirely. Legacy pages carry the **status** value in the phase field, which made the exclusion total rather than occasional — measured on `private-personal` 2026-12-11: every page with `phase: completed` (27), `aborted` (4), `ready` (1) and `backlog` (1) was missing, while the valid-phase control was 99.93% served (2,722 of 2,724 `phase: todo`, 406 of 407 `phase: execution`). Such a page is now served with an empty normalised `phase` and its raw value in the new `TaskItem.PhaseRaw` (`json:"phase_raw,omitempty"`), so a consumer can still tell "no phase" from "a phase the index could not normalise". Additive for existing consumers; the sibling `status` rule is unchanged because no page is currently dropped by it. Tests: `index_test.go`. Task: 4d9a7c31-2e58-4f06-9b1d-8c3a5e0f7b26
 
