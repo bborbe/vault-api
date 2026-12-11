@@ -124,6 +124,21 @@ type Index struct {
 	// have actually been read — never on an abandoned build. Empty means no build
 	// has published yet, which is what forces the startup full build.
 	indexedHead string
+	// refreshSeen is the set of pages the last changed-set refresh applied from the
+	// WORKING TREE. The next refresh diffs it against the new set: a page that is no
+	// longer listed is a ghost — deleted before it was ever committed, or reverted to
+	// the committed content — and neither `git diff <base>` nor `ls-files --others`
+	// will ever name it again, so it is re-read (or removed) once, explicitly.
+	// Guarded by mu, because PendingRefresh reads it from the periodic loop.
+	refreshSeen map[changedPage]struct{}
+	// refreshFailed is how many pages the last refresh could not apply. The base
+	// advances past them anyway, so the retry is what keeps them from being lost;
+	// PendingRefresh exposes the count to the periodic loop, which would otherwise
+	// see an unmoved HEAD and never call the refresh again. The failed pages
+	// themselves need no separate set: they are in refreshSeen, and a page that
+	// dropped out of the diff is re-read as a ghost next tick.
+	// Guarded by mu, because PendingRefresh reads it from the periodic loop.
+	refreshFailed int
 	// generation counts every commit to the index — a Build swap and an UpsertTask
 	// alike. A Build reads the tree outside the lock, so it captures this before
 	// reading and refuses its own swap if a write committed in between; without it
@@ -578,6 +593,17 @@ func (i *Index) Built() bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.built
+}
+
+// PendingRefresh reports whether the last refresh left pages it could not apply.
+// The periodic loop checks it before deciding that an unmoved HEAD means there is
+// nothing to do: a refresh advances the head even when part of its set failed, so
+// a HEAD comparison alone would never call it again and the retry set would never
+// drain.
+func (i *Index) PendingRefresh() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.refreshFailed > 0
 }
 
 // SetScanUnavailable records whether the last page scan of this vault failed

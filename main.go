@@ -695,26 +695,44 @@ func rebuildOrVerify(
 	lastRebuild *time.Time,
 ) {
 	if !index.Built() {
+		// A pod that has not published yet must build: the rate limit guards the
+		// steady state, not the first build.
 		if err := index.Build(ctx, store); err != nil {
 			glog.Warningf("index rebuild failed: %v", err)
 		}
 		*lastRebuild = time.Now()
 		return
 	}
-	if index.Head() != current {
-		// Rate-limit the rebuild. A vault that commits continuously would otherwise
-		// re-read the whole index on every commit: measured on vault-api-openclaw, 31
-		// full rebuilds in 30 minutes at ~15-20s each, holding 336m of a 1000m CPU
-		// limit against 2-3m on quiet siblings. The tree stays behind for at most one
-		// interval, which is the freshness cost this trades for the rebuild rate.
-		if shouldRebuild(*lastRebuild, time.Now()) {
-			if err := index.Build(ctx, store); err != nil {
-				glog.Warningf("index rebuild failed: %v", err)
-			}
-			*lastRebuild = time.Now()
-			return
-		}
+	// An unmoved HEAD means nothing changed — unless the last refresh left pages it
+	// could not apply. It advances the head even then, so a HEAD comparison alone
+	// would return here forever and the retry set would never drain.
+	if index.Head() == current && !index.PendingRefresh() {
+		index.Verify()
+		return
 	}
+	// Apply only the pages that differ from the commit the index content
+	// corresponds to. This is the deployed path — the pods run without --watch —
+	// so a full archive export here was the whole cost this change removes.
+	_, _, refreshErr := index.RefreshChanged(ctx, store)
+	if refreshErr == nil || stderrors.Is(refreshErr, vaultapi.ErrPartialRefresh) {
+		// A partial refresh is not a reason to rebuild: the base advanced and the
+		// failed pages are re-read as ghosts on the next tick.
+		return
+	}
+	// No base has published yet, or the diff itself failed: a full build is the only
+	// way forward, and it stays rate-limited because it reads the whole vault.
+	if shouldRebuild(*lastRebuild, time.Now()) {
+		if err := index.Build(ctx, store); err != nil {
+			glog.Warningf("index rebuild failed: %v", err)
+		}
+		*lastRebuild = time.Now()
+		return
+	}
+	// The rate limit deferred the rebuild. Record the failure and keep the loop's
+	// liveness signal moving: leaving verifiedAt untouched would let it age past
+	// StaleAfter and flip /readiness to 503 over a transient git error, while the
+	// index is still serving.
+	glog.Warningf("changed-set refresh failed: %v", refreshErr)
 	index.Verify()
 }
 
