@@ -6,6 +6,7 @@ package handler
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gorilla/mux"
 
@@ -28,7 +29,7 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if !clearableField(key) {
+		if !clearableField(key, document.frontmatter) {
 			writeJSON(
 				w,
 				http.StatusBadRequest,
@@ -40,7 +41,14 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 			writeRefusalError(w, rules.RefuseSessionResetRequired(), document.item.Path)
 			return
 		}
-		document.clear(key)
+		// Deleting an absent key is a no-op, not a write: the board's unflag
+		// sends flag_set_by/flag_set_at after `flag` already cascaded them away,
+		// and a second commit for a key that is not there would be noise.
+		if _, present := document.frontmatter[key]; !present {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		clearKeyAndFlagProvenance(document.clear, key)
 		if !document.persist(ctx, w, deps) {
 			return
 		}
@@ -48,8 +56,9 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 	}
 }
 
-// clearableField reports whether DELETE may remove this key. Three keys are
-// deletable: the two session fields the cleanup sweep clears, and `running`.
+// clearableField reports whether DELETE may remove this key. Four keys are
+// deletable: the two session fields the cleanup sweep clears, `running`, and
+// `flag`.
 //
 // `running` is the board's liveness bit, not a transition: a row carries it
 // while a session is expected on it, and the board that wrote it must be able to
@@ -57,6 +66,20 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 // keeps a stale `running: true` and is indistinguishable, from the vault file
 // alone, from one that is genuinely live. It needs no ?reset=true marker — the
 // marker protects a live session's identity, and `running` carries none.
+//
+// `flag` is the operator's picked marker and approval signal, and the board that
+// sets it must be able to take it back: unflagging is how a row stops being
+// picked, and without the clear the operator can set a flag from the board but
+// never remove it. Clearing it removes its provenance in the same write (see
+// clearKeyAndFlagProvenance) — the three keys describe one act, and a reader
+// that saw flag_set_by without a flag would attribute a writer to a flag that is
+// no longer set.
+//
+// The provenance keys themselves are clearable only while no truthy flag remains
+// on the page. Clearing them under a live flag would leave a flag no reader can
+// attribute, which is exactly the bypass the provenance gate closes; the board's
+// own unflag sends them after `flag`, so by then the flag is gone and the clear
+// is the no-op it should be.
 //
 // Everything else stays refused. status, phase and task_identifier are the
 // row's position in the lifecycle and are moved only by the typed routes that
@@ -66,10 +89,55 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 // (decision_status, selected_option, reviewed, reviewed_date) are Boss-only and
 // must not be cleared through this route. A further key is a decision for its
 // own change, argued against this list — never a silent addition to the switch.
-func clearableField(key string) bool {
+func clearableField(key string, frontmatter map[string]any) bool {
 	switch key {
-	case "claude_session_id", "claude_session_started", "running":
+	case "claude_session_id", "claude_session_started", "running", "flag":
 		return true
+	case "flag_set_by", "flag_set_at":
+		return !flagTruthy(frontmatter["flag"])
 	}
 	return false
+}
+
+// flagTruthy reports whether a page's `flag` value must be treated as set. The
+// gate it feeds decides whether provenance may be cleared, so every branch fails
+// closed: only an explicit false — a bool false, or a string that is neither
+// "true" nor "yes" — reads as unset.
+//
+// A real YAML boolean is what vault-cli writes; older pages carry the string
+// form. Any other shape (a number, a map, a list) is not a representation this
+// gate understands, and a value it does not understand must not be read as
+// "unflagged": the PATCH routes accept whatever JSON a caller sends, so treating
+// an unrecognised value as false would let a caller clear the provenance under a
+// flag another reader still honours — the unattributed-flag bypass this gate
+// exists to close.
+func flagTruthy(value any) bool {
+	switch typed := value.(type) {
+	case nil:
+		return false
+	case bool:
+		return typed
+	case string:
+		switch strings.ToLower(strings.TrimSpace(typed)) {
+		case "true", "yes":
+			return true
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+// clearKeyAndFlagProvenance removes key, and with `flag` also its provenance.
+// One clear is one act: vault-cli's ClearField("flag") already keeps this
+// contract on disk, and the API is the single writer, so it must keep it too.
+// clear is each document type's own removal verb (both record a frontmatter key
+// removal the same way), passed in so the task and goal/topic handlers share one
+// implementation without an interface of their own.
+func clearKeyAndFlagProvenance(clear func(key string), key string) {
+	clear(key)
+	if key == "flag" {
+		clear("flag_set_by")
+		clear("flag_set_at")
+	}
 }

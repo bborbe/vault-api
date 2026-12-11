@@ -207,6 +207,49 @@ var _ = Describe("Patch and delete guards", func() {
 		Expect(writer.calls[0].content).ToNot(ContainSubstring("running:"))
 	})
 
+	It("clears the flag and its provenance in one write", func() {
+		seed(
+			"status: completed\nphase: done\nflag: true\n"+
+				"flag_set_by: operator\nflag_set_at: \"2026-12-10T00:00:00Z\"\n",
+			taskBody,
+		)
+		recorder := call(http.MethodDelete, taskPath+"/fields/flag", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		// The three keys describe one act: a cleared flag with provenance left
+		// behind would attribute a writer to a flag that is no longer set.
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag:"))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag_set_by:"))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag_set_at:"))
+		Expect(writer.calls[0].content).To(ContainSubstring("status: completed"))
+	})
+
+	It("refuses a standalone provenance clear under a truthy flag", func() {
+		seed(
+			"status: in_progress\nphase: execution\nflag: true\nflag_set_by: operator\n",
+			taskBody,
+		)
+		recorder := call(http.MethodDelete, taskPath+"/fields/flag_set_by", "")
+		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
+		Expect(decode(recorder)["error"]).To(Equal("field_not_clearable"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("clears provenance once no flag remains", func() {
+		seed("status: in_progress\nphase: execution\nflag_set_by: operator\n", taskBody)
+		recorder := call(http.MethodDelete, taskPath+"/fields/flag_set_by", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag_set_by:"))
+	})
+
+	It("answers a clear of an already-absent key without writing", func() {
+		seed("status: in_progress\nphase: execution\n", taskBody)
+		recorder := call(http.MethodDelete, taskPath+"/fields/flag_set_by", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
 	It("refuses a null session overwrite", func() {
 		seed(
 			"status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\n",

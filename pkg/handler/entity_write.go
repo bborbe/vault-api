@@ -317,7 +317,11 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		key := mux.Vars(r)["key"]
-		if !clearableField(key) {
+		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
+		if !ok {
+			return
+		}
+		if !clearableField(key, document.frontmatter) {
 			writeJSON(
 				w,
 				http.StatusBadRequest,
@@ -325,15 +329,15 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 			)
 			return
 		}
-		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
-		if !ok {
-			return
-		}
 		if key == "claude_session_id" && r.URL.Query().Get("reset") != "true" {
 			writeRefusalError(w, rules.RefuseSessionResetRequired(), document.path)
 			return
 		}
-		document.clear(key)
+		if _, present := document.frontmatter[key]; !present {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		clearKeyAndFlagProvenance(document.clear, key)
 		if !document.persist(ctx, w, deps) {
 			return
 		}
