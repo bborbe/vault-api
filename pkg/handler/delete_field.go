@@ -48,7 +48,7 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		clearKeyAndFlagProvenance(&document, key)
+		clearKeyAndFlagProvenance(document.clear, key)
 		if !document.persist(ctx, w, deps) {
 			return
 		}
@@ -115,19 +115,16 @@ func flagTruthy(value any) bool {
 	return false
 }
 
-// clearableDocument is the one verb the task and goal/topic delete handlers
-// share: both document types record a frontmatter key removal the same way.
-type clearableDocument interface {
-	clear(key string)
-}
-
 // clearKeyAndFlagProvenance removes key, and with `flag` also its provenance.
 // One clear is one act: vault-cli's ClearField("flag") already keeps this
 // contract on disk, and the API is the single writer, so it must keep it too.
-func clearKeyAndFlagProvenance(document clearableDocument, key string) {
-	document.clear(key)
+// clear is each document type's own removal verb (both record a frontmatter key
+// removal the same way), passed in so the task and goal/topic handlers share one
+// implementation without an interface of their own.
+func clearKeyAndFlagProvenance(clear func(key string), key string) {
+	clear(key)
 	if key == "flag" {
-		document.clear("flag_set_by")
-		document.clear("flag_set_at")
+		clear("flag_set_by")
+		clear("flag_set_at")
 	}
 }

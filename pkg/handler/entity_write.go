@@ -337,7 +337,7 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		clearKeyAndFlagProvenance(&document, key)
+		clearKeyAndFlagProvenance(document.clear, key)
 		if !document.persist(ctx, w, deps) {
 			return
 		}
