@@ -24,6 +24,11 @@ import (
 // in which one still runs outside startup.
 var ErrNoIndexedHead = stderrors.New("no indexed head: a full build is required")
 
+// ErrPartialRefresh reports that the changed set was only partly applied. The
+// base is left in place so the next diff re-lists the failed paths; the error
+// exists so a caller does not read a partial catch-up as a complete one.
+var ErrPartialRefresh = stderrors.New("changed-set refresh applied only part of the set")
+
 // changedPage is one entry of a changed set: the page directory it lives in
 // (vault-relative, the configured TasksDir / GoalsDir / TopicsDir) and its file
 // name without the extension.
@@ -227,15 +232,18 @@ func (i *Index) RefreshChanged(
 		// Leaving the base where it was is what makes a failed read retry: the next
 		// diff re-lists the same paths, and re-applying a page that did land is an
 		// idempotent upsert. Advancing it here would drop the failed page until its
-		// content changed again.
-		glog.Warningf(
-			"refresh: %d page(s) could not be applied; leaving the base at %s so the next tick re-reads them",
+		// content changed again. The error is what keeps the caller from reading a
+		// partial catch-up as a complete one.
+		return len(pages), parsed, errors.Wrapf(
+			ctx,
+			ErrPartialRefresh,
+			"%d of %d page(s) could not be applied; the base stays at %s so the next diff re-reads them",
 			failed,
+			len(pages),
 			base,
 		)
-	} else {
-		i.markRefreshed(head)
 	}
+	i.markRefreshed(head)
 	glog.Infof(
 		"refresh: %d changed, %d parsed, took=%s, source=diff",
 		len(pages),

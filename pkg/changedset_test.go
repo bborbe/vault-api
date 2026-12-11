@@ -202,6 +202,34 @@ var _ = Describe("RefreshChanged", func() {
 		Expect(invalid).To(BeEmpty())
 		Expect(ok).To(BeTrue())
 		Expect(item.Status).To(Equal("completed"))
+
+		// The readiness contract: a refresh that caught up must also advance the head
+		// Readiness reports, or /readiness claims index_lagging forever after the
+		// first refresh even though the index is current.
+		Expect(index.Head()).To(Equal(ResolveHead(vaultPath)))
+		Expect(index.Readiness().IndexLagging).To(BeFalse())
+	})
+
+	// The readiness contract on the path that actually moves HEAD: a commit lands,
+	// the refresh catches up, and /readiness must stop reporting index_lagging.
+	It("advances the head Readiness reports when a commit lands", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		base := ResolveHead(vaultPath)
+
+		writeTask("completed")
+		commit("completed")
+		Expect(ResolveHead(vaultPath)).NotTo(Equal(base))
+
+		changed, parsed, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(Equal(1))
+		Expect(parsed).To(Equal(1))
+
+		readiness := index.Readiness()
+		Expect(readiness.Head).To(Equal(ResolveHead(vaultPath)))
+		Expect(readiness.IndexLagging).To(BeFalse())
 	})
 
 	It("reports an empty set when neither the tree nor HEAD moved", func() {

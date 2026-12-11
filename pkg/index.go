@@ -1876,17 +1876,25 @@ func (i *Index) IndexedHead() string {
 // content of head. It is written only after every path in the set was applied, so
 // an interrupted refresh leaves the previous base in place and re-diffs it.
 //
-// It also clears an unbuilt mark left by an earlier failed build and restamps the
-// verification time: the refresh diffed from the last published base and applied
-// every path that differed, so the index it leaves behind does correspond to the
-// working tree. Without this, a pod whose only failure was one build would answer
-// not-ready forever even though the diff kept it current.
+// Both heads move: indexedHead is the base the next diff starts from, and head is
+// what Readiness reports as "the commit the index was built from". Advancing only
+// the first made /readiness report index_lagging forever after the first refresh,
+// because it compared an old head against the repository's current one while the
+// index was in fact current.
+//
+// It also clears an unbuilt mark left by an earlier failed build. Without that, a
+// pod whose only failure was one build would answer not-ready forever even though
+// the diff kept it current.
 func (i *Index) markRefreshed(head string) {
 	i.mu.Lock()
 	i.indexedHead = head
+	i.head = head
 	i.built = true
-	i.verifiedAt = time.Now()
 	i.mu.Unlock()
+	// Verify restamps verifiedAt under its own lock, so a refresh adds no second
+	// time source to this file: the index is confirmed against the tree at this
+	// moment, which is exactly what Verify records.
+	i.Verify()
 }
 
 func ageSeconds(at time.Time) int64 {
