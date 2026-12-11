@@ -158,7 +158,7 @@ func serveCommittedDocument(
 	vault string,
 	ref string,
 ) {
-	if vault != "" && vault != deps.vault {
+	if !deps.isPrimaryVault(vault) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error":  "ref_vault_unsupported",
 			"reason": "a committed read serves the primary vault only",
@@ -666,7 +666,7 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 		// honouring a vault name here would need that whole path re-derived per
 		// vault. Refusing is the honest answer — falling through would create the
 		// task in the primary vault under a request that named another.
-		if vault := vaultParam(r); vault != "" && vault != deps.vault {
+		if vault := vaultParam(r); !deps.isPrimaryVault(vault) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 				"error":  "vault_write_unavailable",
 				"reason": "creating a task in a named non-primary vault is not supported",

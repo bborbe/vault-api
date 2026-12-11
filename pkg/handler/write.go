@@ -78,15 +78,27 @@ func vaultParam(r *http.Request) string {
 	return strings.TrimSpace(r.URL.Query().Get("vault"))
 }
 
+// isPrimaryVault reports whether a write's vault name means the primary vault.
+//
+// It accepts three spellings on purpose: empty (the pre-multi-vault caller), the
+// name this instance stamps on change events, and the name the primary index was
+// configured with. The last two are the same value unless a deployment sets
+// --event-vault-name away from --vault-name — the one configuration where
+// comparing against the event name alone would answer 404 for every write to the
+// primary vault.
+func (d writeDeps) isPrimaryVault(vault string) bool {
+	return vault == "" || vault == d.vault || vault == d.index.VaultName()
+}
+
 // writerFor returns the writer for a vault, and whether this instance has one.
 // The primary vault always does. An attached vault has one only where the
 // instance can reach its tree (local-write mode); the index holds that map,
 // because it is the same registry that resolves the attached vaults.
-func (deps writeDeps) writerFor(vault string) (gitrest.Client, bool) {
-	if vault == "" || vault == deps.vault {
-		return deps.writer, true
+func (d writeDeps) writerFor(vault string) (gitrest.Client, bool) {
+	if d.isPrimaryVault(vault) {
+		return d.writer, true
 	}
-	return deps.index.AttachedWriter(vault)
+	return d.index.AttachedWriter(vault)
 }
 
 // phaseRequest is the body of PATCH /api/v1/tasks/{id}/phase. ApprovedBy is a
@@ -356,7 +368,7 @@ func loadDocument(
 	id string,
 	vault string,
 ) (document, bool) {
-	if vault != "" && vault != deps.vault {
+	if !deps.isPrimaryVault(vault) {
 		return loadAttachedWriteDocument(ctx, w, deps, id, vault)
 	}
 	item, found, invalid := deps.index.GetTask(id)

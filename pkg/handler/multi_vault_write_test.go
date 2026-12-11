@@ -206,6 +206,33 @@ var _ = Describe("Multi-vault task writes", func() {
 		Expect(flagOf(attachedRoot, "Only Trading")).To(BeEmpty())
 	})
 
+	It("recognises the primary vault by its registered name, not only its event name", func() {
+		// A deployment may set --event-vault-name away from --vault-name. A write
+		// naming the REGISTERED name must still reach the primary, or every board
+		// write to the primary vault would answer 404 in that configuration.
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.NewDateTime(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		eventNamedRouter := handler.NewHandler(
+			ctx, primary, newTestStore(), secret, primaryRoot, "25 Tasks", "personal",
+			primaryWriter, clock, published, &fakeRefClient{}, nil,
+		)
+		body, err := json.Marshal(map[string]any{"flag": true})
+		Expect(err).To(BeNil())
+		request := httptest.NewRequest(
+			http.MethodPatch,
+			"/api/v1/tasks/"+url.PathEscape("33333333-3333-3333-3333-333333333333")+
+				"?vault=private-personal",
+			bytes.NewBuffer(body),
+		)
+		request.Header.Set("X-Gateway-Secret", secret)
+		recorder := httptest.NewRecorder()
+		eventNamedRouter.ServeHTTP(recorder, request)
+
+		Expect(recorder.Code).To(Equal(http.StatusOK), recorder.Body.String())
+		Expect(primaryWriter.calls).To(HaveLen(1))
+		Expect(primaryWriter.calls[0].path).To(Equal("25 Tasks/Only Primary.md"))
+	})
+
 	It("refuses an attached write when this instance has no writer for that vault", func() {
 		// The git-rest deployment: one repository URL, so an attached vault's file
 		// has nowhere to go. A refusal is the only honest answer.
