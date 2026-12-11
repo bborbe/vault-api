@@ -124,6 +124,17 @@ type Index struct {
 	// have actually been read — never on an abandoned build. Empty means no build
 	// has published yet, which is what forces the startup full build.
 	indexedHead string
+	// refreshSeen is the set of pages the last changed-set refresh applied from the
+	// WORKING TREE. The next refresh diffs it against the new set: a page that is no
+	// longer listed is a ghost — deleted before it was ever committed, or reverted to
+	// the committed content — and neither `git diff <base>` nor `ls-files --others`
+	// will ever name it again, so it is re-read (or removed) once, explicitly.
+	refreshSeen map[changedPage]struct{}
+	// refreshRetry holds the pages a refresh could not apply. The base advances past
+	// them anyway, so they are the only thing that would otherwise be lost; keeping
+	// them here bounds the retry to the failed pages instead of pinning the base and
+	// letting the diff set grow every tick.
+	refreshRetry map[changedPage]struct{}
 	// generation counts every commit to the index — a Build swap and an UpsertTask
 	// alike. A Build reads the tree outside the lock, so it captures this before
 	// reading and refuses its own swap if a write committed in between; without it

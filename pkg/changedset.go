@@ -184,9 +184,20 @@ func execGit(ctx context.Context, args []string) (string, error) {
 // paths changed and how many pages were actually re-parsed.
 //
 // It never runs a full build. An unknown base is reported as ErrNoIndexedHead so
-// the caller decides; an unreadable page is skipped, leaving its previous row for
-// the next tick to re-diff, rather than escalating the whole vault to a rebuild.
-// The base advances only after every path in the set has been applied.
+// the caller decides; an unreadable page is retried from a bounded retry set
+// rather than escalating the whole vault to a rebuild.
+//
+// The base always advances to head, even when some pages failed: pinning it would
+// make the diff set grow on every tick while one unreadable page kept the whole
+// vault behind. The failed pages are the only thing that must survive the
+// advance, so they are carried in refreshRetry and re-applied next tick.
+//
+// Two sets are carried between calls, and both exist to catch what the diff
+// cannot. refreshSeen is the pages the last refresh applied from the WORKING TREE:
+// a page in it that is listed by neither `git diff <base>` nor `ls-files --others`
+// this tick is a ghost — deleted before it was ever committed, or reverted to the
+// committed content — and nothing else would ever re-list it, so its row would
+// stay stale forever. It is re-read (or removed) once, explicitly.
 //
 // The diff runs on every call, including when HEAD has not moved since the base.
 // HEAD is not the whole state: a writer edits the working tree long before
@@ -220,37 +231,73 @@ func (i *Index) RefreshChanged(
 	if err != nil {
 		return 0, 0, err
 	}
-	parsed, failed := 0, 0
+
+	current := make(map[changedPage]struct{}, len(pages))
 	for _, page := range pages {
+		current[page] = struct{}{}
+	}
+	work := i.refreshWork(pages, current)
+
+	parsed := 0
+	retry := make(map[changedPage]struct{})
+	for _, page := range work {
 		if i.applyChangedPage(ctx, store, page) {
 			parsed++
-		} else {
-			failed++
+			continue
 		}
+		retry[page] = struct{}{}
 	}
-	if failed > 0 {
-		// Leaving the base where it was is what makes a failed read retry: the next
-		// diff re-lists the same paths, and re-applying a page that did land is an
-		// idempotent upsert. Advancing it here would drop the failed page until its
-		// content changed again. The error is what keeps the caller from reading a
-		// partial catch-up as a complete one.
-		return len(pages), parsed, errors.Wrapf(
-			ctx,
-			ErrPartialRefresh,
-			"%d of %d page(s) could not be applied; the base stays at %s so the next diff re-reads them",
-			failed,
-			len(pages),
-			base,
-		)
-	}
+	i.refreshSeen = current
+	i.refreshRetry = retry
 	i.markRefreshed(head)
+
 	glog.Infof(
 		"refresh: %d changed, %d parsed, took=%s, source=diff",
-		len(pages),
+		len(work),
 		parsed,
 		time.Since(start).Round(time.Millisecond),
 	)
-	return len(pages), parsed, nil
+	if len(retry) > 0 {
+		return len(work), parsed, errors.Wrapf(
+			ctx,
+			ErrPartialRefresh,
+			"%d of %d page(s) could not be applied; the base advanced to %s and they stay in the retry set",
+			len(retry),
+			len(work),
+			head,
+		)
+	}
+	return len(work), parsed, nil
+}
+
+// refreshWork is the set this tick must apply: the changed pages, plus anything
+// still waiting in the retry set, plus the ghosts — pages the previous refresh
+// applied from the working tree that the diff and the untracked list no longer
+// name. Ghosts are applied once and then dropped, because re-reading a page that
+// reverted to its committed content is an idempotent upsert and a page that was
+// deleted before it was committed is removed by the same call.
+func (i *Index) refreshWork(
+	pages []changedPage,
+	current map[changedPage]struct{},
+) []changedPage {
+	work := make([]changedPage, 0, len(pages)+len(i.refreshRetry)+len(i.refreshSeen))
+	work = append(work, pages...)
+	for page := range i.refreshRetry {
+		if _, ok := current[page]; ok {
+			continue
+		}
+		work = append(work, page)
+	}
+	for page := range i.refreshSeen {
+		if _, ok := current[page]; ok {
+			continue
+		}
+		if _, retrying := i.refreshRetry[page]; retrying {
+			continue
+		}
+		work = append(work, page)
+	}
+	return work
 }
 
 // applyChangedPage indexes or removes one page of the changed set and reports

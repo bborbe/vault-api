@@ -145,12 +145,15 @@ var _ = Describe("RefreshChanged", func() {
 		return strings.TrimSpace(string(out))
 	}
 
-	writeTask := func(status string) {
-		full := filepath.Join(vaultPath, "25 Tasks", "Alpha.md")
+	writePage := func(name, id, status string) {
+		full := filepath.Join(vaultPath, "25 Tasks", name+".md")
 		Expect(os.MkdirAll(filepath.Dir(full), 0o755)).To(Succeed())
-		content := "---\ntitle: Alpha\nstatus: " + status + "\nphase: execution\n" +
-			"task_identifier: 11111111-1111-1111-1111-111111111111\n---\n"
+		content := "---\ntitle: " + name + "\nstatus: " + status + "\nphase: execution\n" +
+			"task_identifier: " + id + "\n---\n"
 		Expect(os.WriteFile(full, []byte(content), 0o644)).To(Succeed())
+	}
+	writeTask := func(status string) {
+		writePage("Alpha", "11111111-1111-1111-1111-111111111111", status)
 	}
 
 	commit := func(message string) {
@@ -251,6 +254,55 @@ var _ = Describe("RefreshChanged", func() {
 
 		_, ok, _ = index.GetTask("11111111-1111-1111-1111-111111111111")
 		Expect(ok).To(BeFalse())
+	})
+
+	// Ghost rows: a page indexed from the working tree that the diff and the
+	// untracked list both stop naming. Nothing else would ever re-list it, so the
+	// refresh has to carry it across ticks and reconcile it once.
+	It("removes the row of an untracked page deleted before it was ever committed", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		writePage("Beta", "22222222-2222-2222-2222-222222222222", "next") // untracked
+		changed, parsed, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(Equal(1))
+		Expect(parsed).To(Equal(1))
+		_, ok, _ := index.GetTask("22222222-2222-2222-2222-222222222222")
+		Expect(ok).To(BeTrue())
+
+		// Deleted before any commit: not in the base, so `git diff` skips it; gone, so
+		// `ls-files --others` skips it too.
+		Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks", "Beta.md"))).To(Succeed())
+		_, _, err = index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, ok, _ = index.GetTask("22222222-2222-2222-2222-222222222222")
+		Expect(ok).To(BeFalse())
+	})
+
+	It("restores the committed content when a dirty edit is reverted", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		writeTask("completed") // dirty, uncommitted
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		item, ok, _ := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("completed"))
+
+		// Reverted to the committed content: the working tree now equals the base, so
+		// the next diff is empty and would leave the dirty row behind for good.
+		writeTask("next")
+		_, _, err = index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+
+		item, ok, _ = index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("next"))
 	})
 
 	It("reports an empty set when neither the tree nor HEAD moved", func() {
