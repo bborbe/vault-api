@@ -22,12 +22,13 @@ import (
 // These specs live in the internal package because ChangedSet's result type is
 // unexported; they run under the external suite's RunSpecs.
 
-// flakyStore fails the first read of one page, so a refresh leaves it in the retry
-// set without needing an unparseable file on disk.
+// flakyStore fails the first `fails` reads of one page, so a refresh leaves it
+// pending without needing an unparseable file on disk.
 type flakyStore struct {
 	storage.PageStorage
-	failName string
-	failed   bool
+	failName  string
+	fails     int
+	attempted int
 }
 
 func (s *flakyStore) ReadPage(
@@ -36,8 +37,8 @@ func (s *flakyStore) ReadPage(
 	dir string,
 	name string,
 ) (*domain.Page, error) {
-	if name == s.failName && !s.failed {
-		s.failed = true
+	if name == s.failName && s.attempted < s.fails {
+		s.attempted++
 		return nil, stderrors.New("transient read failure")
 	}
 	return s.PageStorage.ReadPage(ctx, vaultPath, dir, name)
@@ -338,8 +339,34 @@ var _ = Describe("RefreshChanged", func() {
 		writeTask("completed")
 		commit("completed") // committed, so the next diff names nothing
 
-		flaky := &flakyStore{PageStorage: store, failName: "Alpha"}
+		flaky := &flakyStore{PageStorage: store, failName: "Alpha", fails: 1}
 		_, _, err := index.RefreshChanged(ctx, flaky)
+		Expect(stderrors.Is(err, ErrPartialRefresh)).To(BeTrue())
+		Expect(index.PendingRefresh()).To(BeTrue())
+
+		_, _, err = index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.PendingRefresh()).To(BeFalse())
+
+		item, ok, _ := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("completed"))
+	})
+
+	// A page that fails twice must stay pending. The diff names it once and never
+	// again, so only the carried set can re-read it on the third tick.
+	It("keeps a page pending across consecutive failures", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		writeTask("completed")
+		commit("completed")
+
+		flaky := &flakyStore{PageStorage: store, failName: "Alpha", fails: 2}
+		_, _, err := index.RefreshChanged(ctx, flaky)
+		Expect(stderrors.Is(err, ErrPartialRefresh)).To(BeTrue())
+		_, _, err = index.RefreshChanged(ctx, flaky)
 		Expect(stderrors.Is(err, ErrPartialRefresh)).To(BeTrue())
 		Expect(index.PendingRefresh()).To(BeTrue())
 

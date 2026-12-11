@@ -241,17 +241,27 @@ func (i *Index) RefreshChanged(
 	work := i.refreshWork(pages, current)
 
 	parsed := 0
-	failed := 0
+	failedSet := make(map[changedPage]struct{})
 	for _, page := range work {
 		if i.applyChangedPage(ctx, store, page) {
 			parsed++
 			continue
 		}
-		failed++
+		failedSet[page] = struct{}{}
+	}
+	// refreshSeen must keep the pages that failed: the next tick's diff will not name
+	// them (the file is committed and unchanged), so dropping them here would retire
+	// the only thing that could ever re-read them.
+	nextSeen := make(map[changedPage]struct{}, len(current)+len(failedSet))
+	for page := range current {
+		nextSeen[page] = struct{}{}
+	}
+	for page := range failedSet {
+		nextSeen[page] = struct{}{}
 	}
 	i.mu.Lock()
-	i.refreshSeen = current
-	i.refreshFailed = failed
+	i.refreshSeen = nextSeen
+	i.refreshFailed = len(failedSet)
 	i.mu.Unlock()
 	i.markRefreshed(head)
 
@@ -261,12 +271,12 @@ func (i *Index) RefreshChanged(
 		parsed,
 		time.Since(start).Round(time.Millisecond),
 	)
-	if failed > 0 {
+	if len(failedSet) > 0 {
 		return len(work), parsed, errors.Wrapf(
 			ctx,
 			ErrPartialRefresh,
 			"%d of %d page(s) could not be applied; the base advanced to %s and they are re-read as ghosts",
-			failed,
+			len(failedSet),
 			len(work),
 			head,
 		)
