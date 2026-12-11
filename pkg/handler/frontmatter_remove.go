@@ -5,6 +5,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"sort"
 	"strings"
@@ -26,22 +27,37 @@ import (
 // in vault-cli. They are duplicated rather than imported because that module
 // exports no removal, and a delete must not re-serialise the whole block (which
 // would re-order keys and re-quote values the caller never touched).
+//
+// Every loop below is bounded by the frontmatter block's line count and by the
+// key list (one DELETE names one key), so none is a long-running loop and none
+// needs a per-iteration ctx.Done() check.
 func removeFrontmatterKeys(ctx context.Context, content []byte, keys []string) ([]byte, error) {
 	if len(keys) == 0 {
 		return content, nil
 	}
-	head, ok := frontmatterBlock(content)
-	if !ok {
+	// Split here rather than through frontmatterBlock: that helper appends a
+	// newline to a head whose closing fence is the file's last byte, so its
+	// returned slice can be longer than the input and `content[len(head):]`
+	// panics on exactly a frontmatter-only file with no trailing newline.
+	lines := bytes.SplitAfter(content, []byte("\n"))
+	if len(lines) == 0 || fenceLine(lines[0]) != "---" {
 		return nil, errors.Errorf(ctx, "no frontmatter found")
 	}
-	body := content[len(head):]
-	// frontmatterBlock returns the opening fence through the closing fence, so
-	// trimming the trailing newline leaves exactly [opening, ..., closing].
-	lines := strings.Split(strings.TrimSuffix(string(head), "\n"), "\n")
-	if len(lines) < 2 {
-		return nil, errors.Errorf(ctx, "no frontmatter block")
+	closing := -1
+	for i := 1; i < len(lines); i++ {
+		if fenceLine(lines[i]) == "---" {
+			closing = i
+			break
+		}
 	}
-	inner := lines[1 : len(lines)-1]
+	if closing < 0 {
+		return nil, errors.Errorf(ctx, "no closing frontmatter fence")
+	}
+	inner := make([]string, 0, closing-1)
+	for _, line := range lines[1:closing] {
+		inner = append(inner, strings.TrimSuffix(string(line), "\n"))
+	}
+	body := bytes.Join(lines[closing+1:], nil)
 	for _, key := range keys {
 		start, end, found := topLevelKeyRange(inner, key)
 		if !found {

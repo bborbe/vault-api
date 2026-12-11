@@ -57,4 +57,24 @@ var _ = Describe("removeFrontmatterKeys", func() {
 		_, err := removeFrontmatterKeys(ctx, []byte("no frontmatter here\n"), []string{"running"})
 		Expect(err).ToNot(BeNil())
 	})
+
+	It("errors when the frontmatter has no closing fence", func() {
+		_, err := removeFrontmatterKeys(ctx, []byte("---\nrunning: true\n"), []string{"running"})
+		Expect(err).ToNot(BeNil())
+	})
+
+	// Regression: a frontmatter-only file whose closing fence is the last byte
+	// used to panic, because the block helper appends a newline and the body was
+	// sliced at the extended length.
+	It("handles a frontmatter-only file with no trailing newline", func() {
+		out, err := removeFrontmatterKeys(ctx, []byte("---\nrunning: true\n---"), []string{"running"})
+		Expect(err).To(BeNil())
+		Expect(string(out)).To(Equal("---\n---\n"))
+	})
+
+	It("handles a frontmatter-only file with a trailing newline", func() {
+		out, err := removeFrontmatterKeys(ctx, []byte("---\nrunning: true\n---\n"), []string{"running"})
+		Expect(err).To(BeNil())
+		Expect(string(out)).To(Equal("---\n---\n"))
+	})
 })
