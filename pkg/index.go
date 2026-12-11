@@ -19,6 +19,7 @@ import (
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/golang/glog"
 
+	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/stream"
 )
 
@@ -165,13 +166,38 @@ type Index struct {
 	// set this call published" well-defined.
 	buildMu sync.Mutex
 	// attached are secondary vaults whose rows the list queries merge with this
-	// index's own. They are read-only from this index's point of view: lookups by
-	// id, writes and change events stay with this (the primary) vault.
+	// index's own. A lookup by id serves a read; a WRITE names its vault and is
+	// resolved by GetAttachedTaskInVault, because an id alone is ambiguous when
+	// two vaults hold the same identifier.
 	attached []*Index
+	// attachedWriters holds one writer per attached vault, keyed by vault name,
+	// installed once at startup by SetAttachedWriters. It is empty on an instance
+	// that cannot reach another vault's repository (the git-rest deployment), and
+	// a write naming an attached vault is then refused rather than redirected into
+	// the primary's tree.
+	attachedWriters map[string]gitrest.Client
 	// sink receives one event per committed row change. It is nil until
 	// SetChangeSink is called, which keeps every test and every attached index
 	// that does not serve a stream free of it.
 	sink stream.Sink
+}
+
+// SetAttachedWriters installs the writer for each attached vault. It is called
+// once at startup, before the first write.
+func (i *Index) SetAttachedWriters(writers map[string]gitrest.Client) {
+	i.mu.Lock()
+	i.attachedWriters = writers
+	i.mu.Unlock()
+}
+
+// AttachedWriter returns the writer for one attached vault, and whether this
+// instance has one. The primary vault's writer is not here: the handler holds it
+// directly, because it exists in every deployment.
+func (i *Index) AttachedWriter(vault string) (gitrest.Client, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	writer, ok := i.attachedWriters[vault]
+	return writer, ok
 }
 
 // SetChangeSink installs the destination for row-change events. It is called once
@@ -1848,11 +1874,9 @@ func matchesAnyVault(v string, vaults []string) bool {
 // returns the task with the config of the vault that holds it, so the caller can
 // read the page from that vault's own tree.
 //
-// ⚠️ It is for the single-task READ only. GetTask deliberately stays
-// primary-only: the write endpoints resolve through it and then write to the
-// primary vault's tree and git-rest, so widening it would send an attached
-// vault's task write into the wrong vault. A caller checks GetTask first; the
-// primary vault wins any id that exists in both.
+// ⚠️ It resolves by id alone, which is ambiguous when two vaults hold the same
+// identifier, so it serves the READ that follows a list row. A write names its
+// vault and resolves through GetAttachedTaskInVault instead.
 func (i *Index) GetAttachedTask(id string) (TaskItem, Config, bool) {
 	for _, extra := range i.attachedIndexes() {
 		if item, found, _ := extra.GetTask(id); found {
@@ -1860,6 +1884,34 @@ func (i *Index) GetAttachedTask(id string) (TaskItem, Config, bool) {
 		}
 	}
 	return TaskItem{}, Config{}, false
+}
+
+// GetAttachedTaskInVault resolves id inside the ONE named attached vault and
+// returns that vault's config, so a caller can read and write the page in its
+// own tree.
+//
+// It is the write-side lookup. A write must name its vault: the same task
+// identifier can exist in two vaults, and resolving by id alone would land the
+// write in whichever vault the attach order happens to put first — the one
+// mistake a write must never make. found is false both for a vault name this
+// instance does not serve and for an id that vault does not hold, so a caller
+// cannot mistake a typo'd vault for the primary; it must not fall back there in
+// either case. invalid carries the attached index's own frontmatter verdict, so
+// a write answers 422 exactly as it does for the primary vault.
+func (i *Index) GetAttachedTaskInVault(vault, id string) (
+	item TaskItem, cfg Config, invalid string, found bool,
+) {
+	for _, extra := range i.attachedIndexes() {
+		if extra.cfg.VaultName != vault {
+			continue
+		}
+		foundItem, found, invalidFrontmatter := extra.GetTask(id)
+		if !found {
+			return TaskItem{}, Config{}, invalidFrontmatter, false
+		}
+		return foundItem, extra.cfg, "", true
+	}
+	return TaskItem{}, Config{}, "", false
 }
 
 // attachedIndexes snapshots the attached list under the lock, so a query never

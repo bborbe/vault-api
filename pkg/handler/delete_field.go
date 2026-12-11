@@ -25,7 +25,7 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_field"})
 			return
 		}
-		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])
+		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}

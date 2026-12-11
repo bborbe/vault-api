@@ -26,6 +26,22 @@ Task, goal and topic projections carry `running` — the page's `running:` front
 
 `GET /api/v1/claims` is the one list that reads live rather than from the index, so its envelope is `items`, `total` and `skipped` instead: there is no index whose age could describe a claim, and reporting one would be a number a caller might gate on. `skipped` counts refs under the `claims/` prefix that are not addressable claims — the redrive streak keys are counters, never acquired or released. A claim carries `scope`, `id`, `holder`, `task_id`, `lease_until`, `renew_before` and `lease_token`, and never the transport key: a caller addresses a claim by `scope` and `id`, which is what the renew and release routes accept.
 
+## Writes
+
+| Endpoint | Purpose |
+|---|---|
+| `PATCH /api/v1/tasks/{id}` | Partial frontmatter update; a `body` key replaces the markdown body in the same write |
+| `PATCH /api/v1/tasks/{id}/phase`, `…/status` | Move a task through the same transition graph the typed read reports |
+| `POST /api/v1/tasks/{id}/approve` | Record an approval (approver, instant, phase, owner when missing) |
+| `PUT /api/v1/tasks/{id}/content` | Replace the markdown body, frontmatter byte for byte |
+| `POST /api/v1/tasks`, `…/{id}/readdress`, `…/{id}/answers` | Create, re-address, answer |
+| `DELETE /api/v1/tasks/{id}/fields/{key}` | Clear one frontmatter key |
+| `PATCH/approve/DELETE-field /api/v1/goals/{id}`, `/api/v1/topics/{id}` | The same verbs for goals and topics |
+
+Every task write accepts `?vault=<name>`, which names the vault the id must be resolved in. It is what lets a multi-vault instance write a task held by an attached vault: the id is resolved inside that ONE vault, so a write can never land in another vault that happens to hold the same identifier, and an id the named vault does not hold answers `404` rather than falling back to the primary. An omitted `vault` means the primary vault — the only vault a single-vault deployment serves.
+
+An attached-vault write needs a writer for that vault's tree, which only `LOCAL_WRITE=true` supplies; a git-rest instance addresses one repository, so it answers `503 {"error":"vault_write_unavailable"}` instead of committing the page into the primary's repository. Creating a task in a named non-primary vault is likewise refused, and a `?ref=` committed read is primary-only.
+
 ## Readiness
 
 `GET /readiness` answers `200` only while **all three** hold, and `503` otherwise:

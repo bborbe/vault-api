@@ -137,30 +137,73 @@ func (d document) view() TaskDocument {
 // already reports a write that has not been committed at all.
 func handleGetTaskDocument(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if ref := strings.TrimSpace(r.URL.Query().Get("ref")); ref != "" {
-			document, ok := loadCommittedDocument(r.Context(), w, deps, mux.Vars(r)["id"], ref)
-			if !ok {
-				return
-			}
-			writeJSON(w, http.StatusOK, document.view())
-			return
-		}
 		id := mux.Vars(r)["id"]
-		// Attached vaults only for the working-tree read: a ?ref= read is
-		// answered from the primary vault's git history, which holds no other
-		// vault's commits.
-		if document, handled, ok := loadAttachedDocument(r.Context(), w, deps, id); handled {
-			if ok {
-				writeJSON(w, http.StatusOK, document.view())
-			}
+		vault := vaultParam(r)
+		if ref := strings.TrimSpace(r.URL.Query().Get("ref")); ref != "" {
+			serveCommittedDocument(w, r, deps, id, vault, ref)
 			return
 		}
-		document, ok := loadDocument(r.Context(), w, deps, id)
+		serveWorkingTreeDocument(w, r, deps, id, vault)
+	}
+}
+
+// serveCommittedDocument answers a ?ref= read from the primary vault's committed
+// history. A committed read of an attached vault is refused rather than answered
+// from the wrong history: that history holds no other vault's commits.
+func serveCommittedDocument(
+	w http.ResponseWriter,
+	r *http.Request,
+	deps writeDeps,
+	id string,
+	vault string,
+	ref string,
+) {
+	if vault != "" && vault != deps.vault {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":  "ref_vault_unsupported",
+			"reason": "a committed read serves the primary vault only",
+			"vault":  vault,
+		})
+		return
+	}
+	document, ok := loadCommittedDocument(r.Context(), w, deps, id, ref)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, document.view())
+}
+
+// serveWorkingTreeDocument answers the working-tree read. A named vault is
+// resolved there and only there — an id it does not hold is a 404 even when the
+// primary holds it, so a read can never be answered by the wrong vault's page. An
+// unnamed read keeps the pre-multi-vault behaviour: the primary vault wins, then
+// any attached vault holding the id.
+func serveWorkingTreeDocument(
+	w http.ResponseWriter,
+	r *http.Request,
+	deps writeDeps,
+	id string,
+	vault string,
+) {
+	if vault != "" {
+		document, ok := loadDocument(r.Context(), w, deps, id, vault)
 		if !ok {
 			return
 		}
 		writeJSON(w, http.StatusOK, document.view())
+		return
 	}
+	if document, handled, ok := loadAttachedDocument(r.Context(), w, deps, id); handled {
+		if ok {
+			writeJSON(w, http.StatusOK, document.view())
+		}
+		return
+	}
+	document, ok := loadDocument(r.Context(), w, deps, id, "")
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, document.view())
 }
 
 // loadCommittedDocument resolves the id through the index and reads the page as
@@ -258,7 +301,7 @@ func handlePatchTask(deps writeDeps) http.HandlerFunc {
 		if !decodeBodyLimited(w, r, &request, maxTaskBodyBytes) {
 			return
 		}
-		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])
+		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}
@@ -366,7 +409,7 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 		if previous == next {
 			previous = ""
 		}
-		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])
+		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}
@@ -382,7 +425,7 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 			readdressRetry(ctx, w, deps, &document, previous)
 			return
 		}
-		if occupant, found, _ := deps.index.GetTask(next); found &&
+		if occupant, found := readdressOccupant(deps, document, next); found &&
 			occupant.Path != document.item.Path {
 			// A different page already answers to the target. The Path comparison
 			// is what separates that from the task's own title or slug resolving
@@ -413,6 +456,19 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, document.view())
 	}
+}
+
+// readdressOccupant resolves the page that already answers to a re-address
+// target, inside the vault the task being moved belongs to. A primary-only lookup
+// would miss a collision in an attached vault — and would report a collision with
+// a primary page that the move never touches.
+func readdressOccupant(deps writeDeps, doc document, next string) (vaultapi.TaskItem, bool) {
+	if doc.vault == "" || doc.vault == deps.vault {
+		item, found, _ := deps.index.GetTask(next)
+		return item, found
+	}
+	item, _, _, found := deps.index.GetAttachedTaskInVault(doc.vault, next)
+	return item, found
 }
 
 // The metrics_ namespace is not defined here either. lib.TaskPatchFieldAdmitted
@@ -557,12 +613,21 @@ func handlePutTaskContent(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
-		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])
+		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}
 		replaced := replaceBody(string(document.raw), *request.Body)
-		if err := deps.writer.WriteFile(ctx, document.item.Path, []byte(replaced)); err != nil {
+		if document.writer == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error":  "vault_write_unavailable",
+				"reason": "this document was loaded for reading and has no writer",
+				"vault":  document.vault,
+				"path":   document.item.Path,
+			})
+			return
+		}
+		if err := document.writer.WriteFile(ctx, document.item.Path, []byte(replaced)); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{
 				"error":  "git_rest_failed",
 				"reason": err.Error(),
@@ -596,6 +661,19 @@ func replaceBody(raw, body string) string {
 func handleCreateTask(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
+		// A create always lands in the primary vault: the filename is derived from
+		// the title and the occupied-path check reads the primary's tree, so
+		// honouring a vault name here would need that whole path re-derived per
+		// vault. Refusing is the honest answer — falling through would create the
+		// task in the primary vault under a request that named another.
+		if vault := vaultParam(r); vault != "" && vault != deps.vault {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error":  "vault_write_unavailable",
+				"reason": "creating a task in a named non-primary vault is not supported",
+				"vault":  vault,
+			})
+			return
+		}
 		var request createRequest
 		if !decodeBodyLimited(w, r, &request, maxTaskBodyBytes) {
 			return

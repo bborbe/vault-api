@@ -59,7 +59,7 @@ func handlePatchTaskAnswers(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
-		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])
+		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}

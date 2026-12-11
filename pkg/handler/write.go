@@ -71,6 +71,24 @@ type writeDeps struct {
 	differ        vaultapi.Differ
 }
 
+// vaultParam returns the vault a write names, from the ?vault= query parameter.
+// Empty means "the primary vault", which is what every caller that predates
+// multi-vault writes sends.
+func vaultParam(r *http.Request) string {
+	return strings.TrimSpace(r.URL.Query().Get("vault"))
+}
+
+// writerFor returns the writer for a vault, and whether this instance has one.
+// The primary vault always does. An attached vault has one only where the
+// instance can reach its tree (local-write mode); the index holds that map,
+// because it is the same registry that resolves the attached vaults.
+func (deps writeDeps) writerFor(vault string) (gitrest.Client, bool) {
+	if vault == "" || vault == deps.vault {
+		return deps.writer, true
+	}
+	return deps.index.AttachedWriter(vault)
+}
+
 // phaseRequest is the body of PATCH /api/v1/tasks/{id}/phase. ApprovedBy is a
 // pointer so a body that carries the key at all is refused, even when blank.
 type phaseRequest struct {
@@ -115,7 +133,7 @@ func handlePatchPhase(deps writeDeps) http.HandlerFunc {
 			writeRefusalError(w, rules.UnknownPhase(request.Phase), mux.Vars(r)["id"])
 			return
 		}
-		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])
+		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}
@@ -146,7 +164,7 @@ func handlePatchStatus(deps writeDeps) http.HandlerFunc {
 			writeRefusalError(w, rules.UnknownStatus(request.Status), mux.Vars(r)["id"])
 			return
 		}
-		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])
+		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}
@@ -170,7 +188,7 @@ func handleApprove(deps writeDeps) http.HandlerFunc {
 		if !decodeBody(w, r, &request) {
 			return
 		}
-		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])
+		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}
@@ -206,11 +224,21 @@ func handleApprove(deps writeDeps) http.HandlerFunc {
 // bytes it was parsed from, the frontmatter map reads go through, the subset of
 // keys this handler changed, and an optional replacement body. Only `changed` is
 // written back, so every other byte of the frontmatter block survives the write.
+//
+// vault, vaultPath, tasksDir and writer name the vault the page belongs to, so
+// every later step of the write — the body read, the rendered file, the change
+// event — lands in that vault and never in the primary one. They are set from the
+// resolution that found the page, which is why a document can only ever describe
+// one vault.
 type document struct {
 	item        vaultapi.TaskItem
 	raw         []byte
 	frontmatter map[string]any
 	changed     map[string]any
+	vault       string
+	vaultPath   string
+	tasksDir    string
+	writer      gitrest.Client
 	// cleared names keys to remove from the block outright. It is separate from
 	// changed because a removal is not a value: PatchFrontmatter renders a nil
 	// value as `key: null`, which leaves the key present.
@@ -314,12 +342,23 @@ func fenceLine(line []byte) string {
 // loadDocument resolves the id through the index, reads the file, and parses its
 // frontmatter. It writes the failure response itself and reports whether the
 // caller should continue.
+//
+// vault names the vault the caller is writing to: empty means the primary vault,
+// the only one this instance wrote to before multi-vault writes existed. A named
+// vault is resolved inside that vault alone, never by falling back to the
+// primary: an id the named vault does not hold is a 404 even when the primary
+// holds the same id, because a write must not land in a vault the caller did not
+// name.
 func loadDocument(
 	ctx context.Context,
 	w http.ResponseWriter,
 	deps writeDeps,
 	id string,
+	vault string,
 ) (document, bool) {
+	if vault != "" && vault != deps.vault {
+		return loadAttachedWriteDocument(ctx, w, deps, id, vault)
+	}
 	item, found, invalid := deps.index.GetTask(id)
 	if !found {
 		if invalid != "" {
@@ -333,7 +372,55 @@ func loadDocument(
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return document{}, false
 	}
-	return readDocument(ctx, w, deps.store, deps.vaultPath, deps.tasksDir, item)
+	return readDocument(
+		ctx, w, deps.store, deps.vaultPath, deps.tasksDir, deps.vault, deps.writer, item,
+	)
+}
+
+// loadAttachedWriteDocument resolves an id inside one named attached vault, for a
+// write. It answers its own failures:
+//
+//   - 404 when this instance serves no such vault, or that vault holds no such
+//     id — a vault name that does not resolve is never treated as the primary;
+//   - 422 when the attached index knows the id only as invalid frontmatter;
+//   - 503 when the vault is attached but this instance has no writer for it. That
+//     is the git-rest deployment: one GIT_REST_URL addresses one repository, so an
+//     attached vault's file has nowhere to go. Refusing is the only honest answer
+//     — falling back to the primary's writer would commit the attached vault's
+//     page into the primary's repository.
+func loadAttachedWriteDocument(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	id string,
+	vault string,
+) (document, bool) {
+	item, cfg, invalid, found := deps.index.GetAttachedTaskInVault(vault, id)
+	if !found {
+		if invalid != "" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error":  "invalid_frontmatter",
+				"reason": invalid,
+				"path":   id,
+			})
+			return document{}, false
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return document{}, false
+	}
+	writer, ok := deps.writerFor(vault)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error":  "vault_write_unavailable",
+			"reason": "this instance has no writer for the named vault",
+			"vault":  vault,
+			"path":   item.Path,
+		})
+		return document{}, false
+	}
+	return readDocument(
+		ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, writer, item,
+	)
 }
 
 // loadAttachedDocument serves the single-task read for a task that lives in an
@@ -344,6 +431,9 @@ func loadDocument(
 // Without it a multi-vault list would return rows whose own detail read 404s, and
 // the claude-wrapper flagged tick reads every listed task's detail: one 404 there
 // fails the whole tick, for every vault.
+//
+// A read resolves by id alone and needs no writer: it reports the vault it found,
+// and writer stays nil on the document because nothing writes through it.
 func loadAttachedDocument(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -357,18 +447,24 @@ func loadAttachedDocument(
 	if !found {
 		return document{}, false, false
 	}
-	doc, ok = readDocument(ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, item)
+	doc, ok = readDocument(
+		ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, nil, item,
+	)
 	return doc, true, ok
 }
 
 // readDocument reads one indexed task's page from the given vault tree and parses
-// its frontmatter, answering the error itself when either step fails.
+// its frontmatter, answering the error itself when either step fails. The vault
+// it read from is recorded on the document, so the write that follows lands where
+// the page lives.
 func readDocument(
 	ctx context.Context,
 	w http.ResponseWriter,
 	store storage.PageStorage,
 	vaultPath string,
 	tasksDir string,
+	vault string,
+	writer gitrest.Client,
 	item vaultapi.TaskItem,
 ) (document, bool) {
 	// The read goes through the page storage rather than the filesystem, so it
@@ -399,6 +495,10 @@ func readDocument(
 		raw:         raw,
 		frontmatter: frontmatter,
 		changed:     map[string]any{},
+		vault:       vault,
+		vaultPath:   vaultPath,
+		tasksDir:    tasksDir,
+		writer:      writer,
 	}, true
 }
 
@@ -451,7 +551,20 @@ func (d document) write(
 // persist renders the changed keys into the original bytes, hands the file to
 // git-rest and publishes the change event. It answers its own failures and
 // reports whether the caller should go on to write a response.
+//
+// Both the write and the event take the vault the document was loaded from, so a
+// page held by an attached vault is committed to that vault's tree and its event
+// carries that vault's name.
 func (d *document) persist(ctx context.Context, w http.ResponseWriter, deps writeDeps) bool {
+	if d.writer == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error":  "vault_write_unavailable",
+			"reason": "this document was loaded for reading and has no writer",
+			"vault":  d.vault,
+			"path":   d.item.Path,
+		})
+		return false
+	}
 	content, bodyOK := d.withBody()
 	if !bodyOK {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
@@ -482,7 +595,7 @@ func (d *document) persist(ctx context.Context, w http.ResponseWriter, deps writ
 		}
 		rendered = string(renderedBytes)
 	}
-	if err := deps.writer.WriteFile(ctx, d.item.Path, []byte(rendered)); err != nil {
+	if err := d.writer.WriteFile(ctx, d.item.Path, []byte(rendered)); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{
 			"error":  "git_rest_failed",
 			"reason": err.Error(),
@@ -504,7 +617,7 @@ func (d *document) persist(ctx context.Context, w http.ResponseWriter, deps writ
 	// under WithoutCancel keeps a client hanging up from being one of those causes —
 	// only the timeout can end it.
 	publishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
-	err = deps.publisher.PublishChanged(publishCtx, d.task(deps.vault))
+	err = deps.publisher.PublishChanged(publishCtx, d.task(d.vault))
 	cancel()
 	if err != nil {
 		// ErrNotReady is the startup window, not a fault: the producer is still being
