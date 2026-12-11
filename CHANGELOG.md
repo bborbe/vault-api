@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.64.1
 
 - fix: **a page whose frontmatter does not parse is served degraded when its `status:` line is readable, so an open task can never be invisible.** v0.63.0 made an omission *nameable* (`excluded`) and that was not enough: measured 2026-12-11 23:12, `Cut claude-wrapper's 633 MB Allocation-Peak Footprint After the Cache Retention Fix` (`status: next`) was still absent from `GET /api/v1/tasks` while sitting in `excluded` — a consumer that reads the list, which is every consumer, still lost the task. The cause is upstream of `taskItem`: a page the page index cannot parse never becomes an entry, so there was no row to degrade, only a name to report. `buildTasks` now falls back to `degradedTaskItem`, which reads the file directly and recovers only `status` and `phase` by a line scan (`scanFrontmatterFields`, no YAML parser — it must work on exactly the pages a parser rejects). The row carries `degraded: true` and `degraded_reason: "unparseable frontmatter"` so a consumer can tell a page with genuinely empty fields from one whose fields were unreadable, and it leaves `excluded` because it is no longer an omission. A page with no readable status line — a zero-byte file, or one with no frontmatter fence — stays excluded and unserved, so degrading does not turn every broken file into a task. Tests: `pkg/index_test.go` (a broken page with a readable status is served with `status`/`phase` and empty goals, and leaves `excluded`; a zero-byte page is still excluded with `warnings: 1`). Task: 6a732ed4-556b-4864-b556-088cf8235b85
 
