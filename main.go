@@ -439,6 +439,17 @@ func (a *application) gitRestSecret() string {
 // working tree itself in local-write mode, git-rest otherwise.
 func (a *application) fileWriter() vaultapi.FileWriter {
 	if a.LocalWrite {
+		// Say it once, at boot: a set GIT_REST_URL reads as "this instance writes
+		// through git-rest", and it is exactly what a half-finished switch to local
+		// mode leaves behind. Silence here would make the two modes indistinguishable
+		// from the configuration alone.
+		if a.GitRestURL != "" {
+			glog.Warningf(
+				"local-write is on: GIT_REST_URL=%q is ignored for file writes, which land in %q",
+				a.GitRestURL,
+				a.VaultPath,
+			)
+		}
 		return vaultapi.NewLocalFileWriter(a.VaultPath)
 	}
 	return gitrest.NewClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient)
