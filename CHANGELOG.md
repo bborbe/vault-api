@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.64.0
 
 - feat: **`TaskItem` serves `cwd`, `managed_by`, `launcher` and `metrics_sessions` as typed fields.** These four keys had no typed projection, so the only way to read them was `GET /tasks/{id}`'s untyped `frontmatter` map — the coupling the daemons' move onto vault-api exists to delete, and the reason four read-conversion rows could not finish: `cwd` and `managed_by` in the fleet tick's spawn facts, `launcher` in the spawn-cwd resolver, and `metrics_sessions[].session_id` in the session-id set. `MetricsSessions` is always non-nil so a page recording none serialises as `[]` rather than `null`. Tests: `pkg/index_test.go` (a page carrying all four is served with them, in page order; a page carrying none serves three nil pointers and an empty slice), plus the golden `QueryTasks` comparison. Task: ee7e6ce0-689c-4c5f-8cf2-cbc7a2e6679d
 
