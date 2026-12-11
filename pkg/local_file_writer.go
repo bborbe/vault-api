@@ -53,7 +53,7 @@ func (w *localFileWriter) WriteFile(ctx context.Context, filePath string, conten
 		return errors.Wrapf(ctx, err, "resolve write path %q", filePath)
 	}
 	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return errors.Wrapf(ctx, err, "create directory for %q", filePath)
 	}
 	mode := defaultFileMode

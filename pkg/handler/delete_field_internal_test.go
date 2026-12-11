@@ -56,7 +56,12 @@ var _ = Describe("clearableField", func() {
 		// An unrecognised representation fails closed: the gate cannot read it,
 		// so it must not read it as "unflagged".
 		Entry("flag_set_by under a numeric flag", "flag_set_by", map[string]any{"flag": 1}, false),
-		Entry("flag_set_by under a map flag", "flag_set_by", map[string]any{"flag": map[string]any{}}, false),
+		Entry(
+			"flag_set_by under a map flag",
+			"flag_set_by",
+			map[string]any{"flag": map[string]any{}},
+			false,
+		),
 
 		// The row's lifecycle position — moved only by the typed routes that
 		// validate the transition.

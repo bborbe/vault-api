@@ -55,7 +55,9 @@ var _ = Describe("local-write mode", func() {
 	})
 
 	seed := func(relPath, content string) {
-		Expect(os.WriteFile(filepath.Join(vaultPath, relPath), []byte(content), 0o600)).To(Succeed())
+		Expect(
+			os.WriteFile(filepath.Join(vaultPath, relPath), []byte(content), 0o600),
+		).To(Succeed())
 		config := storage.DefaultConfig()
 		config.TasksDir = "25 Tasks"
 		config.GoalsDir = "24 Goals"
