@@ -99,11 +99,22 @@ func clearableField(key string, frontmatter map[string]any) bool {
 	return false
 }
 
-// flagTruthy reports whether a page's `flag` value is a truthy flag. vault-cli
-// writes a real YAML boolean, but older pages carry the string form, so both are
-// read here rather than trusting one representation.
+// flagTruthy reports whether a page's `flag` value must be treated as set. The
+// gate it feeds decides whether provenance may be cleared, so every branch fails
+// closed: only an explicit false — a bool false, or a string that is neither
+// "true" nor "yes" — reads as unset.
+//
+// A real YAML boolean is what vault-cli writes; older pages carry the string
+// form. Any other shape (a number, a map, a list) is not a representation this
+// gate understands, and a value it does not understand must not be read as
+// "unflagged": the PATCH routes accept whatever JSON a caller sends, so treating
+// an unrecognised value as false would let a caller clear the provenance under a
+// flag another reader still honours — the unattributed-flag bypass this gate
+// exists to close.
 func flagTruthy(value any) bool {
 	switch typed := value.(type) {
+	case nil:
+		return false
 	case bool:
 		return typed
 	case string:
@@ -111,8 +122,10 @@ func flagTruthy(value any) bool {
 		case "true", "yes":
 			return true
 		}
+		return false
+	default:
+		return true
 	}
-	return false
 }
 
 // clearKeyAndFlagProvenance removes key, and with `flag` also its provenance.
