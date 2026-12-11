@@ -276,19 +276,25 @@ var _ = Describe("Index", func() {
 		Expect(unionMiss).To(BeEmpty())
 	})
 
-	It("excludes a task with an unknown phase and counts it as a warning", func() {
+	It("serves a task whose phase is not a normalised phase, keeping the raw value", func() {
+		// A legacy page carries the STATUS value in phase:. It is a real task, and
+		// dropping it hid 33 pages from the index on 2026-12-11 — 27 with
+		// `phase: completed`, 4 `aborted`, 1 `ready`, 1 `backlog`, every one of them
+		// absent while the valid-phase control was 99.93% served.
 		writeFile(tasksDir, "Good", taskFrontmatter("status: next", "phase: planning"))
-		writeFile(tasksDir, "Bad", taskFrontmatter("status: next", "phase: completed"))
+		writeFile(tasksDir, "Legacy", taskFrontmatter("status: completed", "phase: completed"))
 		Expect(index.Build(ctx, store)).To(Succeed())
 
 		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
-		Expect(warnings).To(Equal(1))
-		Expect(items).To(HaveLen(1))
-		Expect(items[0].Title).To(Equal("Good"))
+		Expect(warnings).To(Equal(0))
+		Expect(items).To(HaveLen(2))
 
-		_, found, invalid := index.GetTask("Bad")
-		Expect(found).To(BeFalse())
-		Expect(invalid).To(Equal("unknown phase completed"))
+		legacy, found, invalid := index.GetTask("Legacy")
+		Expect(invalid).To(BeEmpty())
+		Expect(found).To(BeTrue())
+		Expect(legacy.Status).To(Equal("completed"))
+		Expect(legacy.Phase).To(BeEmpty())
+		Expect(legacy.PhaseRaw).To(Equal("completed"))
 	})
 
 	It("counts an unparseable task file as a warning", func() {
@@ -369,7 +375,7 @@ var _ = Describe("Index", func() {
 		cluster := "sun"
 		completed := "2026-12-01"
 		tasks, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
-		Expect(warnings).To(Equal(3))
+		Expect(warnings).To(Equal(2))
 		Expect(tasks).To(Equal([]vaultapi.TaskItem{
 			{
 				ID:                     "11111111-1111-1111-1111-111111111111",
@@ -394,6 +400,18 @@ var _ = Describe("Index", func() {
 				OpenQuestions:          []domain.OpenQuestion{},
 			},
 			{
+				ID:            "bad-phase",
+				Title:         "Bad Phase",
+				Path:          "25 Tasks/Bad Phase.md",
+				Status:        "next",
+				PhaseRaw:      "nope",
+				Goals:         []string{},
+				Vault:         "test",
+				UpdatedAt:     modified["Bad Phase"],
+				BlockedBy:     []string{},
+				OpenQuestions: []domain.OpenQuestion{},
+			},
+			{
 				ID:            "beta-task",
 				Title:         "Beta Task",
 				Path:          "25 Tasks/Beta Task.md",
@@ -407,8 +425,13 @@ var _ = Describe("Index", func() {
 		}))
 		_, _, invalid := index.GetTask("Bad Status")
 		Expect(invalid).To(Equal("unknown status bogus"))
-		_, _, invalid = index.GetTask("Bad Phase")
-		Expect(invalid).To(Equal("unknown phase nope"))
+		// Bad Phase is served, not rejected: an unnormalised phase no longer drops
+		// the page, it only leaves the normalised Phase empty.
+		badPhase, found, invalid := index.GetTask("Bad Phase")
+		Expect(invalid).To(BeEmpty())
+		Expect(found).To(BeTrue())
+		Expect(badPhase.Phase).To(BeEmpty())
+		Expect(badPhase.PhaseRaw).To(Equal("nope"))
 		_, _, invalid = index.GetTask("Broken")
 		Expect(invalid).To(Equal("unparseable frontmatter"))
 
