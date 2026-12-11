@@ -162,6 +162,58 @@ var _ = Describe("Task list filters", func() {
 		Expect(titles(body)).To(ConsistOf("Alpha", "Bravo", "Delta"))
 	})
 
+	It("names the excluded pages and scopes the count to the requested vault", func() {
+		// A bare warning count is not attributable, and it used to be summed
+		// across every attached vault while `items` was filtered by `vault` — so
+		// a caller asking for one vault read a count describing a population its
+		// own items could not be reconciled against.
+		primary, primaryRoot := newVault("private-personal", map[string]string{
+			"Alpha":  "status: next\nphase: todo\n",
+			"Broken": "foo: [",
+		})
+		attached, _ := newVault("seibert-brogrammers", map[string]string{
+			"AlsoBroken": "foo: [",
+		})
+		primary.Attach(attached)
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.NewDateTime(2026, 12, 2, 12, 0, 0, 0, time.UTC))
+		scoped := handler.NewHandler(
+			ctx, primary, newTestStore(), secret, primaryRoot, "25 Tasks", "private-personal",
+			&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+		)
+
+		type excludedBody struct {
+			Warnings int `json:"warnings"`
+			Excluded []struct {
+				Vault  string `json:"vault"`
+				Name   string `json:"name"`
+				Reason string `json:"reason"`
+			} `json:"excluded"`
+		}
+		read := func(path string) excludedBody {
+			request := httptest.NewRequest(http.MethodGet, path, bytes.NewBufferString(""))
+			request.Header.Set("X-Gateway-Secret", secret)
+			recorder := httptest.NewRecorder()
+			scoped.ServeHTTP(recorder, request)
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+			var body excludedBody
+			Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+			return body
+		}
+
+		one := read("/api/v1/tasks?vault=private-personal")
+		Expect(one.Excluded).To(HaveLen(1))
+		Expect(one.Excluded[0].Vault).To(Equal("private-personal"))
+		Expect(one.Excluded[0].Name).To(Equal("Broken"))
+		Expect(one.Excluded[0].Reason).To(Equal("unparseable frontmatter"))
+		Expect(one.Warnings).To(Equal(len(one.Excluded)),
+			"the count must describe the rows the response carries")
+
+		all := read("/api/v1/tasks")
+		Expect(all.Excluded).To(HaveLen(2))
+		Expect(all.Warnings).To(Equal(2))
+	})
+
 	It("refuses an unknown filter", func() {
 		recorder := call("/api/v1/tasks?bogus=1")
 		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
