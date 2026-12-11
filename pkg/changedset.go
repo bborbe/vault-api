@@ -182,6 +182,13 @@ func execGit(ctx context.Context, args []string) (string, error) {
 // the caller decides; an unreadable page is skipped, leaving its previous row for
 // the next tick to re-diff, rather than escalating the whole vault to a rebuild.
 // The base advances only after every path in the set has been applied.
+//
+// The diff runs on every call, including when HEAD has not moved since the base.
+// HEAD is not the whole state: a writer edits the working tree long before
+// anything commits it, so a refresh gated on "head == base" would report an empty
+// set for exactly the change the filesystem watcher just announced, and the
+// periodic/dropped-event safety net would be a no-op in local watch mode, where
+// HEAD only moves when git-ai-sync commits.
 func (i *Index) RefreshChanged(
 	ctx context.Context,
 	store storage.PageStorage,
@@ -196,9 +203,6 @@ func (i *Index) RefreshChanged(
 	head := ResolveHead(i.cfg.VaultPath)
 	if head == "" {
 		return 0, 0, stderrors.New("changed-set refresh: the working tree has no resolvable HEAD")
-	}
-	if head == base {
-		return 0, 0, nil
 	}
 
 	start := time.Now()
@@ -230,7 +234,7 @@ func (i *Index) RefreshChanged(
 			base,
 		)
 	} else {
-		i.setIndexedHead(head)
+		i.markRefreshed(head)
 	}
 	glog.Infof(
 		"refresh: %d changed, %d parsed, took=%s, source=diff",
@@ -243,9 +247,9 @@ func (i *Index) RefreshChanged(
 
 // applyChangedPage indexes or removes one page of the changed set and reports
 // whether it was applied. A page that cannot be read is left for the next tick:
-// its row stays as it was, and the base is still advanced for the set, so the
-// next diff re-lists it only if it changed again — which is why a read failure is
-// logged rather than swallowed.
+// its row stays as it was and RefreshChanged leaves the base in place, so the next
+// diff re-lists the path — which is why a read failure is logged rather than
+// swallowed.
 func (i *Index) applyChangedPage(
 	ctx context.Context,
 	store storage.PageStorage,

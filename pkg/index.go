@@ -107,9 +107,10 @@ type Index struct {
 	// finds the HEAD unmoved. It is the index's staleness clock, so a loop that
 	// stopped running shows up as a growing age rather than a frozen one.
 	verifiedAt time.Time
-	// built records whether the last Build succeeded. A failed rebuild leaves the
-	// previous data in place and clears this, so the read path keeps serving while
-	// Readiness reports the index unusable.
+	// built records whether the index is confirmed current: set by a successful
+	// Build or a changed-set refresh, cleared by a failed one. A failed rebuild
+	// leaves the previous data in place and clears this, so the read path keeps
+	// serving while Readiness reports the index unusable.
 	built bool
 	// scanUnavailable records that the last page scan failed with a permission
 	// error. A scan that cannot read the tree leaves the last-good index in place
@@ -569,9 +570,10 @@ func (i *Index) Verify() {
 	i.mu.Unlock()
 }
 
-// Built reports whether the last build succeeded. It is the rebuild trigger for
-// the refresh loop, deliberately narrower than Readiness().Ready: a tree that is
-// stale but unmoved must not make the loop rebuild on every tick.
+// Built reports whether the index is confirmed current — the last build or
+// changed-set refresh succeeded. It is the rebuild trigger for the refresh loop,
+// deliberately narrower than Readiness().Ready: a tree that is stale but unmoved
+// must not make the loop rebuild on every tick.
 func (i *Index) Built() bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
@@ -1870,12 +1872,20 @@ func (i *Index) IndexedHead() string {
 	return i.indexedHead
 }
 
-// setIndexedHead records that the pages the changed-set refresh read are the
+// markRefreshed records that the changed-set refresh brought the index up to the
 // content of head. It is written only after every path in the set was applied, so
 // an interrupted refresh leaves the previous base in place and re-diffs it.
-func (i *Index) setIndexedHead(head string) {
+//
+// It also clears an unbuilt mark left by an earlier failed build and restamps the
+// verification time: the refresh diffed from the last published base and applied
+// every path that differed, so the index it leaves behind does correspond to the
+// working tree. Without this, a pod whose only failure was one build would answer
+// not-ready forever even though the diff kept it current.
+func (i *Index) markRefreshed(head string) {
 	i.mu.Lock()
 	i.indexedHead = head
+	i.built = true
+	i.verifiedAt = time.Now()
 	i.mu.Unlock()
 }
 

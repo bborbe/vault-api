@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -119,6 +120,124 @@ var _ = Describe("ChangedSet", func() {
 
 	It("refuses an empty base with ErrNoIndexedHead", func() {
 		_, err := ChangedSet(ctx, vaultPath, "", []string{"25 Tasks"})
+		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
+	})
+})
+
+var _ = Describe("RefreshChanged", func() {
+	var (
+		ctx       context.Context
+		vaultPath string
+		store     storage.PageStorage
+		index     *Index
+	)
+
+	git := func(args ...string) string {
+		base := make([]string, 0, 4+len(args))
+		base = append(base, "--git-dir", filepath.Join(vaultPath, ".git"), "--work-tree", vaultPath)
+		cmd := exec.Command("git", append(base, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+		return strings.TrimSpace(string(out))
+	}
+
+	writeTask := func(status string) {
+		full := filepath.Join(vaultPath, "25 Tasks", "Alpha.md")
+		Expect(os.MkdirAll(filepath.Dir(full), 0o755)).To(Succeed())
+		content := "---\ntitle: Alpha\nstatus: " + status + "\nphase: execution\n" +
+			"task_identifier: 11111111-1111-1111-1111-111111111111\n---\n"
+		Expect(os.WriteFile(full, []byte(content), 0o644)).To(Succeed())
+	}
+
+	commit := func(message string) {
+		git("add", "-A")
+		git("commit", "-q", "-m", message)
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-refresh")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		for _, dir := range []string{"25 Tasks", "24 Goals", "23 Topics"} {
+			Expect(os.MkdirAll(filepath.Join(vaultPath, dir), 0o755)).To(Succeed())
+		}
+		git("init", "-q")
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		store = storage.NewPageStorage(storageConfig)
+		index = NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, NewNoopMetrics())
+	})
+
+	// The defect this pins: a refresh gated on "head == base" reports an empty set
+	// for the exact change the watcher just announced, because a writer edits the
+	// working tree long before anything commits it.
+	It("applies an uncommitted working-tree change although HEAD has not moved", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.IndexedHead()).To(Equal(ResolveHead(vaultPath)))
+
+		writeTask("completed")
+
+		changed, parsed, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(Equal(1))
+		Expect(parsed).To(Equal(1))
+
+		item, ok, invalid := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(invalid).To(BeEmpty())
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("completed"))
+	})
+
+	It("reports an empty set when neither the tree nor HEAD moved", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		changed, parsed, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(BeZero())
+		Expect(parsed).To(BeZero())
+	})
+
+	It("clears an unbuilt mark once the changed set is applied", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// An earlier build failed; the diff then keeps the index current, so the
+		// pod must stop reporting itself unready.
+		index.mu.Lock()
+		index.built = false
+		index.mu.Unlock()
+		Expect(index.Built()).To(BeFalse())
+
+		writeTask("in_progress")
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Built()).To(BeTrue())
+	})
+
+	It("refuses an index that has never published", func() {
+		writeTask("next")
+		commit("base")
+
+		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
 	})
 })
