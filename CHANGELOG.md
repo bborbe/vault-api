@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.61.0
 
 - fix: **the inbound gate and the git-rest credential are separately configurable.** `main.go` used one `GATEWAY_SECRET` for three roles — the outbound writer client, the outbound ref client and the inbound `/api/v1/*` middleware — so the two jobs could not be set independently: enabling writes (git-rest refuses a request with no secret) gated every headerless reader with `401`, and clearing the variable to unblock those readers broke every write with `502 git_rest_failed`. The new `GIT_REST_SECRET` (flag `--git-rest-secret`) feeds both outbound clients and falls back to `GATEWAY_SECRET` when empty, so a deployment that sets only the legacy variable is unchanged; `GATEWAY_SECRET` now means the inbound gate alone. Setting `GIT_REST_SECRET` and leaving `GATEWAY_SECRET` empty enables file and claim writes while reads stay open; `POST /api/v1/merge` still refuses without `GATEWAY_SECRET`, by design. Tests: `main_internal_test.go`. Task: ed4b0e43-d651-4f87-a98b-78f6e06cce78
 
