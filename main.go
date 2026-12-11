@@ -657,7 +657,7 @@ func (a *application) refresh(
 				return nil
 			case <-ticker.C:
 				current := vaultapi.ResolveHead(a.VaultPath)
-				rebuildOrVerify(ctx, index, store, current, &lastRebuild)
+				rebuildOrVerify(ctx, index, store, &lastRebuild)
 				// Publish after the rebuild, never before it. Building the producer
 				// blocks on an unreachable broker (sarama dials and retries), so
 				// publishing first would stall the index the read path serves for the
@@ -676,22 +676,29 @@ func (a *application) refresh(
 	}
 }
 
-// rebuildOrVerify applies the HEAD-change rebuild rule for one refresh tick.
+// rebuildOrVerify applies one refresh tick.
+//
 // Built(), not Readiness().Ready, gates the first branch: Ready also fails on a
-// stale tree, and rebuilding every tick for a tree that has not moved would spend
-// the file reads the HEAD check exists to avoid.
+// stale tree, and a pod that has not published yet must build.
+//
+// The diff runs on every tick, not only when HEAD moved. A writer edits the working
+// tree long before anything commits it, so a HEAD gate leaves the index one commit
+// behind — and it is the same gate the watch path deliberately does not have. The
+// diff is a `git diff` (tens of milliseconds on a 15k-page vault), which is the
+// whole point of the changed set: replacing a full archive export with a
+// comparison. Running it unconditionally also drains the failed-page set without a
+// separate pending signal, because the next tick re-reads whatever failed.
 //
 // A never-built or failed startup build retries every tick rather than waiting out
-// the rate limit, because until it succeeds the index serves nothing. Once built,
-// a moved HEAD rebuilds only when the rate limit allows it; a skipped rebuild still
-// verifies the index, because otherwise verifiedAt stops advancing and /readiness
-// flips to 503 once StaleAfter (5m by default) passes inside the 10m interval — a
-// self-inflicted outage.
+// the rate limit, because until it succeeds the index serves nothing. A diff
+// failure falls back to a rate-limited full build; a skipped rebuild still verifies
+// the index, because otherwise verifiedAt stops advancing and /readiness flips to
+// 503 once StaleAfter (5m by default) passes inside the interval — a self-inflicted
+// outage.
 func rebuildOrVerify(
 	ctx context.Context,
 	index *vaultapi.Index,
 	store storage.PageStorage,
-	current string,
 	lastRebuild *time.Time,
 ) {
 	if !index.Built() {
@@ -703,16 +710,11 @@ func rebuildOrVerify(
 		*lastRebuild = time.Now()
 		return
 	}
-	// An unmoved HEAD means nothing changed — unless the last refresh left pages it
-	// could not apply. It advances the head even then, so a HEAD comparison alone
-	// would return here forever and the retry set would never drain.
-	if index.Head() == current && !index.PendingRefresh() {
-		index.Verify()
-		return
-	}
 	// Apply only the pages that differ from the commit the index content
 	// corresponds to. This is the deployed path — the pods run without --watch —
 	// so a full archive export here was the whole cost this change removes.
+	// It runs even when HEAD has not moved, because the working tree can change
+	// before anything commits it.
 	_, _, refreshErr := index.RefreshChanged(ctx, store)
 	if refreshErr == nil || stderrors.Is(refreshErr, vaultapi.ErrPartialRefresh) {
 		// A partial refresh is not a reason to rebuild: the base advanced and the
