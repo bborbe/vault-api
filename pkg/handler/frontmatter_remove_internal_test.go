@@ -67,13 +67,21 @@ var _ = Describe("removeFrontmatterKeys", func() {
 	// used to panic, because the block helper appends a newline and the body was
 	// sliced at the extended length.
 	It("handles a frontmatter-only file with no trailing newline", func() {
-		out, err := removeFrontmatterKeys(ctx, []byte("---\nrunning: true\n---"), []string{"running"})
+		out, err := removeFrontmatterKeys(
+			ctx,
+			[]byte("---\nrunning: true\n---"),
+			[]string{"running"},
+		)
 		Expect(err).To(BeNil())
 		Expect(string(out)).To(Equal("---\n---\n"))
 	})
 
 	It("handles a frontmatter-only file with a trailing newline", func() {
-		out, err := removeFrontmatterKeys(ctx, []byte("---\nrunning: true\n---\n"), []string{"running"})
+		out, err := removeFrontmatterKeys(
+			ctx,
+			[]byte("---\nrunning: true\n---\n"),
+			[]string{"running"},
+		)
 		Expect(err).To(BeNil())
 		Expect(string(out)).To(Equal("---\n---\n"))
 	})

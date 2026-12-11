@@ -191,6 +191,40 @@ var _ = Describe("Entity write routes", func() {
 		Expect(writer.calls[0].content).ToNot(ContainSubstring("running:"))
 	})
 
+	It("clears a goal's flag and its provenance", func() {
+		seedGoal(
+			"status: in_progress\nflag: true\n" +
+				"flag_set_by: operator\nflag_set_at: \"2026-12-10T00:00:00Z\"\n",
+		)
+		recorder := call(http.MethodDelete, goalPath+"/fields/flag", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag:"))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag_set_by:"))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag_set_at:"))
+	})
+
+	It("refuses a standalone goal provenance clear under a truthy flag", func() {
+		seedGoal("status: in_progress\nflag: true\nflag_set_by: operator\n")
+		recorder := call(http.MethodDelete, goalPath+"/fields/flag_set_by", "")
+		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
+		Expect(decode(recorder)["error"]).To(Equal("field_not_clearable"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("clears a topic's flag and its provenance", func() {
+		seedTopic(
+			"status: in_progress\nflag: true\n" +
+				"flag_set_by: operator\nflag_set_at: \"2026-12-10T00:00:00Z\"\n",
+		)
+		recorder := call(http.MethodDelete, topicPath+"/fields/flag", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag:"))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag_set_by:"))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("flag_set_at:"))
+	})
+
 	It("approves a goal", func() {
 		seedGoal("status: next\nphase: todo\n")
 		recorder := call(http.MethodPost, goalPath+"/approve", `{"approved_by":"operator"}`)
