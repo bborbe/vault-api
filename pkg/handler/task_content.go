@@ -463,7 +463,7 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 // would miss a collision in an attached vault — and would report a collision with
 // a primary page that the move never touches.
 func readdressOccupant(deps writeDeps, doc document, next string) (vaultapi.TaskItem, bool) {
-	if doc.vault == "" || doc.vault == deps.vault {
+	if deps.isPrimaryVault(doc.vault) {
 		item, found, _ := deps.index.GetTask(next)
 		return item, found
 	}
@@ -667,8 +667,8 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 		// vault. Refusing is the honest answer — falling through would create the
 		// task in the primary vault under a request that named another.
 		if vault := vaultParam(r); !deps.isPrimaryVault(vault) {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-				"error":  "vault_write_unavailable",
+			writeJSON(w, http.StatusNotImplemented, map[string]string{
+				"error":  "vault_write_unsupported",
 				"reason": "creating a task in a named non-primary vault is not supported",
 				"vault":  vault,
 			})

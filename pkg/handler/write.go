@@ -86,8 +86,14 @@ func vaultParam(r *http.Request) string {
 // --event-vault-name away from --vault-name — the one configuration where
 // comparing against the event name alone would answer 404 for every write to the
 // primary vault.
+//
+// The comparison is case-insensitive, like the list queries': a caller that
+// derives its vault name from a config key rather than a registered name sends
+// the title-cased spelling, and the reads it already makes succeed with it.
 func (d writeDeps) isPrimaryVault(vault string) bool {
-	return vault == "" || vault == d.vault || vault == d.index.VaultName()
+	return vault == "" ||
+		strings.EqualFold(vault, d.vault) ||
+		strings.EqualFold(vault, d.index.VaultName())
 }
 
 // writerFor returns the writer for a vault, and whether this instance has one.

@@ -193,11 +193,22 @@ func (i *Index) SetAttachedWriters(writers map[string]gitrest.Client) {
 // AttachedWriter returns the writer for one attached vault, and whether this
 // instance has one. The primary vault's writer is not here: the handler holds it
 // directly, because it exists in every deployment.
+//
+// The lookup is case-insensitive, on the same terms as GetAttachedTaskInVault:
+// the map is keyed by the configured name, while a caller may send the
+// title-cased spelling its own config derived.
 func (i *Index) AttachedWriter(vault string) (gitrest.Client, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	writer, ok := i.attachedWriters[vault]
-	return writer, ok
+	if writer, ok := i.attachedWriters[vault]; ok {
+		return writer, true
+	}
+	for name, writer := range i.attachedWriters {
+		if strings.EqualFold(name, vault) {
+			return writer, true
+		}
+	}
+	return nil, false
 }
 
 // SetChangeSink installs the destination for row-change events. It is called once
@@ -2088,11 +2099,15 @@ func (i *Index) GetAttachedTask(id string) (TaskItem, Config, bool) {
 // cannot mistake a typo'd vault for the primary; it must not fall back there in
 // either case. invalid carries the attached index's own frontmatter verdict, so
 // a write answers 422 exactly as it does for the primary vault.
+//
+// The name comparison is case-insensitive, matching the list queries: a caller
+// that derives the name from a config key sends the title-cased spelling, and the
+// reads it already makes succeed with it.
 func (i *Index) GetAttachedTaskInVault(vault, id string) (
 	item TaskItem, cfg Config, invalid string, found bool,
 ) {
 	for _, extra := range i.attachedIndexes() {
-		if extra.cfg.VaultName != vault {
+		if !strings.EqualFold(extra.cfg.VaultName, vault) {
 			continue
 		}
 		foundItem, found, invalidFrontmatter := extra.GetTask(id)

@@ -83,6 +83,13 @@ var _ = Describe("Multi-vault task writes", func() {
 			"\nstatus: in_progress\nrole: agent\n---\n\nBody\n"
 	}
 
+	// answerablePage carries the section the answers route edits.
+	answerablePage := func(identifier string) string {
+		return "---\ntask_identifier: " + identifier +
+			"\nstatus: in_progress\nrole: agent\n---\n\n" +
+			"# Open Questions\n\n1. Which database?\n2. Which region?\n"
+	}
+
 	patch := func(id, vault string, fields map[string]any) *httptest.ResponseRecorder {
 		body, err := json.Marshal(fields)
 		Expect(err).To(BeNil())
@@ -108,6 +115,25 @@ var _ = Describe("Multi-vault task writes", func() {
 		return ""
 	}
 
+	// call issues one request against the router, naming the vault when asked.
+	call := func(method, path, vault, body string) *httptest.ResponseRecorder {
+		if vault != "" {
+			path += "?vault=" + url.QueryEscape(vault)
+		}
+		request := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		request.Header.Set("X-Gateway-Secret", secret)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	// pageOf returns a vault page's content, so a spec can assert what landed.
+	pageOf := func(root, title string) string {
+		content, err := os.ReadFile(filepath.Join(root, "25 Tasks", title+".md"))
+		Expect(err).To(BeNil())
+		return string(content)
+	}
+
 	BeforeEach(func() {
 		ctx = context.Background()
 		roots = nil
@@ -116,8 +142,9 @@ var _ = Describe("Multi-vault task writes", func() {
 			"Only Primary": taskPage("33333333-3333-3333-3333-333333333333"),
 		})
 		attached, attachedRoot = newVault("private-trading", map[string]string{
-			"Shared Task":  taskPage("22222222-2222-2222-2222-222222222222"),
-			"Only Trading": taskPage("44444444-4444-4444-4444-444444444444"),
+			"Shared Task":     taskPage("22222222-2222-2222-2222-222222222222"),
+			"Only Trading":    taskPage("44444444-4444-4444-4444-444444444444"),
+			"Answerable Task": answerablePage("55555555-5555-5555-5555-555555555555"),
 		})
 		primary.Attach(attached)
 		// The attached vault gets a writer that really lands bytes in ITS tree, so
@@ -280,5 +307,105 @@ var _ = Describe("Multi-vault task writes", func() {
 			Expect(recorder.Code).To(Equal(http.StatusOK), tc.vault)
 			Expect(recorder.Body.String()).To(ContainSubstring(tc.want), tc.vault)
 		}
+	})
+
+	It("writes an answers patch into the named vault's own tree", func() {
+		// The answers route renders its own bytes; it must hand them to the
+		// document's writer, or they land at the attached page's path inside the
+		// primary tree.
+		recorder := call(
+			http.MethodPatch,
+			"/api/v1/tasks/"+url.PathEscape("55555555-5555-5555-5555-555555555555")+"/answers",
+			"private-trading",
+			`{"answers":[{"index":1,"answer":"us-east-1"}]}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK), recorder.Body.String())
+		Expect(pageOf(attachedRoot, "Answerable Task")).
+			To(ContainSubstring("1. Which database? → **us-east-1**"))
+		Expect(primaryWriter.calls).To(BeEmpty())
+	})
+
+	It("replaces the body of a task in the named vault's own tree", func() {
+		recorder := call(
+			http.MethodPut,
+			"/api/v1/tasks/"+url.PathEscape("44444444-4444-4444-4444-444444444444")+"/content",
+			"private-trading",
+			`{"body":"replaced body\n"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK), recorder.Body.String())
+		Expect(pageOf(attachedRoot, "Only Trading")).To(ContainSubstring("replaced body"))
+		Expect(primaryWriter.calls).To(BeEmpty())
+	})
+
+	It("clears a field on a task in the named vault's own tree", func() {
+		// Flag first, so the clear has something to remove and the assertion can
+		// tell a landed clear from a no-op.
+		Expect(patch(
+			"44444444-4444-4444-4444-444444444444", "private-trading",
+			map[string]any{"flag": true},
+		).Code).To(Equal(http.StatusOK))
+		Expect(flagOf(attachedRoot, "Only Trading")).To(Equal("true"))
+
+		recorder := call(
+			http.MethodDelete,
+			"/api/v1/tasks/"+url.PathEscape("44444444-4444-4444-4444-444444444444")+
+				"/fields/flag",
+			"private-trading",
+			"",
+		)
+		Expect(recorder.Code).To(Equal(http.StatusNoContent), recorder.Body.String())
+		Expect(flagOf(attachedRoot, "Only Trading")).To(BeEmpty())
+		Expect(primaryWriter.calls).To(BeEmpty())
+	})
+
+	It("re-addresses a task in the named vault's own tree", func() {
+		recorder := call(
+			http.MethodPost,
+			"/api/v1/tasks/"+url.PathEscape("44444444-4444-4444-4444-444444444444")+
+				"/readdress",
+			"private-trading",
+			`{"task_identifier":"66666666-6666-6666-6666-666666666666"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK), recorder.Body.String())
+		Expect(pageOf(attachedRoot, "Only Trading")).
+			To(ContainSubstring("66666666-6666-6666-6666-666666666666"))
+		Expect(primaryWriter.calls).To(BeEmpty())
+	})
+
+	It("resolves a vault name case-insensitively, like the list queries", func() {
+		recorder := patch(
+			"44444444-4444-4444-4444-444444444444", "PRIVATE-TRADING",
+			map[string]any{"flag": true},
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK), recorder.Body.String())
+		Expect(flagOf(attachedRoot, "Only Trading")).To(Equal("true"))
+		Expect(primaryWriter.calls).To(BeEmpty())
+	})
+
+	It("refuses a goal write naming a non-primary vault", func() {
+		// Goal and topic writes resolve through the primary index and read the
+		// primary tree, so a named non-primary vault is refused rather than
+		// answered with the primary's page.
+		recorder := call(
+			http.MethodPatch,
+			"/api/v1/goals/"+url.PathEscape("Some Goal"),
+			"private-trading",
+			`{"flag":true}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusNotImplemented), recorder.Body.String())
+		Expect(recorder.Body.String()).To(ContainSubstring("vault_write_unsupported"))
+		Expect(primaryWriter.calls).To(BeEmpty())
+	})
+
+	It("refuses a create naming a non-primary vault", func() {
+		recorder := call(
+			http.MethodPost,
+			"/api/v1/tasks",
+			"private-trading",
+			`{"title":"Brand New Task","body":"body\n"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusNotImplemented), recorder.Body.String())
+		Expect(recorder.Body.String()).To(ContainSubstring("vault_write_unsupported"))
+		Expect(primaryWriter.calls).To(BeEmpty())
 	})
 })
