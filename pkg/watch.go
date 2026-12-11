@@ -48,13 +48,17 @@ func WatchTargets(cfg Config) []ops.WatchTarget {
 }
 
 // WatchRefresh runs the local-mode refresh loop: it applies a filesystem event to
-// the one page it names, with no git-HEAD gate, and falls back to a full rebuild
-// off this loop when a change cannot be applied incrementally or a periodic
-// resync is due. onHead is called with the working tree's HEAD after each
-// rebuild, which is where the change-event feed advances its baseline.
+// the one page it names, and when it cannot — a failed read, a dropped event, the
+// periodic resync — it applies the CHANGED SET since the commit the index content
+// corresponds to instead of rebuilding. A full rebuild runs only when no base has
+// published yet (startup) or the diff itself fails. onHead is called with the
+// working tree's HEAD after each refresh, which is where the change-event feed
+// advances its baseline.
 //
 // A full rebuild is never run on this loop: it takes tens of seconds over a large
-// vault, and running it here delayed every change behind it.
+// vault, and running it here delayed every change behind it. The changed-set
+// refresh is what replaced it — it reads only the pages a commit touched, so the
+// periodic path no longer pays for the whole tree.
 //
 // refreshInterval spaces the readiness heartbeat (index.Verify) and bounds the
 // resync; a value <= 0 falls back to 30s.
@@ -118,36 +122,22 @@ func WatchRefresh(
 				glog.Warningf("file watcher stopped, relying on periodic resync: %v", err)
 			}
 		case ev := <-changed:
-			// A task edit or a delete is applied to the one page, not the whole tree:
-			// a full rebuild over a 13k-page vault takes ~16s, which would blow the
-			// freshness budget. A rename arrives as a delete of the old path followed
-			// by a create of the new one, so it is two one-page operations too.
-			if applyOneEvent(ctx, index, store, ev) {
-				index.Verify()
-				continue
-			}
-			if !waitQuiet(ctx, changed) {
+			if !handleChange(ctx, index, store, ev, changed, requestRebuild, onHead) {
 				return nil
 			}
-			requestRebuild()
 		case <-dropped:
-			// A change was lost on the buffer, so a consumer must not keep applying
-			// a stream with a hole in it: announce a resync now, then rebuild and
-			// announce a second one once the index is actually current. The first
-			// resync reloads a view that is still missing the dropped change — the
-			// second is what makes the reload correct, and it is why the rebuild
-			// reports whether it published.
-			index.PublishResync()
-			// Coalesce first: the burst that overflowed the buffer is still landing,
-			// and a rebuild started under it would only abandon its own read.
-			if !waitQuiet(ctx, changed) {
+			if !handleDropped(ctx, index, store, changed, requestRebuildAfterResync, onHead) {
 				return nil
 			}
-			requestRebuildAfterResync()
 		case <-heartbeat.C:
 			index.Verify()
 		case <-resync.C:
-			requestRebuild()
+			// The resync is the safety net for a missed event, and the changed set
+			// from the indexed head is exactly what it needs: no full read, no
+			// abandon race with the writer.
+			if !refreshChanged(ctx, index, store, onHead) {
+				requestRebuild()
+			}
 		}
 	}
 }
@@ -346,6 +336,96 @@ func joinWatcher(done <-chan error) error {
 		return nil
 	}
 	return <-done
+}
+
+// handleChange applies one filesystem event: the one page it names, and — when
+// that page cannot be applied — the changed set since the indexed head. A false
+// return means the loop must exit (ctx was cancelled while coalescing).
+func handleChange(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	ev ops.WatchEvent,
+	changed <-chan ops.WatchEvent,
+	requestRebuild func(),
+	onHead func(string),
+) bool {
+	// A task edit or a delete is applied to the one page, not the whole tree:
+	// a full rebuild over a 13k-page vault takes ~16s, which would blow the
+	// freshness budget. A rename arrives as a delete of the old path followed
+	// by a create of the new one, so it is two one-page operations too.
+	if applyOneEvent(ctx, index, store, ev) {
+		index.Verify()
+		return true
+	}
+	if !waitQuiet(ctx, changed) {
+		return false
+	}
+	if !refreshChanged(ctx, index, store, onHead) {
+		requestRebuild()
+	}
+	return true
+}
+
+// handleDropped answers a dropped event. A consumer must not keep applying a
+// stream with a hole in it, so a resync is announced before and after the catch
+// up. The persisted base already covers everything the missed events would have
+// carried, so the catch-up is one diff, not a whole-vault rebuild; only a missing
+// base (no build has published yet) still needs one. A false return means the
+// loop must exit.
+func handleDropped(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	changed <-chan ops.WatchEvent,
+	requestRebuildAfterResync func(),
+	onHead func(string),
+) bool {
+	index.PublishResync()
+	glog.Warningf("watch: filesystem event dropped; refreshing the changed set")
+	// Coalesce first: the burst that overflowed the buffer is still landing, and a
+	// read started under it would only abandon its own work.
+	if !waitQuiet(ctx, changed) {
+		return false
+	}
+	if refreshChanged(ctx, index, store, onHead) {
+		index.PublishResync()
+		return true
+	}
+	requestRebuildAfterResync()
+	return true
+}
+
+// refreshChanged applies the pages that changed since the commit the index
+// content corresponds to, and reports whether the index is now current. False
+// means the caller must fall back to a full build: no base has published yet, or
+// the diff itself failed. An unreadable page is not a reason to rebuild — the
+// refresh leaves that row as it was and the next tick re-diffs it.
+func refreshChanged(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	onHead func(string),
+) bool {
+	changed, _, err := index.RefreshChanged(ctx, store)
+	if err != nil {
+		if stderrors.Is(err, ErrPartialRefresh) {
+			// The base was left where it was, so the next tick re-lists the pages that
+			// failed. Escalating to a full build would read the whole vault to recover
+			// one page — the cost this path exists to remove — so a partial set is
+			// logged and treated as done for this tick.
+			glog.Warningf("changed-set refresh applied only part of the set: %v", err)
+			return true
+		}
+		if !stderrors.Is(err, ErrNoIndexedHead) {
+			glog.Warningf("changed-set refresh failed: %v", err)
+		}
+		return false
+	}
+	if changed > 0 && onHead != nil {
+		onHead(ResolveHead(index.cfg.VaultPath))
+	}
+	return true
 }
 
 // rebuildIndex rebuilds the index, advances the change-event baseline and reports

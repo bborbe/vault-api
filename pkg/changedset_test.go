@@ -1,0 +1,292 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package vaultapi
+
+import (
+	"context"
+	stderrors "errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/bborbe/vault-cli/pkg/storage"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+)
+
+// These specs live in the internal package because ChangedSet's result type is
+// unexported; they run under the external suite's RunSpecs.
+
+var _ = Describe("ChangedSet", func() {
+	var (
+		ctx       context.Context
+		vaultPath string
+	)
+
+	git := func(args ...string) string {
+		base := make([]string, 0, 4+len(args))
+		base = append(base, "--git-dir", filepath.Join(vaultPath, ".git"), "--work-tree", vaultPath)
+		cmd := exec.Command("git", append(base, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+		return strings.TrimSpace(string(out))
+	}
+
+	write := func(relPath string, content string) {
+		full := filepath.Join(vaultPath, filepath.FromSlash(relPath))
+		Expect(os.MkdirAll(filepath.Dir(full), 0o755)).To(Succeed())
+		Expect(os.WriteFile(full, []byte(content), 0o644)).To(Succeed())
+	}
+
+	commit := func(message string) string {
+		git("add", "-A")
+		git("commit", "-q", "-m", message)
+		return git("rev-parse", "HEAD")
+	}
+
+	names := func(pages []changedPage) []string {
+		out := make([]string, 0, len(pages))
+		for _, page := range pages {
+			out = append(out, page.dir+"/"+page.name)
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-changedset")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o755)).To(Succeed())
+		git("init", "-q")
+		write("25 Tasks/Alpha.md", "---\ntitle: Alpha\n---\n")
+	})
+
+	It("reports committed, working-tree and untracked pages since the base", func() {
+		base := commit("base")
+		write("25 Tasks/Beta.md", "---\ntitle: Beta\n---\n")
+		commit("add beta")
+		write("25 Tasks/Gamma.md", "---\ntitle: Gamma\n---\n") // untracked
+		write("25 Tasks/Alpha.md", "---\ntitle: Alpha\nstatus: next\n---\n")
+
+		pages, err := ChangedSet(ctx, vaultPath, base, []string{"25 Tasks"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(names(pages)).To(ConsistOf(
+			"25 Tasks/Alpha",
+			"25 Tasks/Beta",
+			"25 Tasks/Gamma",
+		))
+	})
+
+	It("reports a rename as the old path and the new path", func() {
+		base := commit("base")
+		git("mv", "25 Tasks/Alpha.md", "25 Tasks/AlphaRenamed.md")
+
+		pages, err := ChangedSet(ctx, vaultPath, base, []string{"25 Tasks"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(names(pages)).To(ConsistOf(
+			"25 Tasks/Alpha",
+			"25 Tasks/AlphaRenamed",
+		))
+	})
+
+	It("reports nothing when the tree has not moved since the base", func() {
+		base := commit("base")
+
+		pages, err := ChangedSet(ctx, vaultPath, base, []string{"25 Tasks"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pages).To(BeEmpty())
+	})
+
+	It("ignores pages outside the configured directories and non-markdown files", func() {
+		base := commit("base")
+		write("25 Tasks/Notes.txt", "not a page")
+		write("50 Knowledge Base/Other.md", "---\ntitle: Other\n---\n")
+
+		pages, err := ChangedSet(ctx, vaultPath, base, []string{"25 Tasks"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pages).To(BeEmpty())
+	})
+
+	It("refuses an empty base with ErrNoIndexedHead", func() {
+		_, err := ChangedSet(ctx, vaultPath, "", []string{"25 Tasks"})
+		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
+	})
+})
+
+var _ = Describe("RefreshChanged", func() {
+	var (
+		ctx       context.Context
+		vaultPath string
+		store     storage.PageStorage
+		index     *Index
+	)
+
+	git := func(args ...string) string {
+		base := make([]string, 0, 4+len(args))
+		base = append(base, "--git-dir", filepath.Join(vaultPath, ".git"), "--work-tree", vaultPath)
+		cmd := exec.Command("git", append(base, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+		return strings.TrimSpace(string(out))
+	}
+
+	writeTask := func(status string) {
+		full := filepath.Join(vaultPath, "25 Tasks", "Alpha.md")
+		Expect(os.MkdirAll(filepath.Dir(full), 0o755)).To(Succeed())
+		content := "---\ntitle: Alpha\nstatus: " + status + "\nphase: execution\n" +
+			"task_identifier: 11111111-1111-1111-1111-111111111111\n---\n"
+		Expect(os.WriteFile(full, []byte(content), 0o644)).To(Succeed())
+	}
+
+	commit := func(message string) {
+		git("add", "-A")
+		git("commit", "-q", "-m", message)
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-refresh")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		for _, dir := range []string{"25 Tasks", "24 Goals", "23 Topics"} {
+			Expect(os.MkdirAll(filepath.Join(vaultPath, dir), 0o755)).To(Succeed())
+		}
+		git("init", "-q")
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		store = storage.NewPageStorage(storageConfig)
+		index = NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, NewNoopMetrics())
+	})
+
+	// The defect this pins: a refresh gated on "head == base" reports an empty set
+	// for the exact change the watcher just announced, because a writer edits the
+	// working tree long before anything commits it.
+	It("applies an uncommitted working-tree change although HEAD has not moved", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.IndexedHead()).To(Equal(ResolveHead(vaultPath)))
+
+		writeTask("completed")
+
+		changed, parsed, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(Equal(1))
+		Expect(parsed).To(Equal(1))
+
+		item, ok, invalid := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(invalid).To(BeEmpty())
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("completed"))
+
+		// The readiness contract: a refresh that caught up must also advance the head
+		// Readiness reports, or /readiness claims index_lagging forever after the
+		// first refresh even though the index is current.
+		Expect(index.Head()).To(Equal(ResolveHead(vaultPath)))
+		Expect(index.Readiness().IndexLagging).To(BeFalse())
+	})
+
+	// The readiness contract on the path that actually moves HEAD: a commit lands,
+	// the refresh catches up, and /readiness must stop reporting index_lagging.
+	It("advances the head Readiness reports when a commit lands", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		base := ResolveHead(vaultPath)
+
+		writeTask("completed")
+		commit("completed")
+		Expect(ResolveHead(vaultPath)).NotTo(Equal(base))
+
+		changed, parsed, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(Equal(1))
+		Expect(parsed).To(Equal(1))
+
+		readiness := index.Readiness()
+		Expect(readiness.Head).To(Equal(ResolveHead(vaultPath)))
+		Expect(readiness.IndexLagging).To(BeFalse())
+	})
+
+	// The removers key on the vault-relative path a row carries, so a delete built
+	// from the absolute path matched nothing and left the row behind while the base
+	// advanced past it.
+	It("removes a deleted page from the index", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, ok, _ := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeTrue())
+
+		Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks", "Alpha.md"))).To(Succeed())
+
+		changed, parsed, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(Equal(1))
+		Expect(parsed).To(Equal(1))
+
+		_, ok, _ = index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeFalse())
+	})
+
+	It("reports an empty set when neither the tree nor HEAD moved", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		changed, parsed, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(BeZero())
+		Expect(parsed).To(BeZero())
+	})
+
+	It("clears an unbuilt mark once the changed set is applied", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// An earlier build failed; the diff then keeps the index current, so the
+		// pod must stop reporting itself unready.
+		index.mu.Lock()
+		index.built = false
+		index.mu.Unlock()
+		Expect(index.Built()).To(BeFalse())
+
+		writeTask("in_progress")
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Built()).To(BeTrue())
+	})
+
+	It("refuses an index that has never published", func() {
+		writeTask("next")
+		commit("base")
+
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
+	})
+})
