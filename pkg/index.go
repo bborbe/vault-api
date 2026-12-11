@@ -1041,7 +1041,29 @@ func (i *Index) taskItem(
 		FlagSetBy:       task.GetString("flag_set_by"),
 		FlagSetAt:       task.GetTime("flag_set_at"),
 		OpenQuestions:   nonNilOpenQuestions(openQuestions),
+		// The four fields a consumer would otherwise read out of the record
+		// endpoint's untyped frontmatter map. Projected from the same parsed page
+		// as everything above, so carrying them costs no additional read.
+		Cwd:             optionalString(task.GetString("cwd")),
+		ManagedBy:       optionalString(task.GetString("managed_by")),
+		Launcher:        optionalString(task.GetString("launcher")),
+		MetricsSessions: metricsSessionIDs(task.MetricsSessions()),
 	}, "", true
+}
+
+// metricsSessionIDs returns the session id of every recorded metrics session, in
+// page order, or an empty non-nil slice. Entries carrying no id are skipped
+// rather than appended as "", so a caller joining on the set never matches the
+// empty string.
+func metricsSessionIDs(sessions []domain.MetricsSession) []string {
+	ids := make([]string, 0, len(sessions))
+	for _, session := range sessions {
+		if session.SessionID == "" {
+			continue
+		}
+		ids = append(ids, session.SessionID)
+	}
+	return ids
 }
 
 // dateString renders a frontmatter date the way vault-cli's own JSON does:

@@ -398,29 +398,32 @@ var _ = Describe("Index", func() {
 				CompletedDate:          &completed,
 				BlockedBy:              []string{},
 				OpenQuestions:          []domain.OpenQuestion{},
+				MetricsSessions:        []string{},
 			},
 			{
-				ID:            "bad-phase",
-				Title:         "Bad Phase",
-				Path:          "25 Tasks/Bad Phase.md",
-				Status:        "next",
-				PhaseRaw:      "nope",
-				Goals:         []string{},
-				Vault:         "test",
-				UpdatedAt:     modified["Bad Phase"],
-				BlockedBy:     []string{},
-				OpenQuestions: []domain.OpenQuestion{},
+				ID:              "bad-phase",
+				Title:           "Bad Phase",
+				Path:            "25 Tasks/Bad Phase.md",
+				Status:          "next",
+				PhaseRaw:        "nope",
+				Goals:           []string{},
+				Vault:           "test",
+				UpdatedAt:       modified["Bad Phase"],
+				BlockedBy:       []string{},
+				OpenQuestions:   []domain.OpenQuestion{},
+				MetricsSessions: []string{},
 			},
 			{
-				ID:            "beta-task",
-				Title:         "Beta Task",
-				Path:          "25 Tasks/Beta Task.md",
-				Status:        "next",
-				Goals:         []string{},
-				Vault:         "test",
-				UpdatedAt:     modified["Beta Task"],
-				BlockedBy:     []string{},
-				OpenQuestions: []domain.OpenQuestion{},
+				ID:              "beta-task",
+				Title:           "Beta Task",
+				Path:            "25 Tasks/Beta Task.md",
+				Status:          "next",
+				Goals:           []string{},
+				Vault:           "test",
+				UpdatedAt:       modified["Beta Task"],
+				BlockedBy:       []string{},
+				OpenQuestions:   []domain.OpenQuestion{},
+				MetricsSessions: []string{},
 			},
 		}))
 		_, _, invalid := index.GetTask("Bad Status")
@@ -551,6 +554,51 @@ var _ = Describe("Index", func() {
 		Expect(task.StopDate).To(BeNil())
 		Expect(task.FlagSetBy).To(Equal(""))
 		Expect(task.FlagSetAt).To(BeNil())
+	})
+
+	It("carries a task's cwd, managed_by, launcher and metrics session ids", func() {
+		writeFile(
+			tasksDir,
+			"Spawning Task",
+			"---\nstatus: in_progress\nphase: execution\n"+
+				"cwd: /x\nmanaged_by: m\nlauncher: cc-private\n"+
+				"metrics_sessions:\n"+
+				"    - session_id: s-one\n      started_at: 2026-12-11T10:00:00+01:00\n"+
+				"    - session_id: s-two\n      started_at: 2026-12-11T11:00:00+01:00\n"+
+				"---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		task, found, _ := index.GetTask("spawning-task")
+		Expect(found).To(BeTrue())
+		Expect(task.Cwd).NotTo(BeNil())
+		Expect(*task.Cwd).To(Equal("/x"))
+		Expect(task.ManagedBy).NotTo(BeNil())
+		Expect(*task.ManagedBy).To(Equal("m"))
+		Expect(task.Launcher).NotTo(BeNil())
+		Expect(*task.Launcher).To(Equal("cc-private"))
+		// Both entries, in page order — a consumer resolving "which sessions
+		// worked this row" needs the whole set, not the first or the last.
+		Expect(task.MetricsSessions).To(Equal([]string{"s-one", "s-two"}))
+	})
+
+	It("leaves the four spawning fields empty when the page declares none", func() {
+		writeFile(
+			tasksDir,
+			"Plain Task",
+			"---\nstatus: in_progress\nphase: execution\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		task, found, _ := index.GetTask("plain-task")
+		Expect(found).To(BeTrue())
+		Expect(task.Cwd).To(BeNil())
+		Expect(task.ManagedBy).To(BeNil())
+		Expect(task.Launcher).To(BeNil())
+		// [] rather than nil: the field must serialise as [] and never as null,
+		// so a consumer can range over it without a nil check.
+		Expect(task.MetricsSessions).NotTo(BeNil())
+		Expect(task.MetricsSessions).To(BeEmpty())
 	})
 
 	It("leaves a goal's stopped marker false when the page declares none", func() {
