@@ -297,6 +297,51 @@ var _ = Describe("Index", func() {
 		Expect(legacy.PhaseRaw).To(Equal("completed"))
 	})
 
+	It("serves a page whose frontmatter does not parse but whose status is readable", func() {
+		// An unescaped apostrophe in a single-quoted scalar is one character away
+		// from valid, and it dropped an OPEN `next` task from 15,535 served rows
+		// on 2026-12-11. The page index cannot parse it, so nothing reached
+		// taskItem and the task was simply absent — visible only once the API
+		// started naming its exclusions. Naming is not serving: the row is now
+		// built from a line scan so an open task is never invisible.
+		writeFile(tasksDir, "Good", taskFrontmatter("status: next", "phase: todo"))
+		writeFile(
+			tasksDir,
+			"Broken",
+			"---\nstatus: next\nphase: todo\ngoals:\n    - '[[It's Bad]]'\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(warnings).To(Equal(0), "a degraded-served page is not an omission")
+		Expect(items).To(HaveLen(2))
+
+		degraded, found, invalid := index.GetTask("Broken")
+		Expect(invalid).To(BeEmpty())
+		Expect(found).To(BeTrue())
+		Expect(degraded.Status).To(Equal("next"))
+		Expect(degraded.Phase).To(Equal("todo"))
+		Expect(degraded.Degraded).To(BeTrue())
+		Expect(degraded.DegradedReason).To(Equal("unparseable frontmatter"))
+		Expect(degraded.Goals).To(BeEmpty(), "only status and phase survive a line scan")
+
+		Expect(index.ExcludedTasks(nil)).To(BeEmpty(),
+			"a served page leaves the excluded list")
+	})
+
+	It("still excludes a page with no readable status line", func() {
+		// The negative half: a zero-byte page has no frontmatter fence and no
+		// status, so there is nothing to serve. Degrading must not turn every
+		// unparseable file into a task.
+		writeFile(tasksDir, "Empty", "")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(BeEmpty())
+		Expect(warnings).To(Equal(1))
+		Expect(index.ExcludedTasks(nil)).To(HaveLen(1))
+	})
+
 	It("counts an unparseable task file as a warning", func() {
 		writeFile(tasksDir, "Broken", "---\nfoo: [\n---\n\nBody\n")
 		Expect(index.Build(ctx, store)).To(Succeed())
@@ -308,6 +353,40 @@ var _ = Describe("Index", func() {
 		_, found, invalid := index.GetTask("broken")
 		Expect(found).To(BeFalse())
 		Expect(invalid).To(Equal("unparseable frontmatter"))
+	})
+
+	It("names an excluded page once, so an omission is attributable", func() {
+		// The bare warning count is not attributable: an open task whose
+		// frontmatter fails to parse was excluded exactly like a completed page
+		// with an unknown status, and the API reported both as one integer.
+		// Measured 2026-12-11: an open `next` task was missing from 15,527 served
+		// titles behind `warnings: 46`.
+		writeFile(tasksDir, "Alpha", taskFrontmatter("status: next"))
+		writeFile(tasksDir, "Broken", "---\nfoo: [\n---\n\nBody\n")
+		writeFile(tasksDir, "Odd Status", taskFrontmatter("status: nope"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		excluded := index.ExcludedTasks(nil)
+		Expect(excluded).To(Equal([]vaultapi.ExcludedPage{
+			{Vault: "test", Name: "Broken", Reason: "unparseable frontmatter"},
+			{Vault: "test", Name: "Odd Status", Reason: "unknown status nope"},
+		}))
+
+		_, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(warnings).To(Equal(len(excluded)),
+			"the count and the named rows must describe the same population")
+	})
+
+	It("scopes the excluded pages to the requested vault", func() {
+		// An unfiltered request reports every served vault; a `vault=` request
+		// reports only that one. A count covering vaults the caller did not ask
+		// for describes a population its own items cannot be reconciled against.
+		writeFile(tasksDir, "Broken", "---\nfoo: [\n---\n\nBody\n")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		Expect(index.ExcludedTasks(nil)).To(HaveLen(1))
+		Expect(index.ExcludedTasks([]string{"test"})).To(HaveLen(1))
+		Expect(index.ExcludedTasks([]string{"elsewhere"})).To(BeEmpty())
 	})
 
 	It("serves repeated queries without reading files again", func() {
@@ -398,29 +477,32 @@ var _ = Describe("Index", func() {
 				CompletedDate:          &completed,
 				BlockedBy:              []string{},
 				OpenQuestions:          []domain.OpenQuestion{},
+				MetricsSessions:        []string{},
 			},
 			{
-				ID:            "bad-phase",
-				Title:         "Bad Phase",
-				Path:          "25 Tasks/Bad Phase.md",
-				Status:        "next",
-				PhaseRaw:      "nope",
-				Goals:         []string{},
-				Vault:         "test",
-				UpdatedAt:     modified["Bad Phase"],
-				BlockedBy:     []string{},
-				OpenQuestions: []domain.OpenQuestion{},
+				ID:              "bad-phase",
+				Title:           "Bad Phase",
+				Path:            "25 Tasks/Bad Phase.md",
+				Status:          "next",
+				PhaseRaw:        "nope",
+				Goals:           []string{},
+				Vault:           "test",
+				UpdatedAt:       modified["Bad Phase"],
+				BlockedBy:       []string{},
+				OpenQuestions:   []domain.OpenQuestion{},
+				MetricsSessions: []string{},
 			},
 			{
-				ID:            "beta-task",
-				Title:         "Beta Task",
-				Path:          "25 Tasks/Beta Task.md",
-				Status:        "next",
-				Goals:         []string{},
-				Vault:         "test",
-				UpdatedAt:     modified["Beta Task"],
-				BlockedBy:     []string{},
-				OpenQuestions: []domain.OpenQuestion{},
+				ID:              "beta-task",
+				Title:           "Beta Task",
+				Path:            "25 Tasks/Beta Task.md",
+				Status:          "next",
+				Goals:           []string{},
+				Vault:           "test",
+				UpdatedAt:       modified["Beta Task"],
+				BlockedBy:       []string{},
+				OpenQuestions:   []domain.OpenQuestion{},
+				MetricsSessions: []string{},
 			},
 		}))
 		_, _, invalid := index.GetTask("Bad Status")
@@ -551,6 +633,51 @@ var _ = Describe("Index", func() {
 		Expect(task.StopDate).To(BeNil())
 		Expect(task.FlagSetBy).To(Equal(""))
 		Expect(task.FlagSetAt).To(BeNil())
+	})
+
+	It("carries a task's cwd, managed_by, launcher and metrics session ids", func() {
+		writeFile(
+			tasksDir,
+			"Spawning Task",
+			"---\nstatus: in_progress\nphase: execution\n"+
+				"cwd: /x\nmanaged_by: m\nlauncher: cc-private\n"+
+				"metrics_sessions:\n"+
+				"    - session_id: s-one\n      started_at: 2026-12-11T10:00:00+01:00\n"+
+				"    - session_id: s-two\n      started_at: 2026-12-11T11:00:00+01:00\n"+
+				"---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		task, found, _ := index.GetTask("spawning-task")
+		Expect(found).To(BeTrue())
+		Expect(task.Cwd).NotTo(BeNil())
+		Expect(*task.Cwd).To(Equal("/x"))
+		Expect(task.ManagedBy).NotTo(BeNil())
+		Expect(*task.ManagedBy).To(Equal("m"))
+		Expect(task.Launcher).NotTo(BeNil())
+		Expect(*task.Launcher).To(Equal("cc-private"))
+		// Both entries, in page order — a consumer resolving "which sessions
+		// worked this row" needs the whole set, not the first or the last.
+		Expect(task.MetricsSessions).To(Equal([]string{"s-one", "s-two"}))
+	})
+
+	It("leaves the four spawning fields empty when the page declares none", func() {
+		writeFile(
+			tasksDir,
+			"Plain Task",
+			"---\nstatus: in_progress\nphase: execution\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		task, found, _ := index.GetTask("plain-task")
+		Expect(found).To(BeTrue())
+		Expect(task.Cwd).To(BeNil())
+		Expect(task.ManagedBy).To(BeNil())
+		Expect(task.Launcher).To(BeNil())
+		// [] rather than nil: the field must serialise as [] and never as null,
+		// so a consumer can range over it without a nil check.
+		Expect(task.MetricsSessions).NotTo(BeNil())
+		Expect(task.MetricsSessions).To(BeEmpty())
 	})
 
 	It("leaves a goal's stopped marker false when the page declares none", func() {

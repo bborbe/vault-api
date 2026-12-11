@@ -733,6 +733,19 @@ func (i *Index) buildTasks(
 		if _, ok := readable[name]; ok {
 			continue
 		}
+		// A page the page index could not parse is still a page, and it may
+		// carry an open status. Dropping it here is how an open `next` task
+		// vanished from the API with nothing serving it: measured 2026-12-11,
+		// `Cut claude-wrapper's 633 MB …` was absent from 15,535 served rows
+		// while its frontmatter was one unescaped apostrophe away from valid.
+		// Serve it degraded — status and phase only — so an open task is never
+		// invisible. A page with no readable status line stays excluded.
+		if item, ok := i.degradedTaskItem(name, root); ok {
+			idx := len(tasks)
+			tasks = append(tasks, item)
+			registerTask(byID, sets, item, idx)
+			continue
+		}
 		warnings++
 		invalid[slugify(name)] = "unparseable frontmatter"
 		invalid[name] = "unparseable frontmatter"
@@ -1067,7 +1080,112 @@ func (i *Index) taskItem(
 		FlagSetBy:       task.GetString("flag_set_by"),
 		FlagSetAt:       task.GetTime("flag_set_at"),
 		OpenQuestions:   nonNilOpenQuestions(openQuestions),
+		// The four fields a consumer would otherwise read out of the record
+		// endpoint's untyped frontmatter map. Projected from the same parsed page
+		// as everything above, so carrying them costs no additional read.
+		Cwd:             optionalString(task.GetString("cwd")),
+		ManagedBy:       optionalString(task.GetString("managed_by")),
+		Launcher:        optionalString(task.GetString("launcher")),
+		MetricsSessions: metricsSessionIDs(task.MetricsSessions()),
 	}, "", true
+}
+
+// metricsSessionIDs returns the session id of every recorded metrics session, in
+// page order, or an empty non-nil slice. Entries carrying no id are skipped
+// rather than appended as "", so a caller joining on the set never matches the
+// empty string.
+func metricsSessionIDs(sessions []domain.MetricsSession) []string {
+	ids := make([]string, 0, len(sessions))
+	for _, session := range sessions {
+		if session.SessionID == "" {
+			continue
+		}
+		ids = append(ids, session.SessionID)
+	}
+	return ids
+}
+
+// degradedTaskItem builds a task row for a page the page index could not parse.
+// It reads the file directly and takes only what a plain line scan can recover —
+// `status` and `phase` — so a page whose YAML is malformed but whose status is
+// legible is still served. Every other field is absent, which is the honest
+// reading: the page's frontmatter did not parse, so nothing else in it is known.
+//
+// ok is false when the page yields no readable status, which is the case for a
+// file with no frontmatter fence at all (a zero-byte page) or one whose status
+// line is missing. Such a page is not a task and stays in the warnings.
+func (i *Index) degradedTaskItem(name, root string) (TaskItem, bool) {
+	path := filepath.Join(root, i.cfg.TasksDir, name+".md")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return TaskItem{}, false
+	}
+	fields := scanFrontmatterFields(string(content))
+	rawStatus := fields["status"]
+	if rawStatus == "" {
+		return TaskItem{}, false
+	}
+	status, ok := domain.NormalizeTaskStatus(rawStatus)
+	if !ok {
+		return TaskItem{}, false
+	}
+	phase := ""
+	phaseRaw := ""
+	if rawPhase := fields["phase"]; rawPhase != "" {
+		if normalized, valid := domain.NormalizeTaskPhase(rawPhase); valid {
+			phase = string(normalized)
+		} else {
+			phaseRaw = rawPhase
+		}
+	}
+	var updatedAt *time.Time
+	if info, statErr := os.Stat(path); statErr == nil {
+		modified := info.ModTime()
+		updatedAt = &modified
+	}
+	return TaskItem{
+		ID:             name,
+		Title:          name,
+		Path:           relPath(root, path),
+		Status:         string(status),
+		Phase:          phase,
+		PhaseRaw:       phaseRaw,
+		Goals:          []string{},
+		Vault:          i.cfg.VaultName,
+		UpdatedAt:      updatedAt,
+		OpenQuestions:  []domain.OpenQuestion{},
+		BlockedBy:      []string{},
+		Degraded:       true,
+		DegradedReason: "unparseable frontmatter",
+	}, true
+}
+
+// scanFrontmatterFields reads the top-level `key: value` pairs of a page's
+// frontmatter without a YAML parser, so it works on exactly the pages a parser
+// rejects. It stops at the closing fence and ignores indented lines, which are
+// nested values rather than top-level keys. Values keep their scalar form with
+// surrounding quotes trimmed.
+func scanFrontmatterFields(content string) map[string]string {
+	fields := map[string]string{}
+	lines := strings.Split(content, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return fields
+	}
+	for _, line := range lines[1:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" {
+			break
+		}
+		if line != trimmed || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		key, value, found := strings.Cut(trimmed, ":")
+		if !found {
+			continue
+		}
+		fields[strings.TrimSpace(key)] = strings.Trim(strings.TrimSpace(value), `"'`)
+	}
+	return fields
 }
 
 // dateString renders a frontmatter date the way vault-cli's own JSON does:
@@ -1461,6 +1579,78 @@ func (i *Index) QueryTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 		age = max(age, extraAge)
 	}
 	return items, warnings, age
+}
+
+// ExcludedTasks names every page this index dropped from the task set, with the
+// reason it was dropped, narrowed to the given vaults. An empty vaults means
+// every vault this index serves — the primary first, then each attached one.
+//
+// It exists because the bare warning count is not attributable. A page carrying
+// an open status whose frontmatter fails to parse is excluded exactly like a
+// completed page with a retired phase, and the API reported both as one integer,
+// so an open task could vanish with nothing naming it. Measured 2026-12-11: an
+// open `next` task was missing from 15,527 served titles behind `warnings: 46`.
+func (i *Index) ExcludedTasks(vaults []string) []ExcludedPage {
+	wanted := make(map[string]struct{}, len(vaults))
+	for _, vault := range vaults {
+		if vault != "" {
+			wanted[vault] = struct{}{}
+		}
+	}
+	include := func(vault string) bool {
+		if len(wanted) == 0 {
+			return true
+		}
+		_, ok := wanted[vault]
+		return ok
+	}
+	var excluded []ExcludedPage
+	i.mu.RLock()
+	if include(i.cfg.VaultName) {
+		excluded = append(excluded, excludedPagesOf(i.cfg.VaultName, i.invalidTasks)...)
+	}
+	i.mu.RUnlock()
+	for _, extra := range i.attachedIndexes() {
+		if !include(extra.cfg.VaultName) {
+			continue
+		}
+		extra.mu.RLock()
+		excluded = append(excluded, excludedPagesOf(extra.cfg.VaultName, extra.invalidTasks)...)
+		extra.mu.RUnlock()
+	}
+	sort.Slice(excluded, func(a, b int) bool {
+		if excluded[a].Vault != excluded[b].Vault {
+			return excluded[a].Vault < excluded[b].Vault
+		}
+		return excluded[a].Name < excluded[b].Name
+	})
+	return excluded
+}
+
+// excludedPagesOf turns one index's invalid map into one row per excluded page.
+// The map holds each page under its name AND its slug, so a reader counting rows
+// must drop the slug duplicate or it reports two pages where the index dropped
+// one. A page whose real name already is its slug is kept: only a key that
+// differs from its own slug can be the duplicate.
+func excludedPagesOf(vault string, invalid map[string]string) []ExcludedPage {
+	keys := make([]string, 0, len(invalid))
+	for key := range invalid {
+		keys = append(keys, key)
+	}
+	slugOwner := make(map[string]string, len(keys))
+	for _, key := range keys {
+		if slug := slugify(key); slug != key {
+			slugOwner[slug] = key
+		}
+	}
+	excluded := make([]ExcludedPage, 0, len(keys))
+	for _, key := range keys {
+		if _, duplicated := slugOwner[key]; duplicated {
+			continue
+		}
+		excluded = append(excluded, ExcludedPage{Vault: vault, Name: key, Reason: invalid[key]})
+	}
+	return excluded
 }
 
 // queryOwnTasks answers the task query from this index alone, without the
