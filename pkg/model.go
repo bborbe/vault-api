@@ -119,6 +119,14 @@ type TaskItem struct {
 	// OpenQuestions is the task's Open Questions section in section order, always
 	// non-nil so a task with none serialises as [] rather than null.
 	OpenQuestions []domain.OpenQuestion `json:"open_questions"`
+	// PhaseRaw carries the page's `phase:` verbatim when it is not a normalised
+	// task phase, and is empty otherwise. Legacy pages carry the STATUS value in
+	// the phase field (`completed`, `aborted`, `ready`, `backlog`); those pages are
+	// real tasks, so they are served with an empty normalised Phase rather than
+	// dropped, and this field keeps the value the page actually said. Empty for
+	// every page whose phase normalised, so a reader can tell "no phase" from "a
+	// phase this index could not normalise".
+	PhaseRaw string `json:"phase_raw,omitempty"`
 }
 
 // IsTerminalStatus reports whether a task status ends the task's life. The vault
