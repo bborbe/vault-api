@@ -713,10 +713,10 @@ func rebuildOrVerify(
 	// Apply only the pages that differ from the commit the index content
 	// corresponds to. This is the deployed path — the pods run without --watch —
 	// so a full archive export here was the whole cost this change removes.
-	if _, _, err := index.RefreshChanged(ctx, store); err == nil ||
-		stderrors.Is(err, vaultapi.ErrPartialRefresh) {
+	_, _, refreshErr := index.RefreshChanged(ctx, store)
+	if refreshErr == nil || stderrors.Is(refreshErr, vaultapi.ErrPartialRefresh) {
 		// A partial refresh is not a reason to rebuild: the base advanced and the
-		// failed pages are carried in the retry set.
+		// failed pages are re-read as ghosts on the next tick.
 		return
 	}
 	// No base has published yet, or the diff itself failed: a full build is the only
@@ -726,7 +726,14 @@ func rebuildOrVerify(
 			glog.Warningf("index rebuild failed: %v", err)
 		}
 		*lastRebuild = time.Now()
+		return
 	}
+	// The rate limit deferred the rebuild. Record the failure and keep the loop's
+	// liveness signal moving: leaving verifiedAt untouched would let it age past
+	// StaleAfter and flip /readiness to 503 over a transient git error, while the
+	// index is still serving.
+	glog.Warningf("changed-set refresh failed: %v", refreshErr)
+	index.Verify()
 }
 
 // watchRefresh is the local-mode refresh: the filesystem watch drives rebuilds,
