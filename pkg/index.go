@@ -970,13 +970,25 @@ func (i *Index) taskItem(
 		return TaskItem{}, "unknown status " + rawStatus, false
 	}
 
+	// A page whose phase is not a normalised task phase is still a real task.
+	// Legacy pages carry the STATUS value here (`completed`, `aborted`, `ready`,
+	// `backlog`), and dropping them hid 33 pages from the index on 2026-12-11 —
+	// every page with `phase: completed` (27), `aborted` (4), `ready` (1) and
+	// `backlog` (1), while the valid-phase control was 99.93% served. The page is
+	// served with an empty normalised phase and the raw value kept, so a consumer
+	// can still read what the page said.
+	//
+	// The sibling `status` rule above is deliberately unchanged: no page is
+	// currently dropped by it, so widening it would be a guess rather than a fix.
 	phase := ""
+	phaseRaw := ""
 	if rawPhase := task.GetString("phase"); rawPhase != "" {
 		normalized, ok := domain.NormalizeTaskPhase(rawPhase)
-		if !ok {
-			return TaskItem{}, "unknown phase " + rawPhase, false
+		if ok {
+			phase = string(normalized)
+		} else {
+			phaseRaw = rawPhase
 		}
-		phase = string(normalized)
 	}
 
 	id := task.TaskIdentifier()
@@ -994,6 +1006,7 @@ func (i *Index) taskItem(
 		Path:                   relPath(root, page.FilePath),
 		Status:                 string(status),
 		Phase:                  phase,
+		PhaseRaw:               phaseRaw,
 		TaskType:               task.GetString("task_type"),
 		ShortID:                task.GetString("short_id"),
 		Stage:                  task.GetString("stage"),
