@@ -703,7 +703,10 @@ func rebuildOrVerify(
 		*lastRebuild = time.Now()
 		return
 	}
-	if index.Head() == current {
+	// An unmoved HEAD means nothing changed — unless the last refresh left pages it
+	// could not apply. It advances the head even then, so a HEAD comparison alone
+	// would return here forever and the retry set would never drain.
+	if index.Head() == current && !index.PendingRefresh() {
 		index.Verify()
 		return
 	}

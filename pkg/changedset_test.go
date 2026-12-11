@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -20,6 +21,27 @@ import (
 
 // These specs live in the internal package because ChangedSet's result type is
 // unexported; they run under the external suite's RunSpecs.
+
+// flakyStore fails the first read of one page, so a refresh leaves it in the retry
+// set without needing an unparseable file on disk.
+type flakyStore struct {
+	storage.PageStorage
+	failName string
+	failed   bool
+}
+
+func (s *flakyStore) ReadPage(
+	ctx context.Context,
+	vaultPath string,
+	dir string,
+	name string,
+) (*domain.Page, error) {
+	if name == s.failName && !s.failed {
+		s.failed = true
+		return nil, stderrors.New("transient read failure")
+	}
+	return s.PageStorage.ReadPage(ctx, vaultPath, dir, name)
+}
 
 var _ = Describe("ChangedSet", func() {
 	var (
@@ -303,6 +325,31 @@ var _ = Describe("RefreshChanged", func() {
 		item, ok, _ = index.GetTask("11111111-1111-1111-1111-111111111111")
 		Expect(ok).To(BeTrue())
 		Expect(item.Status).To(Equal("next"))
+	})
+
+	// The retry set must drain even when the diff is empty. A refresh advances the
+	// head even on a partial set, so the periodic loop's HEAD comparison would
+	// otherwise return forever and the failed page would never be re-read.
+	It("drains the retry set when the diff is empty", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		writeTask("completed")
+		commit("completed") // committed, so the next diff names nothing
+
+		flaky := &flakyStore{PageStorage: store, failName: "Alpha"}
+		_, _, err := index.RefreshChanged(ctx, flaky)
+		Expect(stderrors.Is(err, ErrPartialRefresh)).To(BeTrue())
+		Expect(index.PendingRefresh()).To(BeTrue())
+
+		_, _, err = index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.PendingRefresh()).To(BeFalse())
+
+		item, ok, _ := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("completed"))
 	})
 
 	It("reports an empty set when neither the tree nor HEAD moved", func() {

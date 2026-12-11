@@ -189,8 +189,10 @@ func execGit(ctx context.Context, args []string) (string, error) {
 //
 // The base always advances to head, even when some pages failed: pinning it would
 // make the diff set grow on every tick while one unreadable page kept the whole
-// vault behind. The failed pages are the only thing that must survive the
-// advance, so they are carried in refreshRetry and re-applied next tick.
+// vault behind. The failed pages need no separate set — they are in refreshSeen,
+// so the next refresh re-reads them as ghosts — but the count is recorded in
+// refreshFailed, because the periodic loop would otherwise see an unmoved HEAD and
+// never call the refresh again.
 //
 // Two sets are carried between calls, and both exist to catch what the diff
 // cannot. refreshSeen is the pages the last refresh applied from the WORKING TREE:
@@ -239,16 +241,18 @@ func (i *Index) RefreshChanged(
 	work := i.refreshWork(pages, current)
 
 	parsed := 0
-	retry := make(map[changedPage]struct{})
+	failed := 0
 	for _, page := range work {
 		if i.applyChangedPage(ctx, store, page) {
 			parsed++
 			continue
 		}
-		retry[page] = struct{}{}
+		failed++
 	}
+	i.mu.Lock()
 	i.refreshSeen = current
-	i.refreshRetry = retry
+	i.refreshFailed = failed
+	i.mu.Unlock()
 	i.markRefreshed(head)
 
 	glog.Infof(
@@ -257,12 +261,12 @@ func (i *Index) RefreshChanged(
 		parsed,
 		time.Since(start).Round(time.Millisecond),
 	)
-	if len(retry) > 0 {
+	if failed > 0 {
 		return len(work), parsed, errors.Wrapf(
 			ctx,
 			ErrPartialRefresh,
-			"%d of %d page(s) could not be applied; the base advanced to %s and they stay in the retry set",
-			len(retry),
+			"%d of %d page(s) could not be applied; the base advanced to %s and they are re-read as ghosts",
+			failed,
 			len(work),
 			head,
 		)
@@ -280,19 +284,14 @@ func (i *Index) refreshWork(
 	pages []changedPage,
 	current map[changedPage]struct{},
 ) []changedPage {
-	work := make([]changedPage, 0, len(pages)+len(i.refreshRetry)+len(i.refreshSeen))
+	i.mu.RLock()
+	seenSet := i.refreshSeen
+	i.mu.RUnlock()
+
+	work := make([]changedPage, 0, len(pages)+len(seenSet))
 	work = append(work, pages...)
-	for page := range i.refreshRetry {
+	for page := range seenSet {
 		if _, ok := current[page]; ok {
-			continue
-		}
-		work = append(work, page)
-	}
-	for page := range i.refreshSeen {
-		if _, ok := current[page]; ok {
-			continue
-		}
-		if _, retrying := i.refreshRetry[page]; retrying {
 			continue
 		}
 		work = append(work, page)
