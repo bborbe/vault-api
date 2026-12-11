@@ -2,7 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.60.1
+
+- fix: **`DELETE …/fields/running` is accepted, and a cleared field is removed from the file instead of rewritten to `null`.** `clearableField` admitted only the two session fields, so the board could write `running` but never clear it: every finished or aborted row kept a stale `running: true` and was indistinguishable, from the file alone, from a live one. `running` is now the third clearable key, on the task, goal and topic delete routes alike. The clear also had a second, latent defect: `set(key, nil)` renders through `storage.PatchFrontmatter`, which writes `key: null` — a key that is still present with an empty value, which is not the same as absent. `document.clear`/`entityDocument.clear` now record a removal and `removeFrontmatterKeys` strips the key's lines, so the `claude_session_id` clear is a true removal too. `status`, `phase`, `task_identifier`, the approval record and the TDR decision fields stay refused. Tests: `delete_field_internal_test.go`, `frontmatter_remove_internal_test.go`, `patch_guards_test.go`. Task: 0c49deb1-61f2-4f78-8d09-e424371f3a01
+
+## v0.60.0
 
 - fix: **the deployed periodic path applies the changed set, and two refresh defects are closed with it.** `main.go` `rebuildOrVerify` — the path the pods actually run, because they start without `--watch` — still called `index.Build`, a full `git archive` export on every commit; it now calls `RefreshChanged` and keeps the rate-limited full build only for the no-base and diff-failure cases, so a persistent diff error cannot turn into a rebuild every interval. Two defects the changed set carried are fixed in the same change. A page indexed from the working tree that the diff and the untracked list both stop naming — deleted before it was ever committed, or reverted to the committed content — left its row behind forever, because nothing would ever re-list it; it is now carried in `refreshSeen` and reconciled once. And a single unreadable page pinned `indexedHead`, so the diff set grew on every tick while the vault fell behind; the base now advances and the failed pages are carried in a bounded `refreshRetry`. Tests: `changedset_test.go`. Task: 61c7fc97-8741-4698-b374-c0e460fe18fc
 

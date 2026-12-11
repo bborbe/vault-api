@@ -180,6 +180,15 @@ var _ = Describe("Entity write routes", func() {
 		recorder := call(http.MethodDelete, goalPath+"/fields/claude_session_id?reset=true", "")
 		Expect(recorder.Code).To(Equal(http.StatusNoContent))
 		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("claude_session_id:"))
+	})
+
+	It("clears a goal's running bit", func() {
+		seedGoal("status: in_progress\nrunning: true\n")
+		recorder := call(http.MethodDelete, goalPath+"/fields/running", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("running:"))
 	})
 
 	It("approves a goal", func() {

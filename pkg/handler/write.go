@@ -211,6 +211,10 @@ type document struct {
 	raw         []byte
 	frontmatter map[string]any
 	changed     map[string]any
+	// cleared names keys to remove from the block outright. It is separate from
+	// changed because a removal is not a value: PatchFrontmatter renders a nil
+	// value as `key: null`, which leaves the key present.
+	cleared map[string]bool
 	// body is a replacement body, nil when the caller did not ask to change it.
 	// It is a pointer so "replace the body with an empty one" stays distinct from
 	// "leave the body alone" — the same distinction PatchFrontmatter makes for
@@ -224,6 +228,20 @@ type document struct {
 func (d *document) set(key string, value any) {
 	d.frontmatter[key] = value
 	d.changed[key] = value
+	delete(d.cleared, key)
+}
+
+// clear records a frontmatter key removal. Reads see the key as absent
+// immediately, and persist strips its lines from the file. It is a separate verb
+// from set because a removal is not a value: set(key, nil) renders `key: null`,
+// which leaves the key present with an empty value.
+func (d *document) clear(key string) {
+	delete(d.frontmatter, key)
+	delete(d.changed, key)
+	if d.cleared == nil {
+		d.cleared = map[string]bool{}
+	}
+	d.cleared[key] = true
 }
 
 // setBody records a replacement body. It is a separate verb from set because a
@@ -451,6 +469,18 @@ func (d *document) persist(ctx context.Context, w http.ResponseWriter, deps writ
 			"path":   d.item.Path,
 		})
 		return false
+	}
+	if len(d.cleared) > 0 {
+		renderedBytes, err := removeFrontmatterKeys(ctx, []byte(rendered), clearedKeys(d.cleared))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"error":  "render_failed",
+				"reason": err.Error(),
+				"path":   d.item.Path,
+			})
+			return false
+		}
+		rendered = string(renderedBytes)
 	}
 	if err := deps.writer.WriteFile(ctx, d.item.Path, []byte(rendered)); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{

@@ -43,12 +43,28 @@ type entityDocument struct {
 	raw         []byte
 	frontmatter map[string]any
 	changed     map[string]any
+	// cleared names keys to remove from the block outright. It is separate from
+	// changed because a removal is not a value: PatchFrontmatter renders a nil
+	// value as `key: null`, which leaves the key present.
+	cleared map[string]bool
 }
 
 // set records a frontmatter change; only changed keys are written back.
 func (d *entityDocument) set(key string, value any) {
 	d.frontmatter[key] = value
 	d.changed[key] = value
+	delete(d.cleared, key)
+}
+
+// clear records a frontmatter key removal. Reads see the key as absent
+// immediately, and persist strips its lines from the file.
+func (d *entityDocument) clear(key string) {
+	delete(d.frontmatter, key)
+	delete(d.changed, key)
+	if d.cleared == nil {
+		d.cleared = map[string]bool{}
+	}
+	d.cleared[key] = true
 }
 
 // loadEntityDocument resolves a goal/topic id to its page, reads it and parses
@@ -112,6 +128,16 @@ func (d *entityDocument) persist(ctx context.Context, w http.ResponseWriter, dep
 			"error": "render_failed", "reason": err.Error(), "path": d.path,
 		})
 		return false
+	}
+	if len(d.cleared) > 0 {
+		renderedBytes, err := removeFrontmatterKeys(ctx, []byte(rendered), clearedKeys(d.cleared))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"error": "render_failed", "reason": err.Error(), "path": d.path,
+			})
+			return false
+		}
+		rendered = string(renderedBytes)
 	}
 	if err := deps.writer.WriteFile(ctx, d.path, []byte(rendered)); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{
@@ -307,7 +333,7 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 			writeRefusalError(w, rules.RefuseSessionResetRequired(), document.path)
 			return
 		}
-		document.set(key, nil)
+		document.clear(key)
 		if !document.persist(ctx, w, deps) {
 			return
 		}
