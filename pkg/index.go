@@ -117,6 +117,12 @@ type Index struct {
 	// nothing and a consumer serves the frozen index as if it were current.
 	scanUnavailable bool
 	head            string
+	// indexedHead is the commit the index CONTENT corresponds to: the head a
+	// successful Build published, or the head a changed-set refresh caught up to.
+	// The periodic path diffs from it, so it advances only when the pages it names
+	// have actually been read — never on an abandoned build. Empty means no build
+	// has published yet, which is what forces the startup full build.
+	indexedHead string
 	// generation counts every commit to the index — a Build swap and an UpsertTask
 	// alike. A Build reads the tree outside the lock, so it captures this before
 	// reading and refuses its own swap if a write committed in between; without it
@@ -509,6 +515,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.topicByID = result.topicByID
 	i.verifiedAt = time.Now()
 	i.head = snap.head
+	i.indexedHead = snap.head
 	i.built = true
 	i.mu.Unlock()
 	// Published after the lock is released, like every other change: a
@@ -1853,6 +1860,23 @@ func (i *Index) Head() string {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.head
+}
+
+// IndexedHead returns the commit the index CONTENT corresponds to — the base the
+// changed-set refresh diffs from. Empty means no build has published yet.
+func (i *Index) IndexedHead() string {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.indexedHead
+}
+
+// setIndexedHead records that the pages the changed-set refresh read are the
+// content of head. It is written only after every path in the set was applied, so
+// an interrupted refresh leaves the previous base in place and re-diffs it.
+func (i *Index) setIndexedHead(head string) {
+	i.mu.Lock()
+	i.indexedHead = head
+	i.mu.Unlock()
 }
 
 func ageSeconds(at time.Time) int64 {
