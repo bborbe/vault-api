@@ -101,6 +101,13 @@ type application struct {
 	TopicsDir       string           `required:"false" arg:"topics-dir"             env:"TOPICS_DIR"             usage:"topic directory inside the vault"                                                                                                                                        default:"23 Topics"`
 	GatewaySecret   string           `required:"false" arg:"gateway-secret"         env:"GATEWAY_SECRET"         usage:"Secret required in X-Gateway-Secret on inbound /api/v1/* requests. Empty = the inbound gate is open. The outbound git-rest credential is GIT_REST_SECRET, which falls back to this value." display:"length"`
 	GitRestSecret   string           `required:"false" arg:"git-rest-secret"        env:"GIT_REST_SECRET"        usage:"Secret sent to git-rest in X-Gateway-Secret. Empty falls back to GATEWAY_SECRET, so a deployment that sets only the legacy variable is unchanged. Separate from GATEWAY_SECRET so writes can be enabled without gating reads." display:"length"`
+	// LocalWrite lands every file write straight in VAULT_PATH instead of posting
+	// it to git-rest. It is for a laptop instance, whose vault is a checkout that
+	// git-ai-sync commits and pushes on its own: routing those writes through a
+	// remote git-rest sends them out and back through GitHub before they reach the
+	// local file, and makes every write depend on a remote credential. When set,
+	// GIT_REST_URL is not used for file writes.
+	LocalWrite      bool             `required:"false" arg:"local-write"            env:"LOCAL_WRITE"            usage:"write files directly into VAULT_PATH instead of through git-rest (laptop mode; git-ai-sync commits them)"                                                               default:"false"`
 	GitRestURL      string           `required:"false" arg:"git-rest-url"           env:"GIT_REST_URL"           usage:"base URL of the vault's git-rest service; the write endpoints post whole files here"                                                                                     default:"http://vault-obsidian-personal:9090"`
 	RefreshInterval libtime.Duration `required:"false" arg:"refresh-interval"       env:"REFRESH_INTERVAL"       usage:"how often to check the working tree for a new HEAD"                                                                                                                      default:"30s"`
 	// AttachedPollInterval is how often each attached (multi-vault) index is
@@ -428,6 +435,15 @@ func (a *application) gitRestSecret() string {
 	return a.GatewaySecret
 }
 
+// fileWriter returns the writer every file write lands through: the vault's
+// working tree itself in local-write mode, git-rest otherwise.
+func (a *application) fileWriter() vaultapi.FileWriter {
+	if a.LocalWrite {
+		return vaultapi.NewLocalFileWriter(a.VaultPath)
+	}
+	return gitrest.NewClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient)
+}
+
 // inboundSecret is the secret the inbound gate requires. It is GATEWAY_SECRET
 // alone: GIT_REST_SECRET is the outbound credential and must never widen or
 // narrow the gate, so each role reads its own field at its own call site.
@@ -521,7 +537,7 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	// interval, because a forgotten call site looks exactly like a path that never
 	// needed one.
 	writer := vaultapi.NewIndexingWriter(
-		gitrest.NewClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient),
+		a.fileWriter(),
 		index,
 		libtime.NewCurrentDateTime(),
 	)
