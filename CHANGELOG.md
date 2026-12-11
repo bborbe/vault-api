@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.58.0
 
 - fix: **every write is applied to the index in the same call, so a read-back no longer serves the old row for up to ten minutes.** Only create and reopen upserted the index after writing; PATCH status/phase, approve, DELETE field, the goal/topic PATCH, the content PUT, answers and the pull merge left the row stale until the next rebuild, which is rate-limited to once per ten minutes. The git-rest client is now wrapped by `NewIndexingWriter`, which parses the bytes it just wrote and upserts them by directory. Measured on a 10k-page vault with the watcher off: before, each write reached disk in ≤0.10 s and the API served the old row past 120 s; after, visible in ≤0.24 s. Tests: `indexing_writer_test.go`. Task: bf9ef4de-b9a4-49d3-a32d-f1dad7a24713
 - feat: **`/readiness` reports `repo_head` and `index_lagging`.** `head` names the commit the index was built from; `repo_head` is the repository's HEAD at request time, and `index_lagging` is true when they differ. Before, a rate-limited rebuild still verified the index, so `/readiness` stayed green with a fresh `index_age_seconds` while serving content older than the repository — a caller could not tell "not persisted" from "not visible yet". `ready` is unchanged. Tests: `index_test.go`. Task: bf9ef4de-b9a4-49d3-a32d-f1dad7a24713
