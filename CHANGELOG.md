@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.60.4
 
 - fix: **`DELETE …/fields/flag` is accepted, so the board can unflag a row.** `clearableField` admitted only the session fields and `running`, so vault-ui's unflag — vault-cli's `ClearField("flag")`, which removes `flag`, `flag_set_by` and `flag_set_at` — was refused `400 {"error":"field_not_clearable","field":"flag"}` and the card showed *"Write failed: write task: vault-api write refused"*. The operator could set a flag from the board but never take it back, and the stale flag kept reading as operator approval. `flag` is now the fourth clearable key, and clearing it removes its provenance in the same write (mirroring vault-cli's `ClearField`, so no unattributed flag is left behind) on the task, goal and topic delete routes alike. A standalone `flag_set_by`/`flag_set_at` clear is still refused while a truthy flag remains — and a `flag` value the gate cannot read (a number, a map, any non-bool non-string shape the PATCH routes will happily store) counts as set, so an unrecognised representation can never read as unflagged and hand back the unattributed-flag bypass the gate exists to close — once the flag is gone the follow-up clears are accepted and answer `204` without a commit, because deleting an absent key is a no-op rather than a write. `status`, `phase`, `task_identifier`, the approval record and the TDR decision fields stay refused. Tests: `delete_field_internal_test.go`, `patch_guards_test.go`, `entity_write_test.go`. Task: d60c4501-4962-40e3-8ccf-cbb053c30c97
 
