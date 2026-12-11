@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.62.0
 
 - feat: **`LOCAL_WRITE=true` writes files straight into `VAULT_PATH` instead of posting them to git-rest.** A laptop instance's vault is a checkout that git-ai-sync commits and pushes on its own, so routing a board write through a remote git-rest sent it out to the cluster and back through GitHub before it reached the local file — and made every local write depend on a remote credential: measured 2026-12-11, vault-ui `v0.150.3` toggling a flag against the local instance answered `502 {"error":"git_rest_failed","reason":"git-rest answered 401: secret in header 'X-Gateway-Secret' is invalid"}`, and the only ways out were installing the prod credential on the Mac or moving the board's writes back off vault-api. The new flag (env `LOCAL_WRITE`, arg `--local-write`) swaps the writer for `NewLocalFileWriter`, which writes under `VAULT_PATH` atomically (temp file in the target's directory, fsync, rename), keeps an existing page's mode, creates a missing directory, and refuses an empty, absolute or escaping path with `ErrWritePathInvalid`. `GIT_REST_URL` is unused for file writes in this mode; cluster deployments are unchanged. Freshness does not need `WATCH`: the HEAD-gated refresh already diffs the working tree every `REFRESH_INTERVAL` even when HEAD has not moved, so a local write is streamed as a row change within one tick. Tests: `pkg/local_file_writer_test.go`, `pkg/handler/local_write_test.go` (a PATCH lands in the file and the index serves it), `main_internal_test.go` (a stub git-rest records 0 requests in local mode, 1 by default). Task: 05679dc9-4309-4332-83a8-f4895cf601bd
 
