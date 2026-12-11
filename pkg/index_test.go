@@ -310,6 +310,40 @@ var _ = Describe("Index", func() {
 		Expect(invalid).To(Equal("unparseable frontmatter"))
 	})
 
+	It("names an excluded page once, so an omission is attributable", func() {
+		// The bare warning count is not attributable: an open task whose
+		// frontmatter fails to parse was excluded exactly like a completed page
+		// with an unknown status, and the API reported both as one integer.
+		// Measured 2026-12-11: an open `next` task was missing from 15,527 served
+		// titles behind `warnings: 46`.
+		writeFile(tasksDir, "Alpha", taskFrontmatter("status: next"))
+		writeFile(tasksDir, "Broken", "---\nfoo: [\n---\n\nBody\n")
+		writeFile(tasksDir, "Odd Status", taskFrontmatter("status: nope"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		excluded := index.ExcludedTasks(nil)
+		Expect(excluded).To(Equal([]vaultapi.ExcludedPage{
+			{Vault: "test", Name: "Broken", Reason: "unparseable frontmatter"},
+			{Vault: "test", Name: "Odd Status", Reason: "unknown status nope"},
+		}))
+
+		_, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(warnings).To(Equal(len(excluded)),
+			"the count and the named rows must describe the same population")
+	})
+
+	It("scopes the excluded pages to the requested vault", func() {
+		// An unfiltered request reports every served vault; a `vault=` request
+		// reports only that one. A count covering vaults the caller did not ask
+		// for describes a population its own items cannot be reconciled against.
+		writeFile(tasksDir, "Broken", "---\nfoo: [\n---\n\nBody\n")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		Expect(index.ExcludedTasks(nil)).To(HaveLen(1))
+		Expect(index.ExcludedTasks([]string{"test"})).To(HaveLen(1))
+		Expect(index.ExcludedTasks([]string{"elsewhere"})).To(BeEmpty())
+	})
+
 	It("serves repeated queries without reading files again", func() {
 		writeFile(tasksDir, "Alpha", taskFrontmatter("status: next"))
 		Expect(index.Build(ctx, store)).To(Succeed())

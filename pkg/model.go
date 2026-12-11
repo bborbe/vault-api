@@ -279,14 +279,35 @@ type TopicItem struct {
 	Jira *string `json:"jira"`
 }
 
+// ExcludedPage is one page the index dropped from a list set, with the reason it
+// was dropped. It exists because a bare warning count is not attributable: a
+// consumer can see that something was excluded but not which page or why, so an
+// open task whose frontmatter fails to parse disappears from the API with nothing
+// naming it. Reason carries the exclusion class — "unparseable frontmatter",
+// "unknown status <value>", "unknown phase <value>" — so a caller can group by
+// class without parsing prose.
+type ExcludedPage struct {
+	Vault  string `json:"vault"`
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
 // ListResponse is the envelope every list endpoint returns. Total is the number
 // of items in the response; Warnings counts files excluded from the index
-// because they could not be parsed or carry a value outside the enum.
+// because they could not be parsed or carry a value outside the enum, and
+// Excluded names those files. Both are scoped to the vaults the request asked
+// for — an unfiltered request reports every served vault, a `vault=` request
+// reports only that one — because a count covering vaults the caller did not ask
+// for describes a population its own items cannot be reconciled against.
 type ListResponse[T any] struct {
 	Items           []T   `json:"items"`
 	Total           int   `json:"total"`
 	Warnings        int   `json:"warnings"`
 	IndexAgeSeconds int64 `json:"index_age_seconds"`
+	// Excluded is the per-page detail behind Warnings: one row per excluded
+	// page, sorted by vault then name. omitempty keeps the wire shape unchanged
+	// for the endpoints that do not populate it yet (goals, topics).
+	Excluded []ExcludedPage `json:"excluded,omitempty"`
 	// Vaults names every vault this instance serves — the primary first, then
 	// each attached vault in attach order. It exists because a list query cannot
 	// express coverage: a vault this instance does not index and a vault it does
