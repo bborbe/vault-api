@@ -297,6 +297,51 @@ var _ = Describe("Index", func() {
 		Expect(legacy.PhaseRaw).To(Equal("completed"))
 	})
 
+	It("serves a page whose frontmatter does not parse but whose status is readable", func() {
+		// An unescaped apostrophe in a single-quoted scalar is one character away
+		// from valid, and it dropped an OPEN `next` task from 15,535 served rows
+		// on 2026-12-11. The page index cannot parse it, so nothing reached
+		// taskItem and the task was simply absent — visible only once the API
+		// started naming its exclusions. Naming is not serving: the row is now
+		// built from a line scan so an open task is never invisible.
+		writeFile(tasksDir, "Good", taskFrontmatter("status: next", "phase: todo"))
+		writeFile(
+			tasksDir,
+			"Broken",
+			"---\nstatus: next\nphase: todo\ngoals:\n    - '[[It's Bad]]'\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(warnings).To(Equal(0), "a degraded-served page is not an omission")
+		Expect(items).To(HaveLen(2))
+
+		degraded, found, invalid := index.GetTask("Broken")
+		Expect(invalid).To(BeEmpty())
+		Expect(found).To(BeTrue())
+		Expect(degraded.Status).To(Equal("next"))
+		Expect(degraded.Phase).To(Equal("todo"))
+		Expect(degraded.Degraded).To(BeTrue())
+		Expect(degraded.DegradedReason).To(Equal("unparseable frontmatter"))
+		Expect(degraded.Goals).To(BeEmpty(), "only status and phase survive a line scan")
+
+		Expect(index.ExcludedTasks(nil)).To(BeEmpty(),
+			"a served page leaves the excluded list")
+	})
+
+	It("still excludes a page with no readable status line", func() {
+		// The negative half: a zero-byte page has no frontmatter fence and no
+		// status, so there is nothing to serve. Degrading must not turn every
+		// unparseable file into a task.
+		writeFile(tasksDir, "Empty", "")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(BeEmpty())
+		Expect(warnings).To(Equal(1))
+		Expect(index.ExcludedTasks(nil)).To(HaveLen(1))
+	})
+
 	It("counts an unparseable task file as a warning", func() {
 		writeFile(tasksDir, "Broken", "---\nfoo: [\n---\n\nBody\n")
 		Expect(index.Build(ctx, store)).To(Succeed())

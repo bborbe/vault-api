@@ -127,6 +127,16 @@ type TaskItem struct {
 	// every page whose phase normalised, so a reader can tell "no phase" from "a
 	// phase this index could not normalise".
 	PhaseRaw string `json:"phase_raw,omitempty"`
+	// Degraded marks a row served from a page whose frontmatter did not parse.
+	// Only `status` and `phase` are recovered (by a line scan, not a YAML
+	// parser), so every other field is empty and the reader must not treat an
+	// empty value here as "the page says nothing" — it says nothing *readable*.
+	// A degraded row is served rather than dropped so an open task is never
+	// invisible to a consumer; DegradedReason names why it is degraded.
+	Degraded bool `json:"degraded,omitempty"`
+	// DegradedReason carries the exclusion class the page would have had, so a
+	// consumer can report it without inventing wording of its own.
+	DegradedReason string `json:"degraded_reason,omitempty"`
 	// Cwd is the page's `cwd:` — the directory a session for this row opens in.
 	// It is served because the fleet tick must spawn a session in the row's own
 	// directory, and without a typed field the only way to read the value is the

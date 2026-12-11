@@ -707,6 +707,19 @@ func (i *Index) buildTasks(
 		if _, ok := readable[name]; ok {
 			continue
 		}
+		// A page the page index could not parse is still a page, and it may
+		// carry an open status. Dropping it here is how an open `next` task
+		// vanished from the API with nothing serving it: measured 2026-12-11,
+		// `Cut claude-wrapper's 633 MB …` was absent from 15,535 served rows
+		// while its frontmatter was one unescaped apostrophe away from valid.
+		// Serve it degraded — status and phase only — so an open task is never
+		// invisible. A page with no readable status line stays excluded.
+		if item, ok := i.degradedTaskItem(name, root); ok {
+			idx := len(tasks)
+			tasks = append(tasks, item)
+			registerTask(byID, sets, item, idx)
+			continue
+		}
 		warnings++
 		invalid[slugify(name)] = "unparseable frontmatter"
 		invalid[name] = "unparseable frontmatter"
@@ -1064,6 +1077,89 @@ func metricsSessionIDs(sessions []domain.MetricsSession) []string {
 		ids = append(ids, session.SessionID)
 	}
 	return ids
+}
+
+// degradedTaskItem builds a task row for a page the page index could not parse.
+// It reads the file directly and takes only what a plain line scan can recover —
+// `status` and `phase` — so a page whose YAML is malformed but whose status is
+// legible is still served. Every other field is absent, which is the honest
+// reading: the page's frontmatter did not parse, so nothing else in it is known.
+//
+// ok is false when the page yields no readable status, which is the case for a
+// file with no frontmatter fence at all (a zero-byte page) or one whose status
+// line is missing. Such a page is not a task and stays in the warnings.
+func (i *Index) degradedTaskItem(name, root string) (TaskItem, bool) {
+	path := filepath.Join(root, i.cfg.TasksDir, name+".md")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return TaskItem{}, false
+	}
+	fields := scanFrontmatterFields(string(content))
+	rawStatus := fields["status"]
+	if rawStatus == "" {
+		return TaskItem{}, false
+	}
+	status, ok := domain.NormalizeTaskStatus(rawStatus)
+	if !ok {
+		return TaskItem{}, false
+	}
+	phase := ""
+	phaseRaw := ""
+	if rawPhase := fields["phase"]; rawPhase != "" {
+		if normalized, valid := domain.NormalizeTaskPhase(rawPhase); valid {
+			phase = string(normalized)
+		} else {
+			phaseRaw = rawPhase
+		}
+	}
+	var updatedAt *time.Time
+	if info, statErr := os.Stat(path); statErr == nil {
+		modified := info.ModTime()
+		updatedAt = &modified
+	}
+	return TaskItem{
+		ID:             name,
+		Title:          name,
+		Path:           relPath(root, path),
+		Status:         string(status),
+		Phase:          phase,
+		PhaseRaw:       phaseRaw,
+		Goals:          []string{},
+		Vault:          i.cfg.VaultName,
+		UpdatedAt:      updatedAt,
+		OpenQuestions:  []domain.OpenQuestion{},
+		BlockedBy:      []string{},
+		Degraded:       true,
+		DegradedReason: "unparseable frontmatter",
+	}, true
+}
+
+// scanFrontmatterFields reads the top-level `key: value` pairs of a page's
+// frontmatter without a YAML parser, so it works on exactly the pages a parser
+// rejects. It stops at the closing fence and ignores indented lines, which are
+// nested values rather than top-level keys. Values keep their scalar form with
+// surrounding quotes trimmed.
+func scanFrontmatterFields(content string) map[string]string {
+	fields := map[string]string{}
+	lines := strings.Split(content, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return fields
+	}
+	for _, line := range lines[1:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" {
+			break
+		}
+		if line != trimmed || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		key, value, found := strings.Cut(trimmed, ":")
+		if !found {
+			continue
+		}
+		fields[strings.TrimSpace(key)] = strings.Trim(strings.TrimSpace(value), `"'`)
+	}
+	return fields
 }
 
 // dateString renders a frontmatter date the way vault-cli's own JSON does:
