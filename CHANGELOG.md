@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the inbound gate and the git-rest credential are separately configurable.** `main.go` used one `GATEWAY_SECRET` for three roles — the outbound writer client, the outbound ref client and the inbound `/api/v1/*` middleware — so the two jobs could not be set independently: enabling writes (git-rest refuses a request with no secret) gated every headerless reader with `401`, and clearing the variable to unblock those readers broke every write with `502 git_rest_failed`. The new `GIT_REST_SECRET` (flag `--git-rest-secret`) feeds both outbound clients and falls back to `GATEWAY_SECRET` when empty, so a deployment that sets only the legacy variable is unchanged; `GATEWAY_SECRET` now means the inbound gate alone. Setting `GIT_REST_SECRET` and leaving `GATEWAY_SECRET` empty enables file and claim writes while reads stay open; `POST /api/v1/merge` still refuses without `GATEWAY_SECRET`, by design. Tests: `main_internal_test.go`. Task: ed4b0e43-d651-4f87-a98b-78f6e06cce78
+
 ## v0.60.5
 
 - fix: **the deployed refresh runs on every tick, not only when HEAD moved.** `main.go` `rebuildOrVerify` returned early while `index.Head() == current`, so the periodic tick applied the changed set only once a commit had landed — leaving the index one commit behind a writer that edits the working tree long before committing it, and making the deployed path behave differently from `--watch`, whose refresh deliberately carries no such gate. The diff now runs every tick; it costs one `git diff` (tens of milliseconds on a 15k-page vault), which is the whole point of the changed set: replacing a full archive export with a comparison. The early return also carried `PendingRefresh()`, which existed only because an unmoved HEAD would never drain the failed-page set — running unconditionally drains it without a separate signal. Tests: `main_refresh_internal_test.go`. Task: 61c7fc97-8741-4698-b374-c0e460fe18fc

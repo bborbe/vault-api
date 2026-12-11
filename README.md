@@ -38,7 +38,14 @@ The two ages are separate because they fail independently: a rebuild can fail on
 
 `--stale-after` defaults to `5m`, ten times the 30 s `--refresh-interval`; `0` disables the rule, which is what a local run against a tree nothing fetches wants. Because `/readiness` is the `readinessProbe` on every deployment, a pod whose tree stops being fetched leaves its Service endpoints rather than serving stale data — `/healthz` is untouched, so it is never restarted for it.
 
-When `GATEWAY_SECRET` is set, every `/api/v1/*` request must carry it in `X-Gateway-Secret`.
+The inbound gate and the outbound git-rest credential are separate settings:
+
+- `GATEWAY_SECRET` — when set, every inbound `/api/v1/*` request must carry it in `X-Gateway-Secret`. Empty leaves the inbound gate open.
+- `GIT_REST_SECRET` — the secret this instance sends to git-rest in `X-Gateway-Secret` on every write. Empty falls back to `GATEWAY_SECRET`, so a deployment that sets only the legacy variable behaves exactly as before.
+
+They are separate because one variable cannot do both jobs: git-rest refuses a write that carries no secret, while the inbound gate refuses a read that carries no header. Setting the single variable enabled writes but gated every headerless caller; leaving it unset opened reads but broke every write. Set `GIT_REST_SECRET` to the git-rest secret and leave `GATEWAY_SECRET` empty to enable file and claim writes without gating reads. `POST /api/v1/merge` is the one exception: it writes caller-supplied content to an arbitrary vault path and still refuses unless `GATEWAY_SECRET` is set.
+
+> **launchd:** `launchctl kickstart -k` restarts the process from the cached job definition and does **not** re-read the plist, so an environment change is silently ignored. Apply a plist change with `launchctl bootout gui/$UID/<label>` followed by `launchctl bootstrap gui/$UID <plist>`.
 
 ## Run
 

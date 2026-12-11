@@ -47,6 +47,48 @@ var _ = Describe("emitterFactory", func() {
 	})
 })
 
+var _ = Describe("gitRestSecret", func() {
+	// The inbound gate and the outbound git-rest credential were one variable,
+	// so enabling writes (git-rest requires a secret) gated every headerless
+	// reader at the same time. These three cases pin the split: the dedicated
+	// outbound secret wins, the legacy single variable still feeds the outbound
+	// client, and an empty pair sends no secret.
+	It("prefers the dedicated outbound secret over the inbound gate secret", func() {
+		app := &application{GatewaySecret: "inbound", GitRestSecret: "outbound"}
+
+		Expect(app.gitRestSecret()).To(Equal("outbound"))
+	})
+
+	It("falls back to the legacy gateway secret when no outbound secret is set", func() {
+		app := &application{GatewaySecret: "legacy"}
+
+		Expect(app.gitRestSecret()).To(Equal("legacy"))
+	})
+
+	It("sends no secret when neither is set", func() {
+		app := &application{}
+
+		Expect(app.gitRestSecret()).To(Equal(""))
+	})
+})
+
+var _ = Describe("inboundSecret", func() {
+	// The gate must stay on GATEWAY_SECRET alone. If the inbound call site were
+	// ever pointed at gitRestSecret, setting only the outbound credential would
+	// silently open the gate; this pins the inbound resolver to its own field.
+	It("keeps the gate on GATEWAY_SECRET when a different outbound secret is set", func() {
+		app := &application{GatewaySecret: "inbound", GitRestSecret: "outbound"}
+
+		Expect(app.inboundSecret()).To(Equal("inbound"))
+	})
+
+	It("is open when only the outbound secret is set", func() {
+		app := &application{GitRestSecret: "outbound"}
+
+		Expect(app.inboundSecret()).To(Equal(""))
+	})
+})
+
 var _ = Describe("eventVaultName", func() {
 	It("prefers the routing slug when one is configured", func() {
 		app := &application{VaultName: "private-personal", EventVaultName: "personal"}
