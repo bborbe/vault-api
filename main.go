@@ -365,7 +365,8 @@ func (a *application) attachedTick(
 		// corresponds to instead of rebuilding the whole vault: the diff already
 		// lists everything the stat scan could not see, so a page that became
 		// readable or a missed stat is still picked up, at one diff's cost.
-		if _, _, err := extra.index.RefreshChanged(ctx, extra.store); err != nil {
+		if _, _, err := extra.index.RefreshChanged(ctx, extra.store); err != nil &&
+			!stderrors.Is(err, vaultapi.ErrPartialRefresh) {
 			a.rebuildAttached(ctx, extra, unavailable)
 		}
 		*lastFull = time.Now()

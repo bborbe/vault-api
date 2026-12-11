@@ -295,17 +295,20 @@ func (i *Index) applyChangedPage(
 	return true
 }
 
-// removeChangedPage drops the row of a page that no longer exists on disk.
+// removeChangedPage drops the row of a page that no longer exists on disk. The
+// removers key on the VAULT-RELATIVE path a row carries ("25 Tasks/Alpha.md"), not
+// on a filesystem path: passing the absolute one matched nothing, so a deleted page
+// kept its row while the base advanced and no later diff re-listed it.
 func (i *Index) removeChangedPage(page changedPage) {
-	path := filepath.Join(i.cfg.VaultPath, page.dir, page.name+".md")
+	relPath := filepath.Join(page.dir, page.name+".md")
 	switch page.dir {
 	case i.cfg.GoalsDir:
-		i.RemoveGoal(path)
+		i.RemoveGoal(relPath)
 		i.ClearInvalidGoal(page.name)
 	case i.cfg.TopicsDir:
-		i.RemoveTopic(path)
+		i.RemoveTopic(relPath)
 	default:
-		i.RemoveTask(path)
+		i.RemoveTask(relPath)
 		i.ClearInvalidTask(page.name)
 	}
 }

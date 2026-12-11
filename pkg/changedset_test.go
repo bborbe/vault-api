@@ -232,6 +232,27 @@ var _ = Describe("RefreshChanged", func() {
 		Expect(readiness.IndexLagging).To(BeFalse())
 	})
 
+	// The removers key on the vault-relative path a row carries, so a delete built
+	// from the absolute path matched nothing and left the row behind while the base
+	// advanced past it.
+	It("removes a deleted page from the index", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, ok, _ := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeTrue())
+
+		Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks", "Alpha.md"))).To(Succeed())
+
+		changed, parsed, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(changed).To(Equal(1))
+		Expect(parsed).To(Equal(1))
+
+		_, ok, _ = index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeFalse())
+	})
+
 	It("reports an empty set when neither the tree nor HEAD moved", func() {
 		writeTask("next")
 		commit("base")

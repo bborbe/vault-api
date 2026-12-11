@@ -409,6 +409,14 @@ func refreshChanged(
 ) bool {
 	changed, _, err := index.RefreshChanged(ctx, store)
 	if err != nil {
+		if stderrors.Is(err, ErrPartialRefresh) {
+			// The base was left where it was, so the next tick re-lists the pages that
+			// failed. Escalating to a full build would read the whole vault to recover
+			// one page — the cost this path exists to remove — so a partial set is
+			// logged and treated as done for this tick.
+			glog.Warningf("changed-set refresh applied only part of the set: %v", err)
+			return true
+		}
 		if !stderrors.Is(err, ErrNoIndexedHead) {
 			glog.Warningf("changed-set refresh failed: %v", err)
 		}
