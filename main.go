@@ -85,39 +85,39 @@ type application struct {
 	SentryDSN   string `required:"false" arg:"sentry-dsn"   env:"SENTRY_DSN"   usage:"Sentry DSN"   display:"length"`
 	SentryProxy string `required:"false" arg:"sentry-proxy" env:"SENTRY_PROXY" usage:"Sentry Proxy"`
 
-	Listen    string `required:"false" arg:"listen"                 env:"LISTEN"                 usage:"HTTP listen address"                                                                                                                                                                                                           default:":9090"`
-	VaultPath string `required:"true"  arg:"vault-path"             env:"VAULT_PATH"             usage:"path to the vault git working tree"`
-	VaultName string `required:"true"  arg:"vault-name"             env:"VAULT_NAME"             usage:"vault name reported in responses"`
+	Listen    string `required:"false" arg:"listen"                  env:"LISTEN"                  usage:"HTTP listen address"                                                                                                                                                                                                           default:":9090"`
+	VaultPath string `required:"true"  arg:"vault-path"              env:"VAULT_PATH"              usage:"path to the vault git working tree"`
+	VaultName string `required:"true"  arg:"vault-name"              env:"VAULT_NAME"              usage:"vault name reported in responses"`
 	// EventVaultName is the vault slug stamped on task change events as
 	// lib.Task.Vault. It is a routing identity, not a display name: a consumer
 	// that shares one topic across vaults owns a task only when this value equals
 	// its own, and the agent-task-controller stamps its VAULT_NAME into the same
 	// field. Empty falls back to VaultName, which is correct only where the
 	// display name and the routing slug coincide.
-	EventVaultName string `required:"false" arg:"event-vault-name"       env:"EVENT_VAULT_NAME"       usage:"vault slug stamped on task change events; must equal the controller's VAULT_NAME and the executor's TASK_VAULT. Empty = vault-name."`
-	InstanceStage  string `required:"false" arg:"instance-stage"         env:"INSTANCE_STAGE"         usage:"stage of this vault-api instance, reported as the instance_stage metric label (dev, prod). Distinct from the per-task stage label."                                                                                            default:""`
-	TasksDir       string `required:"false" arg:"tasks-dir"              env:"TASKS_DIR"              usage:"task directory inside the vault"                                                                                                                                                                                               default:"25 Tasks"`
-	GoalsDir       string `required:"false" arg:"goals-dir"              env:"GOALS_DIR"              usage:"goal directory inside the vault"                                                                                                                                                                                               default:"24 Goals"`
-	TopicsDir      string `required:"false" arg:"topics-dir"             env:"TOPICS_DIR"             usage:"topic directory inside the vault"                                                                                                                                                                                              default:"23 Topics"`
-	DailyDir       string `required:"false" arg:"daily-dir"              env:"DAILY_DIR"              usage:"daily-note directory inside the vault; empty disables PUT /api/v1/daily-notes"                                                                                                                                                 default:"60 Periodic Notes/Daily"`
-	GatewaySecret  string `required:"false" arg:"gateway-secret"         env:"GATEWAY_SECRET"         usage:"Secret required in X-Gateway-Secret on inbound /api/v1/* requests. Empty = the inbound gate is open. The outbound git-rest credential is GIT_REST_SECRET, which falls back to this value."                                                                                   display:"length"`
-	GitRestSecret  string `required:"false" arg:"git-rest-secret"        env:"GIT_REST_SECRET"        usage:"Secret sent to git-rest in X-Gateway-Secret. Empty falls back to GATEWAY_SECRET, so a deployment that sets only the legacy variable is unchanged. Separate from GATEWAY_SECRET so writes can be enabled without gating reads."                                               display:"length"`
+	EventVaultName string `required:"false" arg:"event-vault-name"        env:"EVENT_VAULT_NAME"        usage:"vault slug stamped on task change events; must equal the controller's VAULT_NAME and the executor's TASK_VAULT. Empty = vault-name."`
+	InstanceStage  string `required:"false" arg:"instance-stage"          env:"INSTANCE_STAGE"          usage:"stage of this vault-api instance, reported as the instance_stage metric label (dev, prod). Distinct from the per-task stage label."                                                                                            default:""`
+	TasksDir       string `required:"false" arg:"tasks-dir"               env:"TASKS_DIR"               usage:"task directory inside the vault"                                                                                                                                                                                               default:"25 Tasks"`
+	GoalsDir       string `required:"false" arg:"goals-dir"               env:"GOALS_DIR"               usage:"goal directory inside the vault"                                                                                                                                                                                               default:"24 Goals"`
+	TopicsDir      string `required:"false" arg:"topics-dir"              env:"TOPICS_DIR"              usage:"topic directory inside the vault"                                                                                                                                                                                              default:"23 Topics"`
+	DailyDir       string `required:"false" arg:"daily-dir"               env:"DAILY_DIR"               usage:"daily-note directory inside the vault; empty disables PUT /api/v1/daily-notes"                                                                                                                                                 default:"60 Periodic Notes/Daily"`
+	GatewaySecret  string `required:"false" arg:"gateway-secret"          env:"GATEWAY_SECRET"          usage:"Secret required in X-Gateway-Secret on inbound /api/v1/* requests. Empty = the inbound gate is open. The outbound git-rest credential is GIT_REST_SECRET, which falls back to this value."                                                                                   display:"length"`
+	GitRestSecret  string `required:"false" arg:"git-rest-secret"         env:"GIT_REST_SECRET"         usage:"Secret sent to git-rest in X-Gateway-Secret. Empty falls back to GATEWAY_SECRET, so a deployment that sets only the legacy variable is unchanged. Separate from GATEWAY_SECRET so writes can be enabled without gating reads."                                               display:"length"`
 	// LocalWrite lands every file write straight in VAULT_PATH instead of posting
 	// it to git-rest. It is for a laptop instance, whose vault is a checkout that
 	// git-ai-sync commits and pushes on its own: routing those writes through a
 	// remote git-rest sends them out and back through GitHub before they reach the
 	// local file, and makes every write depend on a remote credential. When set,
 	// GIT_REST_URL is not used for file writes.
-	LocalWrite      bool             `required:"false" arg:"local-write"            env:"LOCAL_WRITE"            usage:"write files directly into VAULT_PATH instead of through git-rest (laptop mode; git-ai-sync commits them)"                                                                                                                      default:"false"`
-	GitRestURL      string           `required:"false" arg:"git-rest-url"           env:"GIT_REST_URL"           usage:"base URL of the vault's git-rest service; the write endpoints post whole files here"                                                                                                                                           default:"http://vault-obsidian-personal:9090"`
-	RefreshInterval libtime.Duration `required:"false" arg:"refresh-interval"       env:"REFRESH_INTERVAL"       usage:"how often to check the working tree for a new HEAD"                                                                                                                                                                            default:"30s"`
+	LocalWrite      bool             `required:"false" arg:"local-write"             env:"LOCAL_WRITE"             usage:"write files directly into VAULT_PATH instead of through git-rest (laptop mode; git-ai-sync commits them)"                                                                                                                      default:"false"`
+	GitRestURL      string           `required:"false" arg:"git-rest-url"            env:"GIT_REST_URL"            usage:"base URL of the vault's git-rest service; the write endpoints post whole files here"                                                                                                                                           default:"http://vault-obsidian-personal:9090"`
+	RefreshInterval libtime.Duration `required:"false" arg:"refresh-interval"        env:"REFRESH_INTERVAL"        usage:"how often to check the working tree for a new HEAD"                                                                                                                                                                            default:"30s"`
 	// AttachedPollInterval is how often each attached (multi-vault) index is
 	// diffed against the page files on disk. A change is applied incrementally and
 	// published as a row change, so this is the attached vault's freshness bound,
 	// not a full-rebuild cadence: the rebuild runs at attachedFullRebuildInterval.
 	// 1s keeps a change well inside the board's 5s target without a filesystem
 	// watch, whose per-file descriptors a 31k-page vault cannot afford.
-	AttachedPollInterval libtime.Duration `required:"false" arg:"attached-poll-interval" env:"ATTACHED_POLL_INTERVAL" usage:"how often an attached vault's pages are diffed and its changed pages applied (incremental); 0 = 1s"                                                                                                                            default:"1s"`
+	AttachedPollInterval libtime.Duration `required:"false" arg:"attached-poll-interval"  env:"ATTACHED_POLL_INTERVAL"  usage:"how often an attached vault's pages are diffed and its changed pages applied (incremental); 0 = 1s"                                                                                                                            default:"1s"`
 	// AttachedScanInterval bounds how often the page directories are walked. The
 	// walk is one ReadDir plus a stat per page — 15.6k stats over a full `25 Tasks`
 	// dir — and running it on every poll tick dominated the process's CPU:
@@ -126,42 +126,53 @@ type application struct {
 	// walk and not the change rate. Scanning every tenth second instead of every
 	// tick leaves the diff-and-apply cadence at AttachedPollInterval and costs at
 	// most this much freshness on a page change.
-	AttachedScanInterval libtime.Duration `required:"false" arg:"attached-scan-interval" env:"ATTACHED_SCAN_INTERVAL" usage:"how often an attached vault's page directories are walked (one stat per page); 0 = every poll tick"                                                                                                                            default:"10s"`
+	AttachedScanInterval libtime.Duration `required:"false" arg:"attached-scan-interval"  env:"ATTACHED_SCAN_INTERVAL"  usage:"how often an attached vault's page directories are walked (one stat per page); 0 = every poll tick"                                                                                                                            default:"10s"`
+	// ChangedSetMinInterval bounds how often the primary vault's changed-set
+	// refresh runs. That refresh spawns two git subprocesses — `git diff
+	// --name-only <head> -- <dirs>` and `git ls-files --others` — over the page
+	// directories, and on a 15.6k-page vault the pair dominated the process's CPU
+	// when run on every 2 s tick: measured 2026-12-12, slowing this loop to 300 s
+	// dropped a fixed build from 38.88% to 10.87% on the same corpus. The diff
+	// still runs on the working tree rather than gated on HEAD (a writer edits
+	// before anything commits it), so this is a freshness bound, not a HEAD gate:
+	// a change is picked up within this interval instead of within one tick.
+	// 0 = every tick.
+	ChangedSetMinInterval libtime.Duration `required:"false" arg:"changedset-min-interval" env:"CHANGEDSET_MIN_INTERVAL" usage:"how often the primary vault's git changed-set refresh runs (two git subprocesses); 0 = every refresh tick"                                                                                                                     default:"10s"`
 	// Watch drives the index from a filesystem watch instead of the git-HEAD
 	// check. It is the local-mode switch: on a laptop nothing commits on every
 	// edit, so a HEAD-gated refresh would lag edits by git-ai-sync's interval. In
 	// this mode a file write is indexed within a second, with no commit.
-	Watch bool `required:"false" arg:"watch"                  env:"WATCH"                  usage:"drive the index from a filesystem watch instead of a git-HEAD check (local mode)"                                                                                                                                              default:"false"`
+	Watch bool `required:"false" arg:"watch"                   env:"WATCH"                   usage:"drive the index from a filesystem watch instead of a git-HEAD check (local mode)"                                                                                                                                              default:"false"`
 	// StaleAfter bounds both freshness signals /readiness reports on: the index's
 	// own verification and the working tree's last fetch from its remote. It is
 	// ten times the 30s refresh interval, so it tolerates ten missed ticks before
 	// the pod stops reporting ready. Zero disables the rule, which is what a local
 	// run against a tree nothing fetches wants.
-	StaleAfter libtime.Duration `required:"false" arg:"stale-after"            env:"STALE_AFTER"            usage:"how long the index or the tree may go unrefreshed before /readiness answers 503. 0 disables."                                                                                                                                  default:"5m"`
+	StaleAfter libtime.Duration `required:"false" arg:"stale-after"             env:"STALE_AFTER"             usage:"how long the index or the tree may go unrefreshed before /readiness answers 503. 0 disables."                                                                                                                                  default:"5m"`
 	// KafkaBrokers enables the change-event producer. Empty disables it, which is
 	// what a local run wants: without a producer the service still serves reads and
 	// writes, it just publishes nothing.
-	KafkaBrokers string `required:"false" arg:"kafka-brokers"          env:"KAFKA_BROKERS"          usage:"Comma separated Kafka brokers for change events. Empty = publishing disabled."`
+	KafkaBrokers string `required:"false" arg:"kafka-brokers"           env:"KAFKA_BROKERS"           usage:"Comma separated Kafka brokers for change events. Empty = publishing disabled."`
 	// TopicPrefix selects the per-cluster topic: the event topic is
 	// {prefix}-agent-task-v1-event, derived from lib.TaskV1SchemaID, and an empty
 	// prefix yields exactly "agent-task-v1-event" with no leading dash.
-	TopicPrefix string `required:"false" arg:"topic-prefix"           env:"TOPIC_PREFIX"           usage:"Kafka topic prefix for change events; empty = no prefix segment (one cluster per stage)"`
+	TopicPrefix string `required:"false" arg:"topic-prefix"            env:"TOPIC_PREFIX"            usage:"Kafka topic prefix for change events; empty = no prefix segment (one cluster per stage)"`
 	// EventBaselinePath persists the last commit whose changes were published.
 	// Empty keeps the baseline process-local, which means a restart adopts the
 	// current HEAD and every commit pushed while the process was down is never
 	// published — silently, since the instance still serves reads and looks
 	// healthy. Set this to a path that survives a pod restart.
-	EventBaselinePath string `required:"false" arg:"event-baseline-path"    env:"EVENT_BASELINE_PATH"    usage:"file persisting the last published commit so a restart resumes from it. Empty = process-local baseline, which silently skips changes pushed while the process was down."`
+	EventBaselinePath string `required:"false" arg:"event-baseline-path"     env:"EVENT_BASELINE_PATH"     usage:"file persisting the last published commit so a restart resumes from it. Empty = process-local baseline, which silently skips changes pushed while the process was down."`
 	// MultiVault adds every other vault in vault-cli's config to the list
 	// queries, the way vault-ui serves every configured vault. It is read-only for
 	// those vaults: lookups by id, writes and change events stay with
 	// VaultPath/VaultName, the primary. Off by default, so every cluster
 	// deployment keeps serving exactly its one vault.
-	MultiVault bool `required:"false" arg:"multi-vault"            env:"MULTI_VAULT"            usage:"also serve every other vault in vault-cli's config on the list endpoints (read-only); off = single-vault, the cluster mode"                                                                                                    default:"false"`
+	MultiVault bool `required:"false" arg:"multi-vault"             env:"MULTI_VAULT"             usage:"also serve every other vault in vault-cli's config on the list endpoints (read-only); off = single-vault, the cluster mode"                                                                                                    default:"false"`
 	// VaultCLIConfig points at a vault-cli config.yaml other than the default.
 	// It exists so a test or a probe can name a broken vault without touching the
 	// live config, which vault-cli, vault-ui and both wrappers also read.
-	VaultCLIConfig string `required:"false" arg:"vault-cli-config"       env:"VAULT_CLI_CONFIG"       usage:"path to vault-cli's config.yaml for -multi-vault; empty = vault-cli's default (~/.config/vault-cli/config.yaml)"`
+	VaultCLIConfig string `required:"false" arg:"vault-cli-config"        env:"VAULT_CLI_CONFIG"        usage:"path to vault-cli's config.yaml for -multi-vault; empty = vault-cli's default (~/.config/vault-cli/config.yaml)"`
 }
 
 // attachedVault is one secondary vault served in multi-vault mode: its own index
@@ -752,13 +763,24 @@ func (a *application) refresh(
 		// top of its own startup build; the first HEAD move after the interval is what
 		// triggers the next one.
 		lastRebuild := time.Now()
+		// Seeded to now for the same reason: the startup build already indexed the
+		// tree, so the first changed-set diff can wait out one interval instead of
+		// spawning git on the very first tick.
+		lastDiff := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-ticker.C:
 				current := vaultapi.ResolveHead(a.VaultPath)
-				rebuildOrVerify(ctx, index, store, &lastRebuild)
+				rebuildOrVerify(
+					ctx,
+					index,
+					store,
+					&lastRebuild,
+					&lastDiff,
+					a.ChangedSetMinInterval.Duration(),
+				)
 				// Publish after the rebuild, never before it. Building the producer
 				// blocks on an unreachable broker (sarama dials and retries), so
 				// publishing first would stall the index the read path serves for the
@@ -782,13 +804,16 @@ func (a *application) refresh(
 // Built(), not Readiness().Ready, gates the first branch: Ready also fails on a
 // stale tree, and a pod that has not published yet must build.
 //
-// The diff runs on every tick, not only when HEAD moved. A writer edits the working
+// The diff reads the working tree, not only a HEAD move. A writer edits the working
 // tree long before anything commits it, so a HEAD gate leaves the index one commit
 // behind — and it is the same gate the watch path deliberately does not have. The
-// diff is a `git diff` (tens of milliseconds on a 15k-page vault), which is the
-// whole point of the changed set: replacing a full archive export with a
-// comparison. Running it unconditionally also drains the failed-page set without a
-// separate pending signal, because the next tick re-reads whatever failed.
+// diff is a `git diff` plus a `git ls-files --others`, which on a 15k-page vault
+// costs far more than the "tens of milliseconds" this comment used to claim: run on
+// every tick it was the process's dominant cost (measured 2026-12-12), so it now
+// runs at most once per ChangedSetMinInterval. That is a freshness bound, not a HEAD
+// gate — the working tree is still what is read, just not on every tick. A run also
+// drains the failed-page set without a separate pending signal, because the next
+// run re-reads whatever failed.
 //
 // A never-built or failed startup build retries every tick rather than waiting out
 // the rate limit, because until it succeeds the index serves nothing. A diff
@@ -801,6 +826,8 @@ func rebuildOrVerify(
 	index *vaultapi.Index,
 	store storage.PageStorage,
 	lastRebuild *time.Time,
+	lastDiff *time.Time,
+	minDiffInterval time.Duration,
 ) {
 	if !index.Built() {
 		// A pod that has not published yet must build: the rate limit guards the
@@ -811,6 +838,15 @@ func rebuildOrVerify(
 		*lastRebuild = time.Now()
 		return
 	}
+	// Within the changed-set bound, keep the liveness signal moving without
+	// spawning git. Verify() is what a diff tick would have done to verifiedAt
+	// anyway, so /readiness cannot age past StaleAfter just because this tick was
+	// skipped — the outage the verify exists to prevent.
+	if minDiffInterval > 0 && time.Since(*lastDiff) < minDiffInterval {
+		index.Verify()
+		return
+	}
+	*lastDiff = time.Now()
 	// Apply only the pages that differ from the commit the index content
 	// corresponds to. This is the deployed path — the pods run without --watch —
 	// so a full archive export here was the whole cost this change removes.
