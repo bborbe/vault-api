@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.68.2
 
 - fix: **`PUT /api/v1/daily-notes/{date}` creates a missing daily note with the header a local daily-note op writes, so porting the board's writes onto the route does not change what a fresh page looks like.** A date with no page answered with the entry line alone — no `# <date>` title and no section heading — while `vault-cli`'s `Defer` op creates the same page as `# <date>`, a blank line, the heading, a blank line, the entry, then a newline (`pkg/ops/defer.go:245`). A ported write therefore created a visibly different page, which is the one vault change a port cannot make. The create now writes that header with the caller's section as the heading, so `section: "Should"` is byte-identical to what `Defer` writes and any other section is created under the heading it asked for rather than under a literal `## Should`. The splice path for a page that already exists is untouched, so a second write still replaces or removes the line by its leading wikilink and never re-adds the header. Tests: `pkg/handler/dailynote_test.go` (a create carries the header line by line and byte-identically to the local op's format, a second `PUT` on the created page replaces the line in place leaving one header and one wikilink, and a `remove` leaves the header intact). Task: 61b8280b-6519-4dcb-8ddb-5f904fa589d4
 
