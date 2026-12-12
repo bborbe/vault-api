@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.68.1
 
 - fix: **the changed-set refresh skips a page whose size and modification time have not moved since it was applied, so a repeated tick re-parses nothing.** `git diff <head>` names every *dirty* file on every tick until something commits it, so a vault carrying uncommitted work re-lists the same pages over and over — measured 2026-12-12: ~108 dirty pages re-parsed per tick at ~0.3 s each, 15–35 s a tick, while `/readiness` reported `index_lagging: false` and the index already current. Bounding how *often* the loop runs (v0.68.0) does not shorten a tick, so this is the half that does. `Index` now keeps the size+mtime each page carried when it was applied (`refreshStat`, guarded by `mu`), the refresh returns early on an unchanged stat, and a full `Build` clears the map so a rebuild never inherits a stale one. A page that reappears at the same path is read, not skipped: its stat is dropped when the row is removed. Tests: `pkg/changedset_test.go` (a same-length, same-mtime content edit is not re-applied — the cached stat is trusted — while the existing dirty-edit, revert and delete specs still pass). Task: 8c519241-c7fc-49b2-befb-62962064ef7a
 
