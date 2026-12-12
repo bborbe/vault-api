@@ -86,11 +86,33 @@ var _ = Describe("rebuildOrVerify", func() {
 		writeTask("completed") // working tree only; nothing is committed
 
 		lastRebuild := time.Now()
-		rebuildOrVerify(ctx, index, store, &lastRebuild)
+		lastDiff := time.Time{}
+		rebuildOrVerify(ctx, index, store, &lastRebuild, &lastDiff, 0)
 
 		item, ok, invalid := index.GetTask("11111111-1111-1111-1111-111111111111")
 		Expect(invalid).To(BeEmpty())
 		Expect(ok).To(BeTrue())
 		Expect(item.Status).To(Equal("completed"))
+	})
+
+	// The changed-set refresh spawns two git subprocesses over the page dirs, so it
+	// runs at most once per CHANGEDSET_MIN_INTERVAL. Inside that bound the index is
+	// left as it is — the change is picked up on the next run, not lost.
+	It("defers the changed-set diff while inside the min interval", func() {
+		writeTask("next")
+		git("add", "-A")
+		git("commit", "-q", "-m", "base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		writeTask("completed") // working tree only; nothing is committed
+
+		lastRebuild := time.Now()
+		lastDiff := time.Now()
+		rebuildOrVerify(ctx, index, store, &lastRebuild, &lastDiff, time.Hour)
+
+		item, ok, invalid := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(invalid).To(BeEmpty())
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("next"))
 	})
 })
