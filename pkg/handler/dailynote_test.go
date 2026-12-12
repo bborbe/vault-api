@@ -229,7 +229,12 @@ var _ = Describe("Daily-note write endpoint", func() {
 			"2026-12-14",
 			`{"section":"Must","entry":"- [ ] [[Task]]"}`,
 		))).To(Equal("appended"))
-		Expect(read("2026-12-14")).To(ContainSubstring("- [ ] [[Task]]"))
+		// The heading is the section the request named, not a literal `## Should`:
+		// a create that hardcodes Should would satisfy the defer-shaped spec above
+		// and pass the whole suite, so this is the assertion that tells the two
+		// apart. A page created under the wrong heading is a page the caller cannot
+		// find its entry under.
+		Expect(read("2026-12-14")).To(Equal("# 2026-12-14\n\n## Must\n\n- [ ] [[Task]]\n"))
 	})
 
 	It("preserves every section the write does not touch", func() {
