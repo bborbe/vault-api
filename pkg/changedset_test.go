@@ -328,6 +328,46 @@ var _ = Describe("RefreshChanged", func() {
 		Expect(item.Status).To(Equal("next"))
 	})
 
+	// The diff names every dirty page on every tick until something commits it, so
+	// the same pages are re-listed over and over. Re-reading one whose size and
+	// mtime have not moved would parse identical bytes — the whole cost of a tick
+	// on a vault carrying a hundred uncommitted pages.
+	It("skips a page whose size and mtime have not moved since it was applied", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		writeTask("hold")
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		item, ok, _ := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("hold"))
+
+		// Same byte length, same mtime: only the content differs, so the refresh
+		// must trust the stat it cached and leave the row alone.
+		full := filepath.Join(vaultPath, "25 Tasks", "Alpha.md")
+		info, statErr := os.Stat(full)
+		Expect(statErr).NotTo(HaveOccurred())
+		raw, readErr := os.ReadFile(full)
+		Expect(readErr).NotTo(HaveOccurred())
+		Expect(
+			os.WriteFile(
+				full,
+				[]byte(strings.ReplaceAll(string(raw), "status: hold", "status: next")),
+				0o644,
+			),
+		).
+			To(Succeed())
+		Expect(os.Chtimes(full, info.ModTime(), info.ModTime())).To(Succeed())
+
+		_, _, err = index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		item, ok, _ = index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("hold"))
+	})
+
 	// The retry set must drain even when the diff is empty. A refresh advances the
 	// head even on a partial set, so the periodic loop's HEAD comparison would
 	// otherwise return forever and the failed page would never be re-read.
