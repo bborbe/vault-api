@@ -210,13 +210,11 @@ func spliceDailyNote(
 		//
 		// The shape mirrors the one vault-cli's Defer op writes for a missing
 		// page — `# <date>`, a blank line, the section heading, a blank line, the
-		// entry, then a newline (vault-cli@1d75453:pkg/ops/defer.go:245) — so
-		// porting a daily-note write onto this route does not change what a fresh
-		// page looks like. The heading is the caller's section rather than Defer's
-		// literal `## Should`: the bytes are identical for `section: "Should"`,
-		// and any other section would otherwise be created under a heading the
-		// caller did not ask for. Writing the entry without the header would make
-		// the port's created page differ from the local op's.
+		// entry, then a newline (vault-cli@1d75453:pkg/ops/defer.go:245) — so a
+		// write through this route creates the page a local op would. The heading
+		// is the caller's section rather than Defer's literal `## Should`: the
+		// bytes are identical for `section: "Should"`, and any other section would
+		// otherwise be created under a heading the caller did not ask for.
 		if remove {
 			return content, actionUnchanged
 		}
