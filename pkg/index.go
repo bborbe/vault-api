@@ -75,6 +75,14 @@ type TaskFilter struct {
 	// Flag, when non-nil, keeps only tasks whose frontmatter flag equals it. A
 	// pointer because "unset" and "flag: false" are different queries.
 	Flag *bool
+	// Running, when non-nil, keeps only tasks whose frontmatter running equals it.
+	// A pointer for the same reason as Flag.
+	//
+	// It exists so a consumer that wants the few rows carrying `running: true` can
+	// ask for them instead of listing every task and discarding the rest. The
+	// flagged tick read the whole vault for exactly this set before the filter
+	// existed, and paid the full decode for rows it dropped.
+	Running *bool
 	// DueNow keeps only tasks due at Now: defer_date absent (nothing postpones it)
 	// or defer_date at or before Now. Now must be set when DueNow is true.
 	DueNow bool
@@ -1705,6 +1713,9 @@ func (i *Index) filterTasks(filter TaskFilter) []TaskItem {
 			continue
 		}
 		if filter.Flag != nil && i.tasks[idx].Flag != *filter.Flag {
+			continue
+		}
+		if filter.Running != nil && i.tasks[idx].Running != *filter.Running {
 			continue
 		}
 		if filter.DueNow && !dueAt(i.tasks[idx], filter.Now) {
