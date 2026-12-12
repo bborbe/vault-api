@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bborbe/errors"
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	pageindex "github.com/bborbe/vault-cli/pkg/index"
@@ -790,7 +791,11 @@ func (i *Index) buildTasks(
 	}
 
 	for _, entry := range entries {
-		item, reason, ok := i.taskItem(entry.Page, entry.OpenQuestions, root)
+		body, err := i.taskBody(ctx, pages, root, entry.Page)
+		if err != nil {
+			return nil, nil, 0, nil, taskSets{}, err
+		}
+		item, reason, ok := i.taskItem(entry.Page, body, entry.OpenQuestions, root)
 		if !ok {
 			warnings++
 			invalid[slugify(entry.Page.Name)] = reason
@@ -872,7 +877,7 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 		)
 		return
 	}
-	item, _, ok := i.taskItem(page, openQuestions, i.cfg.VaultPath)
+	item, _, ok := i.taskItem(page, string(page.Content), openQuestions, i.cfg.VaultPath)
 	if !ok {
 		// A page the full build would exclude must not enter through the write
 		// path either, and a page that just became invalid must leave the index.
@@ -1036,6 +1041,7 @@ func removeByPath[T any](items []T, pathOf func(T) string, path string) ([]T, T,
 // then names why for the warnings map.
 func (i *Index) taskItem(
 	page *domain.Page,
+	body string,
 	openQuestions []domain.OpenQuestion,
 	root string,
 ) (TaskItem, string, bool) {
@@ -1125,7 +1131,46 @@ func (i *Index) taskItem(
 		ManagedBy:       optionalString(task.GetString("managed_by")),
 		Launcher:        optionalString(task.GetString("launcher")),
 		MetricsSessions: metricsSessionIDs(task.MetricsSessions()),
+		// The sweep gate's three fields. ProgressHash and Met are body-derived and
+		// are computed here from the page's own body — the alternative is one record
+		// read per tracked row on every list call, which is the N+1 this projection
+		// exists to remove. DeclaredWait is frontmatter and rides along so one row
+		// answers all three.
+		//
+		// body is passed in rather than read from page.Content: the page index drops
+		// every body it parses, so a page handed over by ListEntries carries an EMPTY
+		// Content. Hashing that would serve the empty-string hash for every page and
+		// silently report "no progress recorded" for the whole vault.
+		ProgressHash: ProgressHash(body),
+		Met:          CheckboxCount(body, ""),
+		DeclaredWait: task.GetString("declared_wait"),
 	}, "", true
+}
+
+// taskBody returns the body of one task page, for the two sweep fields the list
+// projection derives from it.
+//
+// It is a second read of a file the page index has just parsed, because that
+// index keeps only the metadata — `pageReader.ReadEntry` sets `Content` to "" —
+// so the body is not reachable from the entry. The cost is one file read and one
+// frontmatter parse per task page per BUILD, and builds are floored at one per
+// ten minutes; the list route itself reads nothing, which is what keeps it inside
+// its speed guard.
+//
+// A read failure fails the build rather than serving an empty hash: the empty
+// hash is a real value meaning "this page recorded no progress", so a silent
+// fallback would turn an unreadable page into a stuck verdict.
+func (i *Index) taskBody(
+	ctx context.Context,
+	pages pageindex.PageIndex,
+	root string,
+	page *domain.Page,
+) (string, error) {
+	full, err := pages.ReadPage(ctx, root, i.cfg.TasksDir, page.Name)
+	if err != nil {
+		return "", errors.Wrapf(ctx, err, "read body of task page %q", page.Name)
+	}
+	return string(full.Content), nil
 }
 
 // metricsSessionIDs returns the session id of every recorded metrics session, in
