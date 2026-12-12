@@ -200,18 +200,34 @@ func spliceDailyNote(
 	target string,
 	remove bool,
 ) (string, dailyNoteAction) {
+	if content == "" {
+		// A page that does not exist yet: there is nothing to splice into and
+		// nothing to duplicate, so the entry is the page. Writing it without the
+		// leading newline a naive TrimRight-then-append would leave keeps the
+		// first line a real line.
+		if remove {
+			return content, actionUnchanged
+		}
+		return entry + "\n", actionAppended
+	}
+
 	lines := strings.Split(content, "\n")
 	start := findSectionIndex(lines, section)
-	end := len(lines)
+	// The search window is the named section when it exists and the whole page
+	// when it does not. Searching only the section would make a write against a
+	// page with no such heading append on every retry — the duplicate this route
+	// exists to prevent — because the line it should have replaced is still on
+	// the page, just under a different heading.
+	from, to := 0, len(lines)
 	if start >= 0 {
-		end = findSectionEnd(lines, start)
+		from, to = start+1, findSectionEnd(lines, start)
 	}
 
 	if remove {
 		kept := make([]string, 0, len(lines))
 		removed := false
 		for i, line := range lines {
-			if start >= 0 && i > start && i < end && isOwnEntry(line, target) {
+			if i >= from && i < to && isOwnEntry(line, target) {
 				removed = true
 				continue
 			}
@@ -223,10 +239,7 @@ func spliceDailyNote(
 		return strings.Join(kept, "\n"), actionRemoved
 	}
 
-	if start < 0 {
-		return strings.TrimRight(content, "\n") + "\n" + entry + "\n", actionAppended
-	}
-	for i := start + 1; i < end; i++ {
+	for i := from; i < to; i++ {
 		if isOwnEntry(lines[i], target) {
 			replaced := make([]string, len(lines))
 			copy(replaced, lines)
@@ -234,10 +247,15 @@ func spliceDailyNote(
 			return strings.Join(replaced, "\n"), actionReplaced
 		}
 	}
+	if start < 0 {
+		// No such heading: append at end of file, matching insertTaskIntoSection's
+		// fallback in vault-cli, so a note with no headings is still writable.
+		return strings.TrimRight(content, "\n") + "\n" + entry + "\n", actionAppended
+	}
 	inserted := make([]string, 0, len(lines)+1)
-	inserted = append(inserted, lines[:end]...)
+	inserted = append(inserted, lines[:to]...)
 	inserted = append(inserted, entry)
-	inserted = append(inserted, lines[end:]...)
+	inserted = append(inserted, lines[to:]...)
 	return strings.Join(inserted, "\n"), actionAppended
 }
 

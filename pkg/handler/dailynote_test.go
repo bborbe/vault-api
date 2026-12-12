@@ -309,4 +309,37 @@ var _ = Describe("Daily-note write endpoint", func() {
 		))).To(Equal("appended"))
 		Expect(read("2026-12-15")).To(ContainSubstring("- [ ] [[Task]]"))
 	})
+
+	It("writes the entry as the first line of a page it creates", func() {
+		Expect(action(put(
+			"2026-12-16",
+			`{"section":"Must","entry":"- [ ] [[Task]]"}`,
+		))).To(Equal("appended"))
+		// No leading blank line: a TrimRight-then-append would leave one, and the
+		// first line of the page would be empty.
+		Expect(read("2026-12-16")).To(Equal("- [ ] [[Task]]\n"))
+	})
+
+	It("stays idempotent when the named heading does not exist", func() {
+		// The page carries the task's line, but under a heading the caller did not
+		// name. A section-only search would miss it and append on every retry.
+		seed("2026-12-17", "# 2026-12-17\n\n## Must\n\n- [ ] [[Task]]\n")
+		body := `{"section":"Should","entry":"- [/] [[Task]]"}`
+		Expect(action(put("2026-12-17", body))).To(Equal("replaced"))
+		written := read("2026-12-17")
+		Expect(strings.Count(written, "[[Task]]")).To(Equal(1))
+		Expect(written).To(ContainSubstring("- [/] [[Task]]"))
+		// And the second identical write is a replace too, not an append.
+		Expect(action(put("2026-12-17", body))).To(Equal("replaced"))
+		Expect(read("2026-12-17")).To(Equal(written))
+	})
+
+	It("removes the line even when the named heading does not exist", func() {
+		seed("2026-12-18", "# 2026-12-18\n\n## Must\n\n- [ ] [[Task]]\n")
+		Expect(action(put(
+			"2026-12-18",
+			`{"section":"Should","entry":"- [ ] [[Task]]","remove":true}`,
+		))).To(Equal("removed"))
+		Expect(read("2026-12-18")).ToNot(ContainSubstring("[[Task]]"))
+	})
 })
