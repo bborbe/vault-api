@@ -32,6 +32,11 @@ type Config struct {
 	// TopicsDir is the directory the topic pages live in. Empty disables topic
 	// indexing, which is what a caller that only serves tasks and goals wants.
 	TopicsDir string
+	// DailyDir is the directory the daily notes live in. Empty disables the
+	// daily-note write route, which is what a caller that serves no daily notes
+	// wants: the route writes a page the index never reads, so mounting it where
+	// the directory is unset would write outside the vault's own layout.
+	DailyDir string
 	// StaleAfter is how long either freshness signal may go unrefreshed before
 	// Readiness stops reporting ready: the index's own verification, and the
 	// working tree's last fetch from its remote. Zero disables the rule, which is
@@ -140,6 +145,14 @@ type Index struct {
 	// will ever name it again, so it is re-read (or removed) once, explicitly.
 	// Guarded by mu, because PendingRefresh reads it from the periodic loop.
 	refreshSeen map[changedPage]struct{}
+	// refreshStat is the size and modification time each page carried when the
+	// changed-set refresh last applied it. The diff names every DIRTY file on
+	// every tick until something commits it, so the same pages are re-listed over
+	// and over; without this map each of those ticks re-reads and re-parses
+	// identical bytes. Measured 2026-12-12: ~108 unchanged dirty pages re-parsed
+	// per tick, 15–35 s a tick, while the index was already current.
+	// Guarded by mu.
+	refreshStat map[changedPage]PageFileState
 	// refreshFailed is how many pages the last refresh could not apply. The base
 	// advances past them anyway, so the retry is what keeps them from being lost;
 	// PendingRefresh exposes the count to the periodic loop, which would otherwise
@@ -317,6 +330,7 @@ func NewIndex(cfg Config, metrics Metrics) *Index {
 		invalidTasks: map[string]string{},
 		invalidGoals: map[string]string{},
 		taskSets:     newTaskSets(),
+		refreshStat:  map[changedPage]PageFileState{},
 	}
 }
 
@@ -562,6 +576,11 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.generation++
 	i.publishes++
 	i.publishedFromExport = snap.fromExport
+	// A full build re-read every page, so the per-page stats the incremental path
+	// cached no longer describe what the index holds. Clearing them costs one
+	// re-apply per dirty page and stops a stale stat from skipping a page the
+	// build read at a different size.
+	i.refreshStat = map[changedPage]PageFileState{}
 	i.tasks = result.tasks
 	i.invalidTasks = result.invalidTasks
 	i.taskWarnings = result.taskWarnings
@@ -2003,6 +2022,12 @@ func (i *Index) GoalsDir() string {
 // TopicsDir is the configured topics directory, on the same terms as GoalsDir.
 func (i *Index) TopicsDir() string {
 	return i.cfg.TopicsDir
+}
+
+// DailyDir is the configured daily-note directory, on the same terms as
+// GoalsDir. Empty means the daily-note write route is not mounted.
+func (i *Index) DailyDir() string {
+	return i.cfg.DailyDir
 }
 
 // IndexedVaults names every vault this instance serves — the primary first,

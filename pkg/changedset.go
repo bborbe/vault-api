@@ -320,12 +320,21 @@ func (i *Index) applyChangedPage(
 	page changedPage,
 ) bool {
 	path := filepath.Join(i.cfg.VaultPath, page.dir, page.name+".md")
-	if _, err := os.Stat(path); err != nil {
-		if !os.IsNotExist(err) {
-			glog.Warningf("refresh: stat %q failed, leaving its row: %v", path, err)
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		if !os.IsNotExist(statErr) {
+			glog.Warningf("refresh: stat %q failed, leaving its row: %v", path, statErr)
 			return false
 		}
+		i.forgetPageStat(page)
 		i.removeChangedPage(page)
+		return true
+	}
+	// The diff re-lists every dirty page on every tick until something commits
+	// it. Re-reading one whose size and mtime have not moved would parse
+	// identical bytes, which is the whole cost of a tick on a vault with a
+	// hundred uncommitted pages.
+	if i.pageStatUnchanged(page, info) {
 		return true
 	}
 	read, err := store.ReadPage(ctx, i.cfg.VaultPath, page.dir, page.name)
@@ -348,7 +357,36 @@ func (i *Index) applyChangedPage(
 		i.RemoveTaskMovedFrom(read)
 		i.UpsertTask(ctx, read)
 	}
+	i.rememberPageStat(page, info)
 	return true
+}
+
+// pageStatUnchanged reports whether the page file carries the size and
+// modification time it had when the refresh last applied it.
+func (i *Index) pageStatUnchanged(page changedPage, info os.FileInfo) bool {
+	i.mu.RLock()
+	prev, ok := i.refreshStat[page]
+	i.mu.RUnlock()
+	return ok && prev.Size == info.Size() && prev.ModTime.Equal(info.ModTime())
+}
+
+// rememberPageStat records the stat the page carried when it was applied, so the
+// next tick can skip it while the file is untouched.
+func (i *Index) rememberPageStat(page changedPage, info os.FileInfo) {
+	i.mu.Lock()
+	if i.refreshStat == nil {
+		i.refreshStat = map[changedPage]PageFileState{}
+	}
+	i.refreshStat[page] = PageFileState{Size: info.Size(), ModTime: info.ModTime()}
+	i.mu.Unlock()
+}
+
+// forgetPageStat drops a page's stat after it is removed, so a page that
+// reappears at the same path is read rather than skipped.
+func (i *Index) forgetPageStat(page changedPage) {
+	i.mu.Lock()
+	delete(i.refreshStat, page)
+	i.mu.Unlock()
 }
 
 // removeChangedPage drops the row of a page that no longer exists on disk. The
