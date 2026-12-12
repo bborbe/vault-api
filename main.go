@@ -118,6 +118,15 @@ type application struct {
 	// 1s keeps a change well inside the board's 5s target without a filesystem
 	// watch, whose per-file descriptors a 31k-page vault cannot afford.
 	AttachedPollInterval libtime.Duration `required:"false" arg:"attached-poll-interval" env:"ATTACHED_POLL_INTERVAL" usage:"how often an attached vault's pages are diffed and its changed pages applied (incremental); 0 = 1s"                                                                                                                            default:"1s"`
+	// AttachedScanInterval bounds how often the page directories are walked. The
+	// walk is one ReadDir plus a stat per page — 15.6k stats over a full `25 Tasks`
+	// dir — and running it on every poll tick dominated the process's CPU:
+	// measured 2026-12-12 at 33% of a core with 15.6k page files against 10% with
+	// 20, and the same 33% reproduced in a churn-free vault, so the cost is the
+	// walk and not the change rate. Scanning every tenth second instead of every
+	// tick leaves the diff-and-apply cadence at AttachedPollInterval and costs at
+	// most this much freshness on a page change.
+	AttachedScanInterval libtime.Duration `required:"false" arg:"attached-scan-interval" env:"ATTACHED_SCAN_INTERVAL" usage:"how often an attached vault's page directories are walked (one stat per page); 0 = every poll tick"                                                                                                                            default:"10s"`
 	// Watch drives the index from a filesystem watch instead of the git-HEAD
 	// check. It is the local-mode switch: on a laptop nothing commits on every
 	// edit, so a HEAD-gated refresh would lag edits by git-ai-sync's interval. In
@@ -300,11 +309,23 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 		unavailable := !extra.index.Built()
 		state := extra.state
 		lastFull := time.Now()
+		lastScan := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-ticker.C:
+				// The poll tick is cheap; the page walk is not — one stat per page,
+				// and a full `25 Tasks` dir is 15.6k of them. Walking on every tick
+				// was the process's dominant CPU cost, so the walk keeps its own,
+				// longer cadence while the diff-and-apply stays on the poll interval.
+				// A skipped tick leaves `state` untouched, so the next diff sees only
+				// what the next walk observed.
+				if scan := a.AttachedScanInterval.Duration(); scan > 0 &&
+					time.Since(lastScan) < scan {
+					continue
+				}
+				lastScan = time.Now()
 				state = a.attachedTick(ctx, extra, state, &unavailable, &lastFull)
 			}
 		}

@@ -322,6 +322,29 @@ var _ = Describe("attachedRefresh", func() {
 		items, _, _ := extra.index.QueryTasks(vaultapi.TaskFilter{})
 		Expect(items).To(BeEmpty())
 	})
+
+	// The page walk is one stat per page — 15.6k of them on a full `25 Tasks`
+	// dir — so it runs on its own, longer cadence while the diff-and-apply stays
+	// on the poll interval. A page written inside the scan interval is therefore
+	// not applied until it elapses; that freshness bound is the trade for the CPU.
+	It("does not walk the pages on every tick when a scan interval is set", func() {
+		app.AttachedScanInterval = libtime.Duration(time.Hour)
+
+		_, ch, unsubscribe, _ := hub.Subscribe(hub.CurrentSeq())
+		defer unsubscribe()
+		go func() { _ = app.attachedRefresh(extra)(ctx) }()
+
+		Expect(os.WriteFile(
+			filepath.Join(root, "T", "late.md"),
+			[]byte("---\ntitle: Late\nstatus: next\nphase: todo\n---\n\nBody\n"),
+			0o600,
+		)).To(Succeed())
+
+		Consistently(ch, 300*time.Millisecond).ShouldNot(Receive())
+
+		items, _, _ := extra.index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(BeEmpty())
+	})
 })
 
 var _ = Describe("attachedTick", func() {
