@@ -321,12 +321,11 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 		state := extra.state
 		lastFull := time.Now()
 		lastScan := time.Now()
-		// The walk is skipped outright when the vault cannot have changed: same
-		// HEAD and a clean working tree under the page dirs means no page moved.
-		// On a multi-vault instance that is most vaults most of the time — 8 of 12
-		// on a 2026-12-12 sample, the largest among them at 35k pages — so this is
-		// where the attached fan-out's cost actually goes.
-		lastHead := vaultapi.ResolveHead(extra.cfg.VaultPath)
+		// The walk is skipped outright when the vault cannot have changed: the
+		// index already sits at HEAD and the working tree is clean under the page
+		// dirs. On a multi-vault instance that is most vaults most of the time —
+		// 8 of 12 on a 2026-12-12 sample, the largest among them at 35k pages —
+		// so this is where the attached fan-out's cost actually goes.
 		for {
 			select {
 			case <-ctx.Done():
@@ -343,11 +342,10 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 					continue
 				}
 				head := vaultapi.ResolveHead(extra.cfg.VaultPath)
-				if a.skipIdleTick(ctx, extra, head, lastHead, &unavailable, &lastFull) {
+				if a.skipIdleTick(ctx, extra, head, &unavailable, &lastFull) {
 					lastScan = time.Now()
 					continue
 				}
-				lastHead = head
 				lastScan = time.Now()
 				state = a.attachedTick(ctx, extra, state, &unavailable, &lastFull)
 			}
@@ -367,11 +365,14 @@ func (a *application) skipIdleTick(
 	ctx context.Context,
 	extra attachedVault,
 	head string,
-	lastHead string,
 	unavailable *bool,
 	lastFull *time.Time,
 ) bool {
-	if head == "" || head != lastHead || !vaultapi.TreeIdle(ctx, extra.cfg) {
+	// The comparison is against the head the INDEX reached, not a value this loop
+	// remembered. A tick that moved HEAD but whose scan failed leaves the indexed
+	// head behind, so the next tick still walks — where a loop-local "last head"
+	// would have advanced past the failure and masked it until the backstop.
+	if head == "" || head != extra.index.IndexedHead() || !vaultapi.TreeIdle(ctx, extra.cfg) {
 		return false
 	}
 	// The walk is not the only thing a tick owes. A page whose changed-set apply
