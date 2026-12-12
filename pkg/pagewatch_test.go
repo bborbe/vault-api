@@ -254,7 +254,7 @@ var _ = Describe("Attached page watch", func() {
 	It("reports a vault with no uncommitted page change as idle", func() {
 		// No repository at all: the check must fail open (false) so the walk still
 		// runs rather than freezing the vault's rows.
-		Expect(vaultapi.TreeIdle(cfg)).To(BeFalse())
+		Expect(vaultapi.TreeIdle(context.Background(), cfg)).To(BeFalse())
 
 		gitInit(root)
 		Expect(os.WriteFile(
@@ -263,18 +263,18 @@ var _ = Describe("Attached page watch", func() {
 			0o600,
 		)).To(Succeed())
 		gitCommitAll(root, "base")
-		Expect(vaultapi.TreeIdle(cfg)).To(BeTrue())
+		Expect(vaultapi.TreeIdle(context.Background(), cfg)).To(BeTrue())
 
 		Expect(os.WriteFile(
 			filepath.Join(root, "tasks", "Beta.md"),
 			[]byte("---\ntitle: Beta\nstatus: next\n---\n"),
 			0o600,
 		)).To(Succeed())
-		Expect(vaultapi.TreeIdle(cfg)).To(BeFalse())
+		Expect(vaultapi.TreeIdle(context.Background(), cfg)).To(BeFalse())
 
 		// A change outside the page directories is not this check's business.
 		gitCommitAll(root, "beta")
-		Expect(vaultapi.TreeIdle(cfg)).To(BeTrue())
+		Expect(vaultapi.TreeIdle(context.Background(), cfg)).To(BeTrue())
 
 		// An ignored page is invisible to `git status` without --ignored, so its
 		// edits could never be seen: the check must refuse to call that vault idle.
@@ -288,7 +288,7 @@ var _ = Describe("Attached page watch", func() {
 			[]byte("---\ntitle: Gamma\nstatus: next\n---\n"),
 			0o600,
 		)).To(Succeed())
-		Expect(vaultapi.TreeIdle(cfg)).To(BeFalse())
+		Expect(vaultapi.TreeIdle(context.Background(), cfg)).To(BeFalse())
 	})
 })
 

@@ -42,6 +42,9 @@ type PageChange struct {
 	Deleted bool
 }
 
+// treeIdleTimeout bounds the git status TreeIdle shells out to.
+const treeIdleTimeout = 5 * time.Second
+
 // TreeIdle reports whether an attached vault has no uncommitted change under its
 // page directories. Paired with an unchanged HEAD it proves no page can have
 // moved, so the caller may skip ScanPageState entirely.
@@ -58,7 +61,7 @@ type PageChange struct {
 //     and the walk must still run;
 //   - any git error, so an unreadable repository falls back to the walk rather
 //     than silently freezing the vault's rows.
-func TreeIdle(cfg Config) bool {
+func TreeIdle(ctx context.Context, cfg Config) bool {
 	dirs := make([]string, 0, 3)
 	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
 		if dir != "" {
@@ -68,8 +71,13 @@ func TreeIdle(cfg Config) bool {
 	if len(dirs) == 0 {
 		return false
 	}
+	// A git process that hangs must not hang the tick that asked: the caller is a
+	// periodic loop, and an unbounded subprocess would silently stop every
+	// attached vault on this instance.
+	ctx, cancel := context.WithTimeout(ctx, treeIdleTimeout)
+	defer cancel()
 	args := append([]string{"status", "--porcelain", "--ignored", "--"}, dirs...)
-	out, err := gitOutput(context.Background(), cfg.VaultPath, args...)
+	out, err := gitOutput(ctx, cfg.VaultPath, args...)
 	if err != nil {
 		return false
 	}

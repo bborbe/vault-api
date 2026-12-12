@@ -371,7 +371,14 @@ func (a *application) skipIdleTick(
 	unavailable *bool,
 	lastFull *time.Time,
 ) bool {
-	if head == "" || head != lastHead || !vaultapi.TreeIdle(extra.cfg) {
+	if head == "" || head != lastHead || !vaultapi.TreeIdle(ctx, extra.cfg) {
+		return false
+	}
+	// The walk is not the only thing a tick owes. A page whose changed-set apply
+	// failed, or that only became readable since, must still be re-read, and the
+	// full-rebuild backstop stays due on its own cadence — so neither an empty
+	// retry set nor a backstop that is not yet due may be skipped by this path.
+	if extra.index.PendingRefresh() || time.Since(*lastFull) >= attachedFullRebuildInterval {
 		return false
 	}
 	if !extra.index.Built() {
