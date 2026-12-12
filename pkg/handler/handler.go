@@ -448,15 +448,17 @@ func parseUpdatedSince(w http.ResponseWriter, raw string) (*time.Time, bool) {
 // Before this existed the goal and topic lists read no query at all, so
 // `?flag=true` silently returned every row — which is how the flagged tick came
 // to parse goal pages itself.
-func goalTopicQuery(w http.ResponseWriter, r *http.Request) (flag *bool, status string, ok bool) {
+func goalTopicQuery(w http.ResponseWriter, r *http.Request) (
+	flag, running *bool, status string, ok bool,
+) {
 	query := r.URL.Query()
 	for name := range query {
-		if name != "flag" && name != "status" && name != fieldsFilter {
+		if name != "flag" && name != "status" && name != "running" && name != fieldsFilter {
 			writeJSON(w, http.StatusBadRequest, map[string]string{
 				"error":  "unknown_filter",
 				"filter": name,
 			})
-			return nil, "", false
+			return nil, nil, "", false
 		}
 		if strings.TrimSpace(query.Get(name)) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{
@@ -464,20 +466,20 @@ func goalTopicQuery(w http.ResponseWriter, r *http.Request) (flag *bool, status 
 				"filter": name,
 				"reason": "a filter must carry a value; omit the parameter to leave it unset",
 			})
-			return nil, "", false
+			return nil, nil, "", false
 		}
 	}
-	flag, ok = parseBoolFilter(w, query, "flag")
+	bools, ok := parseBoolFilters(w, query, "flag", "running")
 	if !ok {
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	status = strings.TrimSpace(query.Get("status"))
-	return flag, status, true
+	return bools["flag"], bools["running"], status, true
 }
 
 func handleListGoals(index *vaultapi.Index) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		flag, status, ok := goalTopicQuery(w, r)
+		flag, running, status, ok := goalTopicQuery(w, r)
 		if !ok {
 			return
 		}
@@ -489,6 +491,9 @@ func handleListGoals(index *vaultapi.Index) http.HandlerFunc {
 		filtered := make([]vaultapi.GoalItem, 0, len(items))
 		for _, item := range items {
 			if flag != nil && item.Flag != *flag {
+				continue
+			}
+			if running != nil && item.Running != *running {
 				continue
 			}
 			if status != "" && item.Status != status {
@@ -522,7 +527,7 @@ func handleGetGoal(index *vaultapi.Index) http.HandlerFunc {
 
 func handleListTopics(index *vaultapi.Index) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		flag, status, ok := goalTopicQuery(w, r)
+		flag, running, status, ok := goalTopicQuery(w, r)
 		if !ok {
 			return
 		}
@@ -534,6 +539,9 @@ func handleListTopics(index *vaultapi.Index) http.HandlerFunc {
 		filtered := make([]vaultapi.TopicItem, 0, len(items))
 		for _, item := range items {
 			if flag != nil && item.Flag != *flag {
+				continue
+			}
+			if running != nil && item.Running != *running {
 				continue
 			}
 			if status != "" && item.Status != status {

@@ -37,12 +37,16 @@ var _ = Describe("Task list projection and running filter", func() {
 		router http.Handler
 	)
 
-	newVault := func(name string, tasks map[string]string, goals map[string]string) (*vaultapi.Index, string) {
+	newVault := func(
+		name string, tasks, goals, topics map[string]string,
+	) (*vaultapi.Index, string) {
 		root := GinkgoT().TempDir()
 		tasksDir := filepath.Join(root, "25 Tasks")
 		goalsDir := filepath.Join(root, "24 Goals")
+		topicsDir := filepath.Join(root, "23 Topics")
 		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
 		Expect(os.MkdirAll(goalsDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(topicsDir, 0o700)).To(Succeed())
 		for title, frontmatter := range tasks {
 			Expect(os.WriteFile(
 				filepath.Join(tasksDir, title+".md"),
@@ -57,14 +61,23 @@ var _ = Describe("Task list projection and running filter", func() {
 				0o600,
 			)).To(Succeed())
 		}
+		for title, frontmatter := range topics {
+			Expect(os.WriteFile(
+				filepath.Join(topicsDir, title+".md"),
+				[]byte("---\n"+frontmatter+"\n---\n\nBody\n"),
+				0o600,
+			)).To(Succeed())
+		}
 		config := storage.DefaultConfig()
 		config.TasksDir = "25 Tasks"
 		config.GoalsDir = "24 Goals"
+		config.TopicsDir = "23 Topics"
 		index := vaultapi.NewIndex(vaultapi.Config{
 			VaultPath: root,
 			VaultName: name,
 			TasksDir:  "25 Tasks",
 			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
 		}, fakeMetrics{})
 		Expect(index.Build(ctx, storage.NewPageStorage(config))).To(Succeed())
 		return index, root
@@ -121,7 +134,12 @@ var _ = Describe("Task list projection and running filter", func() {
 				"Charlie": "status: next\nphase: todo\n",
 			},
 			map[string]string{
-				"Goal One": "status: in_progress\n",
+				"Goal One":     "status: in_progress\n",
+				"Goal Running": "status: in_progress\nrunning: true\n",
+			},
+			map[string]string{
+				"Topic Idle":    "status: in_progress\n",
+				"Topic Running": "status: in_progress\nrunning: true\n",
 			},
 		)
 		clock := libtime.NewCurrentDateTime()
@@ -155,13 +173,15 @@ var _ = Describe("Task list projection and running filter", func() {
 	})
 
 	It("keeps the row set identical under a projection", func() {
-		full, code := rows("/api/v1/tasks")
-		Expect(code).To(Equal(http.StatusOK))
-		narrow, code := rows("/api/v1/tasks?fields=title")
-		Expect(code).To(Equal(http.StatusOK))
-		Expect(
-			titlesOf(narrow),
-		).To(ConsistOf(titlesOf(full)[0], titlesOf(full)[1], titlesOf(full)[2]))
+		// All three kinds: a projection that dropped rows would be invisible on a
+		// task-only probe, and the tick builds one index across all of them.
+		for _, path := range []string{"/api/v1/tasks", "/api/v1/goals", "/api/v1/topics"} {
+			full, code := rows(path)
+			Expect(code).To(Equal(http.StatusOK))
+			narrow, code := rows(path + "?fields=title")
+			Expect(code).To(Equal(http.StatusOK))
+			Expect(titlesOf(narrow)).To(Equal(titlesOf(full)))
+		}
 	})
 
 	It("refuses a field the list does not serve", func() {
@@ -195,8 +215,37 @@ var _ = Describe("Task list projection and running filter", func() {
 	It("projects the goal list", func() {
 		items, code := rows("/api/v1/goals?fields=title")
 		Expect(code).To(Equal(http.StatusOK))
-		Expect(items).To(HaveLen(1))
-		Expect(items[0]).To(HaveKey("title"))
+		Expect(items).To(HaveLen(2))
+		for _, item := range items {
+			Expect(item).To(HaveKey("title"))
+			Expect(item).NotTo(HaveKey("status"))
+		}
+	})
+
+	It("filters the goal list to the running rows", func() {
+		items, code := rows("/api/v1/goals?running=true")
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(titlesOf(items)).To(ConsistOf("Goal Running"))
+
+		items, code = rows("/api/v1/goals?running=false")
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(titlesOf(items)).To(ConsistOf("Goal One"))
+	})
+
+	It("filters the topic list to the running rows", func() {
+		items, code := rows("/api/v1/topics?running=true")
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(titlesOf(items)).To(ConsistOf("Topic Running"))
+
+		items, code = rows("/api/v1/topics?running=false")
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(titlesOf(items)).To(ConsistOf("Topic Idle"))
+	})
+
+	It("combines the running filter with a goal projection", func() {
+		items, code := rows("/api/v1/goals?running=true&fields=title")
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(titlesOf(items)).To(ConsistOf("Goal Running"))
 		Expect(items[0]).NotTo(HaveKey("status"))
 	})
 
