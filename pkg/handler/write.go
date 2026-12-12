@@ -69,6 +69,12 @@ type writeDeps struct {
 	publisher     publisher.TaskPublisher
 	gatewaySecret string
 	differ        vaultapi.Differ
+	// dailyDir is the vault-relative directory the daily-note route writes into.
+	// It comes from the index config rather than a parameter of NewHandler for the
+	// same reason goalsDir and topicsDir do: the directory is a property of the
+	// vault the index was built over. An empty value disables the route — a caller
+	// that serves no daily notes should not mount a write surface for one.
+	dailyDir string
 }
 
 // vaultParam returns the vault a write names, from the ?vault= query parameter.
