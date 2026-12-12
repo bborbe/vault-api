@@ -275,6 +275,20 @@ var _ = Describe("Attached page watch", func() {
 		// A change outside the page directories is not this check's business.
 		gitCommitAll(root, "beta")
 		Expect(vaultapi.TreeIdle(cfg)).To(BeTrue())
+
+		// An ignored page is invisible to `git status` without --ignored, so its
+		// edits could never be seen: the check must refuse to call that vault idle.
+		Expect(os.WriteFile(
+			filepath.Join(root, ".gitignore"),
+			[]byte("tasks/ignored-*.md\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(root, "tasks", "ignored-Gamma.md"),
+			[]byte("---\ntitle: Gamma\nstatus: next\n---\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(vaultapi.TreeIdle(cfg)).To(BeFalse())
 	})
 })
 

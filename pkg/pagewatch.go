@@ -52,8 +52,12 @@ type PageChange struct {
 // including the largest at 35k pages. A clean status costs one git process; the
 // walk it replaces costs one stat per page.
 //
-// It returns false on any error, so an unreadable repository falls back to the
-// walk rather than silently freezing the vault's rows.
+// It answers false whenever the answer would be unsound:
+//   - an ignored entry under the page dirs, because a page matched by .gitignore
+//     never appears in `git status` at all — its edits would be invisible here
+//     and the walk must still run;
+//   - any git error, so an unreadable repository falls back to the walk rather
+//     than silently freezing the vault's rows.
 func TreeIdle(cfg Config) bool {
 	dirs := make([]string, 0, 3)
 	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
@@ -64,12 +68,19 @@ func TreeIdle(cfg Config) bool {
 	if len(dirs) == 0 {
 		return false
 	}
-	args := append([]string{"status", "--porcelain", "--"}, dirs...)
+	args := append([]string{"status", "--porcelain", "--ignored", "--"}, dirs...)
 	out, err := gitOutput(context.Background(), cfg.VaultPath, args...)
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(out) == ""
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) != "" {
+			// Any entry at all — changed, untracked, or ignored — means the walk
+			// cannot prove the vault is unchanged.
+			return false
+		}
+	}
+	return true
 }
 
 // ScanPageState walks the three page directories once (ReadDir + stat, no file
