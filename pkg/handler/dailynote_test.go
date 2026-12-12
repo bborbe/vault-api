@@ -229,7 +229,12 @@ var _ = Describe("Daily-note write endpoint", func() {
 			"2026-12-14",
 			`{"section":"Must","entry":"- [ ] [[Task]]"}`,
 		))).To(Equal("appended"))
-		Expect(read("2026-12-14")).To(ContainSubstring("- [ ] [[Task]]"))
+		// The heading is the section the request named, not a literal `## Should`:
+		// a create that hardcodes Should would satisfy the defer-shaped spec above
+		// and pass the whole suite, so this is the assertion that tells the two
+		// apart. A page created under the wrong heading is a page the caller cannot
+		// find its entry under.
+		Expect(read("2026-12-14")).To(Equal("# 2026-12-14\n\n## Must\n\n- [ ] [[Task]]\n"))
 	})
 
 	It("preserves every section the write does not touch", func() {
@@ -310,14 +315,66 @@ var _ = Describe("Daily-note write endpoint", func() {
 		Expect(read("2026-12-15")).To(ContainSubstring("- [ ] [[Task]]"))
 	})
 
-	It("writes the entry as the first line of a page it creates", func() {
+	It("creates a page with the header a local daily-note op writes", func() {
 		Expect(action(put(
 			"2026-12-16",
-			`{"section":"Must","entry":"- [ ] [[Task]]"}`,
+			`{"section":"Should","entry":"- [ ] [[Task]]"}`,
 		))).To(Equal("appended"))
-		// No leading blank line: a TrimRight-then-append would leave one, and the
-		// first line of the page would be empty.
-		Expect(read("2026-12-16")).To(Equal("- [ ] [[Task]]\n"))
+		// The date as the title, a blank line, the section heading, a blank line,
+		// then the entry — the shape vault-cli's Defer op writes for a missing
+		// page. A bare entry line would make a ported write change what a freshly
+		// created daily note looks like.
+		Expect(strings.Split(read("2026-12-16"), "\n")).To(Equal([]string{
+			"# 2026-12-16", "", "## Should", "", "- [ ] [[Task]]", "",
+		}))
+	})
+
+	It("creates the page byte-identical to what the local Defer op writes", func() {
+		// The expected value is the literal format at
+		// vault-cli@1d75453:pkg/ops/defer.go:245 rendered for this date and entry,
+		// spelled out rather than recomputed with the same expression: recomputing
+		// it would let a change on either side cancel out and the comparison pass
+		// on two equally wrong shapes.
+		Expect(action(put(
+			"2026-12-21",
+			`{"section":"Should","entry":"- [ ] [[Task]]"}`,
+		))).To(Equal("appended"))
+		Expect(read("2026-12-21")).To(Equal("# 2026-12-21\n\n## Should\n\n- [ ] [[Task]]\n"))
+	})
+
+	It("replaces a line on a page it created instead of re-adding the header", func() {
+		Expect(action(put(
+			"2026-12-19",
+			`{"section":"Should","entry":"- [ ] [[Task]]"}`,
+		))).To(Equal("appended"))
+		created := read("2026-12-19")
+		Expect(action(put(
+			"2026-12-19",
+			`{"section":"Should","entry":"- [/] [[Task]]"}`,
+		))).To(Equal("replaced"))
+		written := read("2026-12-19")
+		// One line for the wikilink, one header, one heading: a second write
+		// rewrites the line in place rather than appending or re-creating the page.
+		Expect(strings.Count(written, "[[Task]]")).To(Equal(1))
+		Expect(strings.Count(written, "# 2026-12-19")).To(Equal(1))
+		Expect(strings.Count(written, "## Should")).To(Equal(1))
+		Expect(written).To(ContainSubstring("- [/] [[Task]]"))
+		Expect(strings.Split(written, "\n")).To(HaveLen(len(strings.Split(created, "\n"))))
+	})
+
+	It("removes a line from a page it created and leaves the header intact", func() {
+		Expect(action(put(
+			"2026-12-20",
+			`{"section":"Should","entry":"- [ ] [[Task]]"}`,
+		))).To(Equal("appended"))
+		Expect(action(put(
+			"2026-12-20",
+			`{"section":"Should","entry":"- [ ] [[Task]]","remove":true}`,
+		))).To(Equal("removed"))
+		written := read("2026-12-20")
+		Expect(written).ToNot(ContainSubstring("[[Task]]"))
+		Expect(written).To(ContainSubstring("# 2026-12-20"))
+		Expect(written).To(ContainSubstring("## Should"))
 	})
 
 	It("stays idempotent when the named heading does not exist", func() {
