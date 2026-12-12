@@ -321,6 +321,12 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 		state := extra.state
 		lastFull := time.Now()
 		lastScan := time.Now()
+		// The walk is skipped outright when the vault cannot have changed: same
+		// HEAD and a clean working tree under the page dirs means no page moved.
+		// On a multi-vault instance that is most vaults most of the time — 8 of 12
+		// on a 2026-12-12 sample, the largest among them at 35k pages — so this is
+		// where the attached fan-out's cost actually goes.
+		lastHead := vaultapi.ResolveHead(extra.cfg.VaultPath)
 		for {
 			select {
 			case <-ctx.Done():
@@ -335,6 +341,13 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 				if scan := a.AttachedScanInterval.Duration(); scan > 0 &&
 					time.Since(lastScan) < scan {
 					continue
+				}
+				if head := vaultapi.ResolveHead(extra.cfg.VaultPath); head != "" &&
+					head == lastHead && vaultapi.TreeIdle(extra.cfg) {
+					lastScan = time.Now()
+					continue
+				} else {
+					lastHead = head
 				}
 				lastScan = time.Now()
 				state = a.attachedTick(ctx, extra, state, &unavailable, &lastFull)
