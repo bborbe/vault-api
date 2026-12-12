@@ -5,6 +5,7 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path"
@@ -122,7 +123,7 @@ func handlePutDailyNote(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		updated, action := spliceDailyNote(
-			current, request.Section, request.Entry, target, request.Remove,
+			current, date, request.Section, request.Entry, target, request.Remove,
 		)
 		if action != actionUnchanged {
 			if err := deps.writer.WriteFile(ctx, relPath, []byte(updated)); err != nil {
@@ -192,9 +193,12 @@ func readDailyNote(vaultPath string, relPath string) (string, error) {
 // alone; otherwise the entry replaces the task's existing line in the section, or
 // is inserted at the section's end. An absent heading appends at end of file,
 // matching insertTaskIntoSection's fallback in vault-cli, so a note with no
-// section headings is still writable.
+// section headings is still writable. An absent page is created with the header
+// a local daily-note op writes, so a create does not change what a fresh page
+// looks like.
 func spliceDailyNote(
 	content string,
+	date string,
 	section string,
 	entry string,
 	target string,
@@ -202,13 +206,19 @@ func spliceDailyNote(
 ) (string, dailyNoteAction) {
 	if content == "" {
 		// A page that does not exist yet: there is nothing to splice into and
-		// nothing to duplicate, so the entry is the page. Writing it without the
-		// leading newline a naive TrimRight-then-append would leave keeps the
-		// first line a real line.
+		// nothing to duplicate, so the page is the header plus the entry.
+		//
+		// The shape mirrors the one vault-cli's Defer op writes for a missing
+		// page — `# <date>`, a blank line, the section heading, a blank line, the
+		// entry, then a newline (vault-cli@1d75453:pkg/ops/defer.go:245) — so a
+		// write through this route creates the page a local op would. The heading
+		// is the caller's section rather than Defer's literal `## Should`: the
+		// bytes are identical for `section: "Should"`, and any other section would
+		// otherwise be created under a heading the caller did not ask for.
 		if remove {
 			return content, actionUnchanged
 		}
-		return entry + "\n", actionAppended
+		return fmt.Sprintf("# %s\n\n## %s\n\n%s\n", date, section, entry), actionAppended
 	}
 
 	lines := strings.Split(content, "\n")
