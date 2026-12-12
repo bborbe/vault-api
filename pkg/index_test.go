@@ -409,7 +409,11 @@ var _ = Describe("Index", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 
 		Expect(metrics.reads[vaultapi.FileReadKindList]).To(Equal(int64(0)))
-		Expect(metrics.reads[vaultapi.FileReadKindRead]).To(Equal(int64(3)))
+		// One page read per page (3: two tasks and one goal), plus one body read
+		// per TASK page for the two sweep fields the list projection derives from
+		// it (2). The page index drops every body it parses, so that second read is
+		// the only way to reach it; it happens at build time, never per request.
+		Expect(metrics.reads[vaultapi.FileReadKindRead]).To(Equal(int64(5)))
 	})
 
 	It("produces the same typed items a direct storage listing yields", func() {
@@ -473,6 +477,8 @@ var _ = Describe("Index", func() {
 				Vault:                  "test",
 				CurrentJob:             "job-1",
 				PRState:                "open",
+				ProgressHash:           "e3b0c44298fc1c14",
+				Met:                    "—",
 				UpdatedAt:              modified["Alpha"],
 				CompletedDate:          &completed,
 				BlockedBy:              []string{},
@@ -485,6 +491,8 @@ var _ = Describe("Index", func() {
 				Path:            "25 Tasks/Bad Phase.md",
 				Status:          "next",
 				PhaseRaw:        "nope",
+				ProgressHash:    "e3b0c44298fc1c14",
+				Met:             "—",
 				Goals:           []string{},
 				Vault:           "test",
 				UpdatedAt:       modified["Bad Phase"],
@@ -495,6 +503,8 @@ var _ = Describe("Index", func() {
 			{
 				ID:              "beta-task",
 				Title:           "Beta Task",
+				ProgressHash:    "e3b0c44298fc1c14",
+				Met:             "—",
 				Path:            "25 Tasks/Beta Task.md",
 				Status:          "next",
 				Goals:           []string{},

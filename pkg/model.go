@@ -156,6 +156,30 @@ type TaskItem struct {
 	// and a consumer resolving "which sessions worked this row" otherwise has to
 	// parse the page's frontmatter itself.
 	MetricsSessions []string `json:"metrics_sessions"`
+	// ProgressHash is the sha256 of the page's `# Progress` section body, hex,
+	// first 16 characters; the hash of the empty string when the page carries no
+	// such section. It is served because the sweep gate's stall rule compares it
+	// between two ticks — an unchanged hash means the row recorded no progress
+	// however much its frontmatter moved — and without it the sweep must read one
+	// page body per tracked row, an N+1 over the tracked set. Computed at index
+	// time from the body the index already parsed, so it costs the list route
+	// nothing.
+	ProgressHash string `json:"progress_hash"`
+	// Met is the page's ticked-vs-total checkbox tally, `n/m`, or `—` when the
+	// page declares no boxes. Served on the same terms as ProgressHash: it is the
+	// label the stall rule's card renders, and reading it per row is the other
+	// half of the same N+1.
+	//
+	// It is a string rather than a pair of integers because `—` is a real third
+	// state — "this page declares no work" — and a struct of counts would have to
+	// invent a sentinel for it.
+	Met string `json:"met"`
+	// DeclaredWait is the page's `declared_wait:` frontmatter, carried verbatim.
+	// Unlike the two fields above it is NOT body-derived; it is served alongside
+	// them because the sweep reads all three off one row, and a projection that
+	// carried two of them would leave the third to the record endpoint and defeat
+	// the point.
+	DeclaredWait string `json:"declared_wait,omitempty"`
 }
 
 // IsTerminalStatus reports whether a task status ends the task's life. The vault
