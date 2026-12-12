@@ -96,7 +96,9 @@ var _ = Describe("Task list projection and running filter", func() {
 	titlesOf := func(items []map[string]any) []string {
 		out := make([]string, 0, len(items))
 		for _, item := range items {
-			out = append(out, item["title"].(string))
+			title, ok := item["title"].(string)
+			Expect(ok).To(BeTrue())
+			out = append(out, title)
 		}
 		return out
 	}
@@ -157,7 +159,9 @@ var _ = Describe("Task list projection and running filter", func() {
 		Expect(code).To(Equal(http.StatusOK))
 		narrow, code := rows("/api/v1/tasks?fields=title")
 		Expect(code).To(Equal(http.StatusOK))
-		Expect(titlesOf(narrow)).To(ConsistOf(titlesOf(full)[0], titlesOf(full)[1], titlesOf(full)[2]))
+		Expect(
+			titlesOf(narrow),
+		).To(ConsistOf(titlesOf(full)[0], titlesOf(full)[1], titlesOf(full)[2]))
 	})
 
 	It("refuses a field the list does not serve", func() {

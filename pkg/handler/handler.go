@@ -375,11 +375,7 @@ func parseTaskListFilter(
 	if !ok {
 		return vaultapi.TaskFilter{}, false
 	}
-	flag, ok := parseBoolFilter(w, query, "flag")
-	if !ok {
-		return vaultapi.TaskFilter{}, false
-	}
-	running, ok := parseBoolFilter(w, query, "running")
+	bools, ok := parseBoolFilters(w, query, "flag", "running")
 	if !ok {
 		return vaultapi.TaskFilter{}, false
 	}
@@ -397,8 +393,8 @@ func parseTaskListFilter(
 		TaskTypes:    taskTypes,
 		ShortID:      query.Get("short_id"),
 		UpdatedSince: updatedSince,
-		Flag:         flag,
-		Running:      running,
+		Flag:         bools["flag"],
+		Running:      bools["running"],
 		DueNow:       dueNow,
 		Now:          time.Time(clock.Now()),
 	}, true
@@ -619,6 +615,27 @@ func parseBoolFilter(
 		})
 		return nil, false
 	}
+}
+
+// parseBoolFilters reads several optional boolean filters in one pass, keyed by
+// name. An absent filter is left nil, so "unset" and "false" stay different
+// queries. It exists so a handler that accepts more than one boolean stays under
+// the function-length budget without dropping the refusal of an unparseable
+// value.
+func parseBoolFilters(
+	w http.ResponseWriter,
+	query url.Values,
+	names ...string,
+) (map[string]*bool, bool) {
+	out := make(map[string]*bool, len(names))
+	for _, name := range names {
+		value, ok := parseBoolFilter(w, query, name)
+		if !ok {
+			return nil, false
+		}
+		out[name] = value
+	}
+	return out, true
 }
 
 // freshRequested reads the `fresh` read-modifier. An absent parameter yields
