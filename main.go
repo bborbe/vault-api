@@ -321,6 +321,11 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 		state := extra.state
 		lastFull := time.Now()
 		lastScan := time.Now()
+		// The walk is skipped outright when the vault cannot have changed: the
+		// index already sits at HEAD and the working tree is clean under the page
+		// dirs. On a multi-vault instance that is most vaults most of the time —
+		// 8 of 12 on a 2026-12-12 sample, the largest among them at 35k pages —
+		// so this is where the attached fan-out's cost actually goes.
 		for {
 			select {
 			case <-ctx.Done():
@@ -336,11 +341,54 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 					time.Since(lastScan) < scan {
 					continue
 				}
+				head := vaultapi.ResolveHead(extra.cfg.VaultPath)
+				if a.skipIdleTick(ctx, extra, head, &unavailable, &lastFull) {
+					lastScan = time.Now()
+					continue
+				}
 				lastScan = time.Now()
 				state = a.attachedTick(ctx, extra, state, &unavailable, &lastFull)
 			}
 		}
 	}
+}
+
+// skipIdleTick reports whether this tick can skip the page walk, and performs the
+// tick's non-walk duties when it can.
+//
+// A quiet vault still has to prove it is alive: without the verification its
+// freshness signal ages past StaleAfter and /readiness flips to 503 on a vault
+// that is simply idle. A vault whose startup build never published must still
+// retry, or it stays unavailable forever. Skipping the walk must never skip
+// either, which is why this is one function rather than a bare condition.
+func (a *application) skipIdleTick(
+	ctx context.Context,
+	extra attachedVault,
+	head string,
+	unavailable *bool,
+	lastFull *time.Time,
+) bool {
+	// The comparison is against the head the INDEX reached, not a value this loop
+	// remembered. A tick that moved HEAD but whose scan failed leaves the indexed
+	// head behind, so the next tick still walks — where a loop-local "last head"
+	// would have advanced past the failure and masked it until the backstop.
+	if head == "" || head != extra.index.IndexedHead() || !vaultapi.TreeIdle(ctx, extra.cfg) {
+		return false
+	}
+	// The walk is not the only thing a tick owes. A page whose changed-set apply
+	// failed, or that only became readable since, must still be re-read, and the
+	// full-rebuild backstop stays due on its own cadence — so neither an empty
+	// retry set nor a backstop that is not yet due may be skipped by this path.
+	if extra.index.PendingRefresh() || time.Since(*lastFull) >= attachedFullRebuildInterval {
+		return false
+	}
+	if !extra.index.Built() {
+		a.rebuildAttached(ctx, extra, unavailable)
+		*lastFull = time.Now()
+		return true
+	}
+	extra.index.Verify()
+	return true
 }
 
 // attachedTick applies one poll's page diff to the attached index and returns
