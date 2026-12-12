@@ -399,6 +399,31 @@ func (a *application) rebuildAttached(ctx context.Context, extra attachedVault, 
 	}
 }
 
+// attachedWriters returns one writer per attached vault, so a board write that
+// names an attached vault lands in that vault's own tree.
+//
+// Only local mode can supply one. A git-rest instance knows exactly one
+// repository URL, so it has no route to another vault's repository; leaving the
+// map empty is what makes the handler refuse such a write with
+// vault_write_unavailable instead of committing the page into the primary's
+// repository. The per-vault writer is wrapped in the same indexing decorator the
+// primary uses, bound to that vault's own index — the primary's index must never
+// gain a row for a page that lives elsewhere.
+func (a *application) attachedWriters(attached []attachedVault) map[string]gitrest.Client {
+	if !a.LocalWrite {
+		return nil
+	}
+	writers := make(map[string]gitrest.Client, len(attached))
+	for _, extra := range attached {
+		writers[extra.cfg.VaultName] = vaultapi.NewIndexingWriter(
+			vaultapi.NewLocalFileWriter(extra.cfg.VaultPath),
+			extra.index,
+			libtime.NewCurrentDateTime(),
+		)
+	}
+	return writers
+}
+
 // attachSecondaryIndexes makes every attached vault's rows reach the change
 // stream, and attaches its index to the primary's list queries. An attached
 // index publishes its own rows so the board applies its change instead of
@@ -556,6 +581,11 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	// It is separate from the writer because a claim write has a third outcome —
 	// it lost the compare-and-swap — that a file write cannot report.
 	refs := gitrest.NewRefClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient)
+
+	// The per-vault writers live on the index, beside the attached vaults they
+	// belong to: it is the same registry that resolves an attached id, so a write
+	// that resolves there finds its writer there too.
+	index.SetAttachedWriters(a.attachedWriters(attached))
 
 	gate.Open(handler.NewHandler(
 		ctx, index, store, a.inboundSecret(), a.VaultPath, a.TasksDir, a.eventVaultName(), writer,

@@ -69,13 +69,29 @@ func (d *entityDocument) clear(key string) {
 
 // loadEntityDocument resolves a goal/topic id to its page, reads it and parses
 // its frontmatter. It writes the failure response and reports whether to go on.
+//
+// Goal and topic writes serve the primary vault only: the id resolves through the
+// primary index and the page is read from the primary tree. A write that names
+// another vault is refused rather than silently landing here — the caller asked
+// for one vault, and answering with another vault's page (or 404ing because the
+// primary happens to hold no such id) would be the wrong-vault write that task
+// writes no longer make.
 func loadEntityDocument(
 	ctx context.Context,
 	w http.ResponseWriter,
 	deps writeDeps,
 	kind entityKind,
 	id string,
+	vault string,
 ) (entityDocument, bool) {
+	if !deps.isPrimaryVault(vault) {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{
+			"error":  "vault_write_unsupported",
+			"reason": "goal and topic writes serve the primary vault only",
+			"vault":  vault,
+		})
+		return entityDocument{}, false
+	}
 	var path, title, dir, invalid string
 	found := false
 	switch kind {
@@ -157,7 +173,7 @@ func handlePatchEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
 		if !decodeBodyLimited(w, r, &request, maxWriteBodyBytes) {
 			return
 		}
-		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
+		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}
@@ -285,7 +301,7 @@ func handleApproveEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
 		if !decodeBody(w, r, &request) {
 			return
 		}
-		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
+		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}
@@ -317,7 +333,7 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		key := mux.Vars(r)["key"]
-		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"])
+		document, ok := loadEntityDocument(ctx, w, deps, kind, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}

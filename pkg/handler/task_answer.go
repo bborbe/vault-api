@@ -59,7 +59,7 @@ func handlePatchTaskAnswers(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
-		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"])
+		document, ok := loadDocument(ctx, w, deps, mux.Vars(r)["id"], vaultParam(r))
 		if !ok {
 			return
 		}
@@ -95,7 +95,19 @@ func handlePatchTaskAnswers(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		replaced := replaceBody(string(document.raw), strings.Join(lines, "\n"))
-		if err := deps.writer.WriteFile(ctx, document.item.Path, []byte(replaced)); err != nil {
+		// The document's own writer, not the primary's: an answers write to a task
+		// held by an attached vault must land in that vault's tree, or it would
+		// overwrite a primary page with the same title.
+		if document.writer == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error":  "vault_write_unavailable",
+				"reason": "this document was loaded for reading and has no writer",
+				"vault":  document.vault,
+				"path":   document.item.Path,
+			})
+			return
+		}
+		if err := document.writer.WriteFile(ctx, document.item.Path, []byte(replaced)); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{
 				"error":  "git_rest_failed",
 				"reason": err.Error(),
