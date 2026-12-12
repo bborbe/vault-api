@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.67.0
 
 - fix: **an attached vault's page directories are walked on their own, longer cadence instead of on every poll tick, which removes the process's dominant CPU cost on a large corpus.** The walk is one `ReadDir` plus a stat per page, and a full `25 Tasks` directory is 15.6k pages, so running it at the 1 s poll interval stat'd every page every second. Measured 2026-12-12 on the laptop instance (v0.65.0, 15.6k page files): 33% of a core in steady state, with `os.Lstat` at 36% of a 30 s CPU profile inside `ScanPageState`, and `attachedTick` at 39% cumulative. A controlled experiment on a churn-free vault reproduced it exactly — 10.26% CPU with 20 page files, 33.65% with 15,621 restored and no commits arriving — so the cost is the corpus walk, not the change rate or the filesystem watch. `ATTACHED_SCAN_INTERVAL` (new, default `10s`, `0` = every poll tick) bounds the walk; the diff-and-apply cadence stays on `ATTACHED_POLL_INTERVAL`, so a page change is applied within the scan interval rather than within one tick. A skipped tick leaves the previous page state untouched, so the next diff sees only what the next walk observed. Tests: `main_internal_test.go` (a page written inside the scan interval is not applied until it elapses, and the index stays empty meanwhile). Task: 8c519241-c7fc-49b2-befb-62962064ef7a
 
