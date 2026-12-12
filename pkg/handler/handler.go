@@ -169,6 +169,14 @@ var taskListFilters = map[string]bool{
 	"updated_since": true,
 	"flag":          true,
 	"due":           true,
+	// running selects the rows whose frontmatter carries `running: true`, so a
+	// consumer wanting those few rows asks for them instead of listing every task
+	// and discarding the rest.
+	"running": true,
+	// fields is a projection, not a filter: it narrows each row to the named JSON
+	// fields without changing the row set. Accepted here so the unknown-filter
+	// guard does not reject it.
+	"fields": true,
 	// fresh=1 rebuilds the index from the working tree before answering. It is a
 	// read modifier, not a filter: it is accepted here so the unknown-filter guard
 	// does not reject it, and handled in handleListTasks rather than TaskFilter.
@@ -183,6 +191,10 @@ func handleListTasks(
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		filter, ok := parseTaskListFilter(w, query, clock)
+		if !ok {
+			return
+		}
+		fields, ok := parseFields[vaultapi.TaskItem](w, query)
 		if !ok {
 			return
 		}
@@ -211,27 +223,47 @@ func handleListTasks(
 				return
 			}
 			excluded := index.ExcludedTasks(vaultValues(query))
-			writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TaskItem]{
-				Items:           items,
-				Total:           len(items),
-				Warnings:        len(excluded),
-				Excluded:        excluded,
-				IndexAgeSeconds: age,
-				Vaults:          index.IndexedVaults(),
-			})
+			writeTaskList(w, index, items, excluded, age, fields)
 			return
 		}
 		items, _, age := index.QueryTasks(filter)
 		excluded := index.ExcludedTasks(vaultValues(query))
-		writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TaskItem]{
-			Items:           items,
+		writeTaskList(w, index, items, excluded, age, fields)
+	}
+}
+
+// writeTaskList answers one /tasks list request, honouring the `fields`
+// projection when the caller asked for one.
+//
+// It exists so the two query paths — cached and fresh — cannot drift in what they
+// serve, which is the failure the `fresh` branch already had to fix once.
+func writeTaskList(
+	w http.ResponseWriter,
+	index *vaultapi.Index,
+	items []vaultapi.TaskItem,
+	excluded []vaultapi.ExcludedPage,
+	age int64,
+	fields map[string]struct{},
+) {
+	if fields != nil {
+		writeJSON(w, http.StatusOK, vaultapi.ListResponse[any]{
+			Items:           projectRows(items, fields),
 			Total:           len(items),
 			Warnings:        len(excluded),
 			Excluded:        excluded,
 			IndexAgeSeconds: age,
 			Vaults:          index.IndexedVaults(),
 		})
+		return
 	}
+	writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TaskItem]{
+		Items:           items,
+		Total:           len(items),
+		Warnings:        len(excluded),
+		Excluded:        excluded,
+		IndexAgeSeconds: age,
+		Vaults:          index.IndexedVaults(),
+	})
 }
 
 // handleListAssignees serves GET /api/v1/assignees. It exists so the board's
@@ -344,7 +376,7 @@ func parseTaskListFilter(
 	if !ok {
 		return vaultapi.TaskFilter{}, false
 	}
-	flag, ok := parseBoolFilter(w, query, "flag")
+	bools, ok := parseBoolFilters(w, query, "flag", "running")
 	if !ok {
 		return vaultapi.TaskFilter{}, false
 	}
@@ -362,7 +394,8 @@ func parseTaskListFilter(
 		TaskTypes:    taskTypes,
 		ShortID:      query.Get("short_id"),
 		UpdatedSince: updatedSince,
-		Flag:         flag,
+		Flag:         bools["flag"],
+		Running:      bools["running"],
 		DueNow:       dueNow,
 		Now:          time.Time(clock.Now()),
 	}, true
@@ -416,15 +449,17 @@ func parseUpdatedSince(w http.ResponseWriter, raw string) (*time.Time, bool) {
 // Before this existed the goal and topic lists read no query at all, so
 // `?flag=true` silently returned every row — which is how the flagged tick came
 // to parse goal pages itself.
-func goalTopicQuery(w http.ResponseWriter, r *http.Request) (flag *bool, status string, ok bool) {
+func goalTopicQuery(w http.ResponseWriter, r *http.Request) (
+	flag, running *bool, status string, ok bool,
+) {
 	query := r.URL.Query()
 	for name := range query {
-		if name != "flag" && name != "status" {
+		if name != "flag" && name != "status" && name != "running" && name != fieldsFilter {
 			writeJSON(w, http.StatusBadRequest, map[string]string{
 				"error":  "unknown_filter",
 				"filter": name,
 			})
-			return nil, "", false
+			return nil, nil, "", false
 		}
 		if strings.TrimSpace(query.Get(name)) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{
@@ -432,20 +467,24 @@ func goalTopicQuery(w http.ResponseWriter, r *http.Request) (flag *bool, status 
 				"filter": name,
 				"reason": "a filter must carry a value; omit the parameter to leave it unset",
 			})
-			return nil, "", false
+			return nil, nil, "", false
 		}
 	}
-	flag, ok = parseBoolFilter(w, query, "flag")
+	bools, ok := parseBoolFilters(w, query, "flag", "running")
 	if !ok {
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	status = strings.TrimSpace(query.Get("status"))
-	return flag, status, true
+	return bools["flag"], bools["running"], status, true
 }
 
 func handleListGoals(index *vaultapi.Index) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		flag, status, ok := goalTopicQuery(w, r)
+		flag, running, status, ok := goalTopicQuery(w, r)
+		if !ok {
+			return
+		}
+		fields, ok := parseFields[vaultapi.GoalItem](w, r.URL.Query())
 		if !ok {
 			return
 		}
@@ -455,18 +494,15 @@ func handleListGoals(index *vaultapi.Index) http.HandlerFunc {
 			if flag != nil && item.Flag != *flag {
 				continue
 			}
+			if running != nil && item.Running != *running {
+				continue
+			}
 			if status != "" && item.Status != status {
 				continue
 			}
 			filtered = append(filtered, item)
 		}
-		writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.GoalItem]{
-			Items:           filtered,
-			Total:           len(filtered),
-			Warnings:        warnings,
-			IndexAgeSeconds: age,
-			Vaults:          index.IndexedVaults(),
-		})
+		writeGoalTopicList(w, index, filtered, warnings, age, fields)
 	}
 }
 
@@ -492,7 +528,11 @@ func handleGetGoal(index *vaultapi.Index) http.HandlerFunc {
 
 func handleListTopics(index *vaultapi.Index) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		flag, status, ok := goalTopicQuery(w, r)
+		flag, running, status, ok := goalTopicQuery(w, r)
+		if !ok {
+			return
+		}
+		fields, ok := parseFields[vaultapi.TopicItem](w, r.URL.Query())
 		if !ok {
 			return
 		}
@@ -502,19 +542,45 @@ func handleListTopics(index *vaultapi.Index) http.HandlerFunc {
 			if flag != nil && item.Flag != *flag {
 				continue
 			}
+			if running != nil && item.Running != *running {
+				continue
+			}
 			if status != "" && item.Status != status {
 				continue
 			}
 			filtered = append(filtered, item)
 		}
-		writeJSON(w, http.StatusOK, vaultapi.ListResponse[vaultapi.TopicItem]{
-			Items:           filtered,
-			Total:           len(filtered),
+		writeGoalTopicList(w, index, filtered, warnings, age, fields)
+	}
+}
+
+// writeGoalTopicList answers one /goals or /topics request, honouring the
+// `fields` projection when the caller asked for one.
+func writeGoalTopicList[T any](
+	w http.ResponseWriter,
+	index *vaultapi.Index,
+	items []T,
+	warnings int,
+	age int64,
+	fields map[string]struct{},
+) {
+	if fields != nil {
+		writeJSON(w, http.StatusOK, vaultapi.ListResponse[any]{
+			Items:           projectRows(items, fields),
+			Total:           len(items),
 			Warnings:        warnings,
 			IndexAgeSeconds: age,
 			Vaults:          index.IndexedVaults(),
 		})
+		return
 	}
+	writeJSON(w, http.StatusOK, vaultapi.ListResponse[T]{
+		Items:           items,
+		Total:           len(items),
+		Warnings:        warnings,
+		IndexAgeSeconds: age,
+		Vaults:          index.IndexedVaults(),
+	})
 }
 
 // handleGetTopic resolves one topic by identifier or filename slug. It exists so
@@ -558,6 +624,27 @@ func parseBoolFilter(
 		})
 		return nil, false
 	}
+}
+
+// parseBoolFilters reads several optional boolean filters in one pass, keyed by
+// name. An absent filter is left nil, so "unset" and "false" stay different
+// queries. It exists so a handler that accepts more than one boolean stays under
+// the function-length budget without dropping the refusal of an unparseable
+// value.
+func parseBoolFilters(
+	w http.ResponseWriter,
+	query url.Values,
+	names ...string,
+) (map[string]*bool, bool) {
+	out := make(map[string]*bool, len(names))
+	for _, name := range names {
+		value, ok := parseBoolFilter(w, query, name)
+		if !ok {
+			return nil, false
+		}
+		out[name] = value
+	}
+	return out, true
 }
 
 // freshRequested reads the `fresh` read-modifier. An absent parameter yields
