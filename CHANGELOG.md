@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.68.0
 
 - fix: **the primary vault's changed-set refresh runs at most once per `CHANGEDSET_MIN_INTERVAL` instead of on every tick, which removes the last of the per-corpus CPU cost.** Each run spawns two git subprocesses — `git diff --name-only <head> -- <dirs>` and `git ls-files --others --exclude-standard` — over the page directories, and on a 15.6k-page vault the pair dominated the process's CPU when run on every 2 s tick. Measured 2026-12-12: with this loop slowed to 300 s, a build carrying the `ATTACHED_SCAN_INTERVAL` fix dropped from 38.88% to **10.87%** on the same corpus, matching the 20-page control arm (10.26%), so the loop was the remaining cost in full. The diff still reads the **working tree**, not a HEAD move — a writer edits before anything commits it — so this is a freshness bound, not a HEAD gate: a change is picked up within the interval rather than within one tick. Ticks inside the bound call `Index.Verify()` instead, which is what a diff tick advanced anyway, so `/readiness` cannot age past `StaleAfter` merely because the tick was skipped. Default `10s`; `0` restores the per-tick behaviour. Tests: `main_refresh_internal_test.go` (a working-tree change is applied when the interval has elapsed, and deferred — not lost — while it has not). Task: 8c519241-c7fc-49b2-befb-62962064ef7a
 
