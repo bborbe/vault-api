@@ -186,7 +186,7 @@ func serveWorkingTreeDocument(
 	vault string,
 ) {
 	if vault != "" {
-		document, ok := loadDocument(r.Context(), w, deps, id, vault)
+		document, ok := loadReadDocument(r.Context(), w, deps, id, vault)
 		if !ok {
 			return
 		}

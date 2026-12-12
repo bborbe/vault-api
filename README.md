@@ -36,7 +36,7 @@ Task, goal and topic projections carry `running` — the page's `running:` front
 | `PUT /api/v1/tasks/{id}/content` | Replace the markdown body, frontmatter byte for byte |
 | `POST /api/v1/tasks`, `…/{id}/readdress`, `…/{id}/answers` | Create, re-address, answer |
 | `DELETE /api/v1/tasks/{id}/fields/{key}` | Clear one frontmatter key |
-| `PATCH/approve/DELETE-field /api/v1/goals/{id}`, `/api/v1/topics/{id}` | The same verbs for goals and topics |
+| `PATCH`, `approve`, `DELETE-field` on `/api/v1/goals/{id}` and `/api/v1/topics/{id}` | The same write verbs for goals and topics |
 
 Every task write accepts `?vault=<name>`, which names the vault the id must be resolved in. It is what lets a multi-vault instance write a task held by an attached vault: the id is resolved inside that ONE vault, so a write can never land in another vault that happens to hold the same identifier, and an id the named vault does not hold answers `404` rather than falling back to the primary. An omitted `vault` means the primary vault — the only vault a single-vault deployment serves.
 

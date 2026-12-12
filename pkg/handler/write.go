@@ -254,8 +254,6 @@ type document struct {
 	frontmatter map[string]any
 	changed     map[string]any
 	vault       string
-	vaultPath   string
-	tasksDir    string
 	writer      gitrest.Client
 	// cleared names keys to remove from the block outright. It is separate from
 	// changed because a removal is not a value: PatchFrontmatter renders a nil
@@ -441,6 +439,40 @@ func loadAttachedWriteDocument(
 	)
 }
 
+// loadReadDocument resolves a single-task read inside the vault the caller named.
+// Unlike loadDocument it never requires a writer: a read must work on a read-only
+// multi-vault instance (MULTI_VAULT=true, LOCAL_WRITE=false), which is the mode
+// where a named read matters most. A named vault that is not the primary is
+// resolved inside that vault alone, so a read is never answered by another
+// vault's page holding the same id.
+func loadReadDocument(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	id string,
+	vault string,
+) (document, bool) {
+	if deps.isPrimaryVault(vault) {
+		return loadDocument(ctx, w, deps, id, "")
+	}
+	item, cfg, invalid, found := deps.index.GetAttachedTaskInVault(vault, id)
+	if !found {
+		if invalid != "" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error":  "invalid_frontmatter",
+				"reason": invalid,
+				"path":   id,
+			})
+			return document{}, false
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return document{}, false
+	}
+	return readDocument(
+		ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, nil, item,
+	)
+}
+
 // loadAttachedDocument serves the single-task read for a task that lives in an
 // attached vault (multi-vault mode). It reports handled=false whenever the
 // primary vault holds the id, knows it as invalid, or no attached vault holds it,
@@ -514,8 +546,6 @@ func readDocument(
 		frontmatter: frontmatter,
 		changed:     map[string]any{},
 		vault:       vault,
-		vaultPath:   vaultPath,
-		tasksDir:    tasksDir,
 		writer:      writer,
 	}, true
 }

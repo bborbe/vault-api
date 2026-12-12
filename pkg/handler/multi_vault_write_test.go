@@ -309,6 +309,25 @@ var _ = Describe("Multi-vault task writes", func() {
 		}
 	})
 
+	It("serves a named attached vault's read on a read-only instance with no writer", func() {
+		// MULTI_VAULT=true, LOCAL_WRITE=false: a read must not require a writer.
+		// Before the read path was separated from the write resolver, a named read
+		// on an attached vault answered 503 vault_write_unavailable — the mode where
+		// a named read matters most.
+		primary.SetAttachedWriters(nil)
+		request := httptest.NewRequest(
+			http.MethodGet,
+			"/api/v1/tasks/"+url.PathEscape("44444444-4444-4444-4444-444444444444")+
+				"?vault="+url.QueryEscape("private-trading"),
+			nil,
+		)
+		request.Header.Set("X-Gateway-Secret", secret)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		Expect(recorder.Code).To(Equal(http.StatusOK), recorder.Body.String())
+		Expect(recorder.Body.String()).To(ContainSubstring("Only Trading"))
+	})
+
 	It("writes an answers patch into the named vault's own tree", func() {
 		// The answers route renders its own bytes; it must hand them to the
 		// document's writer, or they land at the attached page's path inside the
