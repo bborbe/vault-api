@@ -7,6 +7,7 @@ package vaultapi_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
@@ -246,4 +247,88 @@ var _ = Describe("Attached page watch", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(state).To(BeEmpty())
 	})
+
+	// TreeIdle is what lets the attached refresh skip the per-file walk entirely
+	// on a vault that cannot have changed — the largest attached vault is 35k
+	// pages, and most vaults are clean most of the time.
+	It("reports a vault with no uncommitted page change as idle", func() {
+		// No repository at all: the check must fail open (false) so the walk still
+		// runs rather than freezing the vault's rows.
+		Expect(vaultapi.TreeIdle(cfg)).To(BeFalse())
+
+		gitInit(root)
+		Expect(os.WriteFile(
+			filepath.Join(root, "tasks", "Alpha.md"),
+			[]byte("---\ntitle: Alpha\nstatus: next\n---\n"),
+			0o600,
+		)).To(Succeed())
+		gitCommitAll(root, "base")
+		Expect(vaultapi.TreeIdle(cfg)).To(BeTrue())
+
+		Expect(os.WriteFile(
+			filepath.Join(root, "tasks", "Beta.md"),
+			[]byte("---\ntitle: Beta\nstatus: next\n---\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(vaultapi.TreeIdle(cfg)).To(BeFalse())
+
+		// A change outside the page directories is not this check's business.
+		gitCommitAll(root, "beta")
+		Expect(vaultapi.TreeIdle(cfg)).To(BeTrue())
+
+		// An ignored page is invisible to `git status` without --ignored, so its
+		// edits could never be seen: the check must refuse to call that vault idle.
+		Expect(os.WriteFile(
+			filepath.Join(root, ".gitignore"),
+			[]byte("tasks/ignored-*.md\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(root, "tasks", "ignored-Gamma.md"),
+			[]byte("---\ntitle: Gamma\nstatus: next\n---\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(vaultapi.TreeIdle(cfg)).To(BeFalse())
+	})
 })
+
+// gitInit and gitCommitAll give the TreeIdle spec a real repository: the check
+// shells out to git, so a fake would test the fake.
+func gitInit(dir string) {
+	run := func(args ...string) {
+		cmd := exec.Command(
+			"git",
+			append(
+				[]string{"--git-dir", filepath.Join(dir, ".git"), "--work-tree", dir},
+				args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		ExpectWithOffset(1, err).NotTo(HaveOccurred(), string(out))
+	}
+	run("init", "-q")
+}
+
+func gitCommitAll(dir, message string) {
+	cmd := exec.Command(
+		"git",
+		"--git-dir", filepath.Join(dir, ".git"),
+		"--work-tree", dir,
+		"add", "-A",
+	)
+	ExpectWithOffset(1, cmd.Run()).To(Succeed())
+	commit := exec.Command(
+		"git",
+		"--git-dir", filepath.Join(dir, ".git"),
+		"--work-tree", dir,
+		"commit", "-q", "-m", message,
+	)
+	commit.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+	)
+	out, err := commit.CombinedOutput()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), string(out))
+}

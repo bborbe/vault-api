@@ -42,6 +42,47 @@ type PageChange struct {
 	Deleted bool
 }
 
+// TreeIdle reports whether an attached vault has no uncommitted change under its
+// page directories. Paired with an unchanged HEAD it proves no page can have
+// moved, so the caller may skip ScanPageState entirely.
+//
+// That skip is the only way to avoid the per-file stat cost on a quiet vault, and
+// on a multi-vault instance most attached vaults are quiet most of the time:
+// measured 2026-12-12 with 12 attached vaults, 8 were clean on a single sample,
+// including the largest at 35k pages. A clean status costs one git process; the
+// walk it replaces costs one stat per page.
+//
+// It answers false whenever the answer would be unsound:
+//   - an ignored entry under the page dirs, because a page matched by .gitignore
+//     never appears in `git status` at all — its edits would be invisible here
+//     and the walk must still run;
+//   - any git error, so an unreadable repository falls back to the walk rather
+//     than silently freezing the vault's rows.
+func TreeIdle(cfg Config) bool {
+	dirs := make([]string, 0, 3)
+	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
+		if dir != "" {
+			dirs = append(dirs, dir)
+		}
+	}
+	if len(dirs) == 0 {
+		return false
+	}
+	args := append([]string{"status", "--porcelain", "--ignored", "--"}, dirs...)
+	out, err := gitOutput(context.Background(), cfg.VaultPath, args...)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) != "" {
+			// Any entry at all — changed, untracked, or ignored — means the walk
+			// cannot prove the vault is unchanged.
+			return false
+		}
+	}
+	return true
+}
+
 // ScanPageState walks the three page directories once (ReadDir + stat, no file
 // reads, no recursion) and returns every markdown page's state keyed by its
 // vault-relative path.

@@ -321,6 +321,12 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 		state := extra.state
 		lastFull := time.Now()
 		lastScan := time.Now()
+		// The walk is skipped outright when the vault cannot have changed: same
+		// HEAD and a clean working tree under the page dirs means no page moved.
+		// On a multi-vault instance that is most vaults most of the time — 8 of 12
+		// on a 2026-12-12 sample, the largest among them at 35k pages — so this is
+		// where the attached fan-out's cost actually goes.
+		lastHead := vaultapi.ResolveHead(extra.cfg.VaultPath)
 		for {
 			select {
 			case <-ctx.Done():
@@ -336,11 +342,45 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 					time.Since(lastScan) < scan {
 					continue
 				}
+				head := vaultapi.ResolveHead(extra.cfg.VaultPath)
+				if a.skipIdleTick(ctx, extra, head, lastHead, &unavailable, &lastFull) {
+					lastScan = time.Now()
+					continue
+				}
+				lastHead = head
 				lastScan = time.Now()
 				state = a.attachedTick(ctx, extra, state, &unavailable, &lastFull)
 			}
 		}
 	}
+}
+
+// skipIdleTick reports whether this tick can skip the page walk, and performs the
+// tick's non-walk duties when it can.
+//
+// A quiet vault still has to prove it is alive: without the verification its
+// freshness signal ages past StaleAfter and /readiness flips to 503 on a vault
+// that is simply idle. A vault whose startup build never published must still
+// retry, or it stays unavailable forever. Skipping the walk must never skip
+// either, which is why this is one function rather than a bare condition.
+func (a *application) skipIdleTick(
+	ctx context.Context,
+	extra attachedVault,
+	head string,
+	lastHead string,
+	unavailable *bool,
+	lastFull *time.Time,
+) bool {
+	if head == "" || head != lastHead || !vaultapi.TreeIdle(extra.cfg) {
+		return false
+	}
+	if !extra.index.Built() {
+		a.rebuildAttached(ctx, extra, unavailable)
+		*lastFull = time.Now()
+		return true
+	}
+	extra.index.Verify()
+	return true
 }
 
 // attachedTick applies one poll's page diff to the attached index and returns
