@@ -32,6 +32,11 @@ type Config struct {
 	// TopicsDir is the directory the topic pages live in. Empty disables topic
 	// indexing, which is what a caller that only serves tasks and goals wants.
 	TopicsDir string
+	// DailyDir is the directory the daily notes live in. Empty disables the
+	// daily-note write route, which is what a caller that serves no daily notes
+	// wants: the route writes a page the index never reads, so mounting it where
+	// the directory is unset would write outside the vault's own layout.
+	DailyDir string
 	// StaleAfter is how long either freshness signal may go unrefreshed before
 	// Readiness stops reporting ready: the index's own verification, and the
 	// working tree's last fetch from its remote. Zero disables the rule, which is
@@ -1992,6 +1997,12 @@ func (i *Index) GoalsDir() string {
 // TopicsDir is the configured topics directory, on the same terms as GoalsDir.
 func (i *Index) TopicsDir() string {
 	return i.cfg.TopicsDir
+}
+
+// DailyDir is the configured daily-note directory, on the same terms as
+// GoalsDir. Empty means the daily-note write route is not mounted.
+func (i *Index) DailyDir() string {
+	return i.cfg.DailyDir
 }
 
 // IndexedVaults names every vault this instance serves — the primary first,

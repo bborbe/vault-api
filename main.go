@@ -99,6 +99,7 @@ type application struct {
 	TasksDir       string `required:"false" arg:"tasks-dir"              env:"TASKS_DIR"              usage:"task directory inside the vault"                                                                                                                                                                                               default:"25 Tasks"`
 	GoalsDir       string `required:"false" arg:"goals-dir"              env:"GOALS_DIR"              usage:"goal directory inside the vault"                                                                                                                                                                                               default:"24 Goals"`
 	TopicsDir      string `required:"false" arg:"topics-dir"             env:"TOPICS_DIR"             usage:"topic directory inside the vault"                                                                                                                                                                                              default:"23 Topics"`
+	DailyDir       string `required:"false" arg:"daily-dir"              env:"DAILY_DIR"              usage:"daily-note directory inside the vault; empty disables PUT /api/v1/daily-notes"                                                                                                                                                 default:"60 Periodic Notes/Daily"`
 	GatewaySecret  string `required:"false" arg:"gateway-secret"         env:"GATEWAY_SECRET"         usage:"Secret required in X-Gateway-Secret on inbound /api/v1/* requests. Empty = the inbound gate is open. The outbound git-rest credential is GIT_REST_SECRET, which falls back to this value."                                                                                   display:"length"`
 	GitRestSecret  string `required:"false" arg:"git-rest-secret"        env:"GIT_REST_SECRET"        usage:"Secret sent to git-rest in X-Gateway-Secret. Empty falls back to GATEWAY_SECRET, so a deployment that sets only the legacy variable is unchanged. Separate from GATEWAY_SECRET so writes can be enabled without gating reads."                                               display:"length"`
 	// LocalWrite lands every file write straight in VAULT_PATH instead of posting
@@ -516,6 +517,7 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 		TasksDir:   a.TasksDir,
 		GoalsDir:   a.GoalsDir,
 		TopicsDir:  a.TopicsDir,
+		DailyDir:   a.DailyDir,
 		StaleAfter: a.StaleAfter.Duration(),
 	}, metrics)
 	changes := newChangeHub(index)
