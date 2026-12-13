@@ -11,6 +11,8 @@ Typed read API over an Obsidian vault working tree. It serves typed tasks and go
 | `GET /api/v1/assignees` | Every distinct assignee across the served vaults, plus whether any task is unassigned; filter `vault` (repeated or CSV) |
 | `GET /api/v1/goals` | List goals |
 | `GET /api/v1/goals/{id}` | One goal by `goal_identifier` or filename slug |
+| `GET /api/v1/goals/{id}/content` | One goal as typed `{frontmatter, body}` — the parsed frontmatter keys and the body after the closing `---` fence, never the raw file |
+| `GET /api/v1/topics/{id}/content` | One topic as `{frontmatter, body, members}` — `members` is the page's declared `## Goals` section parsed server-side, in all three shapes the vault writes (wikilink, plain scalar, nested item) |
 | `GET /api/v1/claims` | List claims; filter `holder` |
 | `GET/POST/DELETE /api/v1/tasks/{id}/claim` | Read, acquire or release a task claim |
 | `GET/POST/DELETE /api/v1/repos/{owner}/{repo}/claim` | Read, acquire or release a repository claim |

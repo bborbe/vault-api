@@ -705,7 +705,7 @@ func (d document) task(vault string) lib.Task {
 		TaskIdentifier: lib.TaskIdentifier(d.item.ID),
 		Vault:          vault,
 		Frontmatter:    lib.TaskFrontmatter(d.frontmatter),
-		Content:        lib.TaskContent(taskBody(string(d.raw))),
+		Content:        lib.TaskContent(pageBody(string(d.raw))),
 	}
 }
 
@@ -732,10 +732,10 @@ func frontmatterEnd(raw string) int {
 	return -1
 }
 
-// taskBody returns the markdown body after the frontmatter's closing delimiter.
+// pageBody returns the markdown body after the frontmatter's closing delimiter.
 // A write re-renders only the frontmatter, so the body is taken from the bytes on
 // disk rather than from the rendered string.
-func taskBody(raw string) string {
+func pageBody(raw string) string {
 	end := frontmatterEnd(raw)
 	if end < 0 {
 		return ""
