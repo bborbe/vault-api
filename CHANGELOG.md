@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.73.0
 
 - feat: **the task list projection carries `target_vault`, `created_date`, `job_started_at`, `created_by` and `recurring`.** `TaskItem` gains the five fields, so `claude-supervisor`'s `UnclaimableFrontmatter`, `UnclaimableWindowDate` and expired-defer readers take them from the typed row instead of parsing the page's frontmatter map — the coupling vault-api exists to remove. The three string fields are served empty when absent; the two dates are `*string` passed through as written, because the consumer truncates them to their first ten characters and a parse would only add a failure mode. Additive; no existing field changes. Tests: `pkg/handler/task_projection_test.go` (a populated fixture serves all five, a bare fixture serves none — a struct-only change and a hardcoded default each fail one half). Task: 389f5793-6877-4131-8800-c7f6607b51c2
 
