@@ -326,6 +326,21 @@ type ExcludedPage struct {
 	Reason string `json:"reason"`
 }
 
+// VaultInfo is one vault as vault-cli's config declares it: the fields
+// claude-wrapper needs to resolve a session's working directory and launcher.
+// It is served by GET /api/v1/vaults so a daemon reads its vault list over HTTP
+// instead of shelling `vault-cli config list`.
+type VaultInfo struct {
+	Name              string `json:"name"`
+	Path              string `json:"path"`
+	TasksDir          string `json:"tasks_dir,omitempty"`
+	GoalsDir          string `json:"goals_dir,omitempty"`
+	ClaudeScript      string `json:"claude_script,omitempty"`
+	WorkerLauncher    string `json:"worker_launcher,omitempty"`
+	ManagerLauncher   string `json:"manager_launcher,omitempty"`
+	SessionProjectDir string `json:"session_project_dir,omitempty"`
+}
+
 // ListResponse is the envelope every list endpoint returns. Total is the number
 // of items in the response; Warnings counts files excluded from the index
 // because they could not be parsed or carry a value outside the enum, and
