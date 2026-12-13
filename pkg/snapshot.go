@@ -12,38 +12,91 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/golang/glog"
 )
+
+// exportAttempts is how many times one build tries to export before giving up
+// and reading the live working tree. The failure this covers is a race, not a
+// bad input: git-ai-sync commits every ~40 s while the export reads the object
+// store, so the first attempt can lose to an object being written (EINTR) or to
+// a ref that moved between the HEAD read and the export. Both clear on a retry.
+//
+// The retry matters far more than the one failed export suggests. A build that
+// did not read an export is abandoned by publishIfUnmoved as soon as HEAD moves
+// during its reads, and with the tree committing every ~40 s that is every
+// build: the index never advances, every fresh read answers 503, and the caller
+// keeps a stale reading. One transient export failure therefore does not degrade
+// the service, it stops it — measured 2026-12-12, 67 minutes of failed reads.
+const exportAttempts = 3
+
+// exportRetryBackoff separates the attempts. It is short because the caller is
+// inside a build that already takes seconds, and the condition being waited out
+// is a single object write, not a restart.
+const exportRetryBackoff = 500 * time.Millisecond
+
+// exportFailure records why a build could not export, and which commit it tried.
+// It is returned rather than raised: the fallback to the live working tree is
+// still correct, but the reason has to reach the readiness answer, because a
+// caller reading a stale index otherwise cannot tell a slow rebuild from an
+// export that has been failing for an hour.
+type exportFailure struct {
+	head string
+	err  error
+}
 
 // buildRootFor returns the directory a build should read, plus a cleanup for it.
 // When the vault is a git working tree at a resolvable HEAD the pages are
 // exported from that commit into a temporary directory, so the build reads the
 // commit rather than whatever the working tree currently holds; the cleanup
 // removes the export. It falls back to the live working tree — with no cleanup —
-// when the vault has no resolvable HEAD, git is unavailable, or the export fails,
-// which is what keeps a local run against a plain directory working.
-func (i *Index) buildRootFor(head string) (string, func()) {
+// when the vault has no resolvable HEAD, git is unavailable, or the export keeps
+// failing, which is what keeps a local run against a plain directory working.
+//
+// The third return is the export failure, or nil when an export succeeded. The
+// caller stores it on the index so /readiness can name it.
+func (i *Index) buildRootFor(head string) (string, func(), *exportFailure) {
 	if head == "" {
-		return i.cfg.VaultPath, nil
+		return i.cfg.VaultPath, nil, nil
 	}
-	dir, err := exportCommit(i.cfg.VaultPath, head, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
-	if err != nil {
-		// Falling back is correct but must never be silent: a build from the live
-		// tree is the case the stability guard exists to check, and an operator
-		// reading a divergence needs to know which source produced it.
-		glog.Warningf(
-			"index build reads the live working tree: cannot export HEAD %s: %v",
-			head,
-			err,
-		)
-		return i.cfg.VaultPath, nil
-	}
-	return dir, func() {
-		if err := os.RemoveAll(dir); err != nil {
-			glog.Warningf("index build snapshot cleanup failed for %s: %v", dir, err)
+	attemptHead := head
+	var failure *exportFailure
+	for attempt := 0; attempt < exportAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(exportRetryBackoff)
+			// The ref is the likeliest thing to have moved, and re-resolving it is
+			// what makes the retry succeed: exporting the commit HEAD no longer
+			// names is the build publishIfUnmoved would abandon anyway.
+			if current := ResolveHead(i.cfg.VaultPath); current != "" {
+				attemptHead = current
+			}
 		}
+		dir, err := exportCommit(
+			i.cfg.VaultPath,
+			attemptHead,
+			i.cfg.TasksDir,
+			i.cfg.GoalsDir,
+			i.cfg.TopicsDir,
+		)
+		if err == nil {
+			return dir, func() {
+				if err := os.RemoveAll(dir); err != nil {
+					glog.Warningf("index build snapshot cleanup failed for %s: %v", dir, err)
+				}
+			}, nil
+		}
+		failure = &exportFailure{head: attemptHead, err: err}
 	}
+	// Falling back is correct but must never be silent: a build from the live
+	// tree is the case the stability guard exists to check, and an operator
+	// reading a divergence needs to know which source produced it.
+	glog.Warningf(
+		"index build reads the live working tree: cannot export HEAD %s: %v",
+		failure.head,
+		failure.err,
+	)
+	return i.cfg.VaultPath, nil, failure
 }
 
 // exportCommit writes the named paths of the given commit into a new temporary
