@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the task PATCH allowlist admits `running`, so a board work-on completes instead of answering 500 after its daily-note write.** `github.com/bborbe/agent` moves to v0.152.1, whose `taskPipelineFields` now carries `running`. vault-ui's `RunTask` sets the field on every work-on, after `WorkOn.Execute` has already flipped the task's daily-note line; this API refused it as `400 unknown_field`, so the response reported the whole operation as failed to a caller whose write half had already landed, and a retry re-ran the work-on. The field round-trips — `claude-supervisor`'s `page_running` shells `vault-cli <kind> get <subject> running` and `subject_running` reads the page frontmatter — so dropping it from the write was not an option. Task: 1f5bfec1-b04f-48f7-bc24-58b53d561dd1
+
 ## v0.71.0
 
 - fix: **the link index is rebuilt on its own cadence instead of on every refresh tick.** `refreshLinks` ticks on `REFRESH_INTERVAL` (2 s in the launchd job) and on every tick called `LinkIndex.Refresh` for *every* vault. `readTree` reuses unchanged entries, so the walk is stat-only as its comment claims — but stat-only is still one `os.Lstat` per page, and twelve vaults on a 2 s tick is roughly six full-tree walks a second over ~15.7k pages in `private-personal` alone. A 2026-12-13 profile of an otherwise idle process put `LinkIndex.Refresh` at **27.27% cum** with `os.Lstat` at **20.22%**. A HEAD-based skip would not have helped here: on a git-ai-sync vault HEAD moves every ~12 s, so `IndexedHead() == HEAD` is false on most ticks and the walk would still run. `LINK_REFRESH_INTERVAL` (default `60s`) bounds the walk instead — the tick and every request path are untouched, and the zero value still walks on the first pass so the initial build is never delayed. Task: 8c519241-c7fc-49b2-befb-62962064ef7a
