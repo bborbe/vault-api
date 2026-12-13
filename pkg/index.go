@@ -211,8 +211,6 @@ type Index struct {
 	sink stream.Sink
 }
 
-// SetAttachedWriters installs the writer for each attached vault. It is called
-// once at startup, before the first write.
 // SetConfiguredVaults records the vault list GET /api/v1/vaults serves. It is
 // set once at startup from vault-cli's config; an empty slice is a real answer.
 func (i *Index) SetConfiguredVaults(vaults []VaultInfo) {
@@ -231,6 +229,8 @@ func (i *Index) ConfiguredVaults() ([]VaultInfo, bool) {
 	return i.configuredVaults, i.vaultsConfigured
 }
 
+// SetAttachedWriters installs the writer for each attached vault. It is called
+// once at startup, before the first write.
 func (i *Index) SetAttachedWriters(writers map[string]gitrest.Client) {
 	i.mu.Lock()
 	i.attachedWriters = writers

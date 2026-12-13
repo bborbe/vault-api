@@ -67,14 +67,22 @@ var _ = Describe("Vault list", func() {
 		By("answering 503 before the list is loaded, never an empty list")
 		Expect(call().Code).To(Equal(http.StatusServiceUnavailable))
 
+		By("answering 200 with an empty list when the config declares no vault")
+		index.SetConfiguredVaults([]vaultapi.VaultInfo{})
+		recorder := call()
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		total, names := decode(recorder)
+		Expect(total).To(Equal(0))
+		Expect(names).To(BeEmpty())
+
 		By("serving every configured vault once the list is set")
 		index.SetConfiguredVaults([]vaultapi.VaultInfo{
 			{Name: "private-personal", Path: "/vaults/private-personal", TasksDir: "25 Tasks"},
 			{Name: "seibert-personal", Path: "/vaults/seibert-personal"},
 		})
-		recorder := call()
+		recorder = call()
 		Expect(recorder.Code).To(Equal(http.StatusOK))
-		total, names := decode(recorder)
+		total, names = decode(recorder)
 		Expect(total).To(Equal(2))
 		Expect(names).To(ConsistOf("private-personal", "seibert-personal"))
 
