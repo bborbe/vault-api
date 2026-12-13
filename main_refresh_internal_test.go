@@ -116,3 +116,26 @@ var _ = Describe("rebuildOrVerify", func() {
 		Expect(item.Status).To(Equal("next"))
 	})
 })
+
+// The link index walk is stat-only but costs one os.Lstat per page, so its cadence
+// is bounded rather than run on every refresh tick. The cadence must be the
+// configured interval when one is set, and must fall back to the refresh interval
+// when it is unset — a zero handed to time.NewTicker panics, and a zero that fell
+// back to "walk every other tick" is the bug this replaces.
+var _ = Describe("linkRefreshCadence", func() {
+	It("returns the configured interval when one is set", func() {
+		Expect(linkRefreshCadence(60*time.Second, 2*time.Second)).To(Equal(60 * time.Second))
+	})
+
+	It("falls back to the refresh interval when the configured value is zero", func() {
+		Expect(linkRefreshCadence(0, 2*time.Second)).To(Equal(2 * time.Second))
+	})
+
+	It("falls back to the refresh interval when the configured value is negative", func() {
+		Expect(linkRefreshCadence(-1, 30*time.Second)).To(Equal(30 * time.Second))
+	})
+
+	It("never returns a zero period, which time.NewTicker rejects", func() {
+		Expect(linkRefreshCadence(0, 0)).To(Equal(time.Second))
+	})
+})

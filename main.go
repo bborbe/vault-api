@@ -270,38 +270,53 @@ func (a *application) attachedVaults(ctx context.Context) ([]attachedVault, erro
 // LinkIndex.Ensure instead of failing.
 func (a *application) refreshLinks(links *vaultapi.LinkRegistry) run.Func {
 	return func(ctx context.Context) error {
-		interval := a.RefreshInterval.Duration()
-		if interval <= 0 {
-			interval = 30 * time.Second
+		refresh := a.RefreshInterval.Duration()
+		if refresh <= 0 {
+			refresh = 30 * time.Second
 		}
-		ticker := time.NewTicker(interval)
+		// The walk gets its own ticker rather than an elapsed-time comparison
+		// against the refresh tick. Comparing `time.Since(lastWalk)` to the
+		// interval fires one tick late whenever the tick's phase lands a hair
+		// short — a 60s interval on a 30s tick measured 90s — because the check
+		// only runs at multiples of the refresh interval. A ticker has no such
+		// phase: it fires on its own schedule.
+		ticker := time.NewTicker(linkRefreshCadence(a.LinkRefreshInterval.Duration(), refresh))
 		defer ticker.Stop()
-		// The walk is bounded separately from the tick. Walking every vault on every
-		// tick is what cost ~27% of a core on an idle process: readTree is stat-only
-		// for unchanged files, but "stat-only" is still one os.Lstat per page, and a
-		// 15.7k-page vault on a 2s tick is tens of thousands of stats a second. The
-		// zero value runs on the first pass so the initial build is never delayed.
-		linkInterval := a.LinkRefreshInterval.Duration()
-		if linkInterval <= 0 {
-			linkInterval = interval
-		}
-		var lastWalk time.Time
+		a.refreshLinkIndexes(ctx, links)
 		for {
-			if time.Since(lastWalk) >= linkInterval {
-				lastWalk = time.Now()
-				for _, index := range links.Indexes() {
-					if err := index.Refresh(ctx); err != nil {
-						glog.Warningf("link index refresh failed: %v", err)
-					}
-				}
-			}
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-ticker.C:
+				a.refreshLinkIndexes(ctx, links)
 			}
 		}
 	}
+}
+
+// refreshLinkIndexes rebuilds every vault's link index. The walk is stat-only for
+// unchanged files, but "stat-only" is still one os.Lstat per page — twelve vaults
+// over ~15.7k pages is tens of thousands of stats — which is why its cadence is
+// bounded rather than run on every refresh tick.
+func (a *application) refreshLinkIndexes(ctx context.Context, links *vaultapi.LinkRegistry) {
+	for _, index := range links.Indexes() {
+		if err := index.Refresh(ctx); err != nil {
+			glog.Warningf("link index refresh failed: %v", err)
+		}
+	}
+}
+
+// linkRefreshCadence returns the link index rebuild period. A non-positive
+// configured value means "every refresh tick", which is the refresh interval
+// itself; a zero would otherwise hand time.NewTicker a panic.
+func linkRefreshCadence(configured, refresh time.Duration) time.Duration {
+	if configured > 0 {
+		return configured
+	}
+	if refresh > 0 {
+		return refresh
+	}
+	return time.Second
 }
 
 // attachedRefresh keeps one attached vault's index current, and publishes a row
