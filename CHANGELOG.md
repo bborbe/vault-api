@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.71.0
 
 - feat: **`GET /api/v1/vaults` serves every configured vault's name, path and launcher fields.** Projected once at startup from `config.NewLoader(...).GetAllVaults` — the same loader multi-vault mode uses, with no `vault-cli` subprocess — so a daemon reads its vault list over HTTP instead of shelling `vault-cli config list`. The route answers 503 `vault_list_unavailable` until the list is loaded, never an empty list that would read as "no vault configured". Tests: `pkg/handler/vaults_test.go` (503 before load, both config directions). Task: 4a572b9a-e244-4967-981e-8f9d243f9196
 
