@@ -127,6 +127,15 @@ type application struct {
 	// tick leaves the diff-and-apply cadence at AttachedPollInterval and costs at
 	// most this much freshness on a page change.
 	AttachedScanInterval libtime.Duration `required:"false" arg:"attached-scan-interval"  env:"ATTACHED_SCAN_INTERVAL"  usage:"how often an attached vault's page directories are walked (one stat per page); 0 = every poll tick"                                                                                                                            default:"10s"`
+	// LinkRefreshInterval bounds how often the link index is rebuilt across every
+	// vault. refreshLinks ticks on RefreshInterval and walks each vault's whole tree
+	// on every tick; readTree is stat-only for unchanged files but still costs one
+	// os.Lstat per page, so twelve vaults on a 2s tick is roughly six full-tree walks
+	// a second over ~15.7k pages. The walk is the cost, not the change rate — measured
+	// 2026-12-13 at 27% of a core on an otherwise idle process. A HEAD-based skip does
+	// not help here: HEAD moves every ~12s on a git-ai-sync vault, so the skip would
+	// almost never fire. Bounding the cadence is what removes the cost.
+	LinkRefreshInterval libtime.Duration `required:"false" arg:"link-refresh-interval"  env:"LINK_REFRESH_INTERVAL"  usage:"how often the link index is rebuilt across all vaults (one stat per page per vault); 0 = every refresh tick"  default:"60s"`
 	// ChangedSetMinInterval bounds how often the primary vault's changed-set
 	// refresh runs. That refresh spawns two git subprocesses — `git diff
 	// --name-only <head> -- <dirs>` and `git ls-files --others` — over the page
@@ -267,10 +276,23 @@ func (a *application) refreshLinks(links *vaultapi.LinkRegistry) run.Func {
 		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		// The walk is bounded separately from the tick. Walking every vault on every
+		// tick is what cost ~27% of a core on an idle process: readTree is stat-only
+		// for unchanged files, but "stat-only" is still one os.Lstat per page, and a
+		// 15.7k-page vault on a 2s tick is tens of thousands of stats a second. The
+		// zero value runs on the first pass so the initial build is never delayed.
+		linkInterval := a.LinkRefreshInterval.Duration()
+		if linkInterval <= 0 {
+			linkInterval = interval
+		}
+		var lastWalk time.Time
 		for {
-			for _, index := range links.Indexes() {
-				if err := index.Refresh(ctx); err != nil {
-					glog.Warningf("link index refresh failed: %v", err)
+			if time.Since(lastWalk) >= linkInterval {
+				lastWalk = time.Now()
+				for _, index := range links.Indexes() {
+					if err := index.Refresh(ctx); err != nil {
+						glog.Warningf("link index refresh failed: %v", err)
+					}
 				}
 			}
 			select {
