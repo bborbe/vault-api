@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.72.0
 
 - fix: **a snapshot export that fails is retried, and a failure that survives the retries is named in `/readiness`.** The export was attempted once and, on failure, the build silently read the live working tree. That fallback cannot publish: `publishIfUnmoved` abandons any build that did not read an export as soon as HEAD moves, and git-ai-sync commits every ~40 s, so a single failed export stopped the index from ever advancing — every fresh read answered `503 index_not_fresh` while the only trace was `cannot export HEAD` repeated in the log. Measured 2026-12-12: 67 minutes of failed consumer reads, 514 log lines, no error on any response. The export now retries three times, re-resolving HEAD between attempts, because the failure is a race against a concurrent object write (`unable to open loose object … Interrupted system call`) or a ref that moved between the HEAD read and the export — both clear on a retry. `Readiness` gains `export_error` and `export_head`, so a stuck export is diagnosable from the endpoint instead of only from the log. Tests: `pkg/snapshot_test.go` (a failed export is reported with its commit; the failure clears once a build exports again). Task: f0c87b76-2838-4920-bf61-6267f55ae95a
 
