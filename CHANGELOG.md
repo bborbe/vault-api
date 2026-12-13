@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the goal and topic PATCH allowlist admits `running`, so a Start on either kind persists the field instead of answering 400 `unknown_field`.** v0.71.1 closed this for tasks by moving to `agent@v0.152.1`, whose `taskPipelineFields` carries `running`; goals and topics kept a hand-written local map with no library union, so the same field was refused there. vault-ui's `RunGoal` and `RunTopic` write it after `WorkOn.Execute` has already flipped the row, which made the refusal a 400 on an operation whose write half had landed — and left the row un-runnable, since the tick reads `running` to decide a session should be alive on it. The DELETE side already admitted the key (`delete_field.go`), so a goal could have `running` cleared but never set. Listed explicitly rather than unioned from `lib.TaskPipelineFields()`: that set carries task-only keys (`task_identifier`, `completed_date`, `trigger_count`) a goal or topic page has no meaning for. Tests: `pkg/handler/entity_write_test.go` (a goal and a topic each accept `running: true`, asserting the persisted frontmatter as well as the status — a 200 that dropped the key would read as admitted). Task: 4bde6e73-3c87-4c91-83ef-4f84847a950c
+
 ## v0.73.0
 
 - feat: **the task list projection carries `target_vault`, `created_date`, `job_started_at`, `created_by` and `recurring`.** `TaskItem` gains the five fields, so `claude-supervisor`'s `UnclaimableFrontmatter`, `UnclaimableWindowDate` and expired-defer readers take them from the typed row instead of parsing the page's frontmatter map — the coupling vault-api exists to remove. The three string fields are served empty when absent; the two dates are `*string` passed through as written, because the consumer truncates them to their first ten characters and a parse would only add a failure mode. Additive; no existing field changes. Tests: `pkg/handler/task_projection_test.go` (a populated fixture serves all five, a bare fixture serves none — a struct-only change and a hardcoded default each fail one half). Task: 389f5793-6877-4131-8800-c7f6607b51c2
