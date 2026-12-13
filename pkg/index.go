@@ -139,7 +139,14 @@ type Index struct {
 	// (built stays true), so without this flag Readiness().UnavailableVaults names
 	// nothing and a consumer serves the frozen index as if it were current.
 	scanUnavailable bool
-	head            string
+	// exportErr and exportHead name the last snapshot export failure and the
+	// commit it tried, cleared by the next build that exports successfully. A
+	// build that falls back to the live working tree cannot publish (see
+	// publishIfUnmoved), so without these /readiness shows a service that looks
+	// merely slow while every rebuild is being abandoned.
+	exportErr  string
+	exportHead string
+	head       string
 	// indexedHead is the commit the index CONTENT corresponds to: the head a
 	// successful Build published, or the head a changed-set refresh caught up to.
 	// The periodic path diffs from it, so it advances only when the pages it names
@@ -383,7 +390,7 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 // the published set stable past the build itself (RebuildFreshQuery) call this
 // so no other build can swap a different set in before they read it.
 func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) error {
-	snap, err := i.snapshotBeforeReads()
+	snap, err := i.snapshotBeforeReads(ctx)
 	if snap.cleanup != nil {
 		defer snap.cleanup()
 	}
@@ -418,6 +425,26 @@ type buildSnapshot struct {
 	before     treeState
 	fromExport bool
 	cleanup    func()
+	// exportFailure is set when this build could not export HEAD and is reading
+	// the live working tree instead. It is the reason a build that then gets
+	// abandoned never publishes, so it is carried past the build.
+	exportFailure *exportFailure
+}
+
+// recordExportFailure stores, or clears, the last export failure so /readiness
+// can report it. Clearing on success is deliberate: the field answers "is the
+// export failing now", and a stale value would keep reporting an outage that a
+// retry already recovered from.
+func (i *Index) recordExportFailure(failure *exportFailure) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if failure == nil {
+		i.exportErr = ""
+		i.exportHead = ""
+		return
+	}
+	i.exportErr = failure.err.Error()
+	i.exportHead = failure.head
 }
 
 // snapshotBeforeReads captures the build's pre-read state. Everything here is
@@ -443,13 +470,17 @@ type buildSnapshot struct {
 //
 // The returned snapshot is always non-nil, so the caller can defer its cleanup
 // before checking the error.
-func (i *Index) snapshotBeforeReads() (*buildSnapshot, error) {
+func (i *Index) snapshotBeforeReads(ctx context.Context) (*buildSnapshot, error) {
 	snap := &buildSnapshot{
 		generation: i.currentGeneration(),
 		head:       ResolveHead(i.cfg.VaultPath),
 	}
-	snap.root, snap.cleanup = i.buildRootFor(snap.head)
+	snap.root, snap.cleanup, snap.exportFailure = i.buildRootFor(ctx, snap.head)
 	snap.fromExport = snap.cleanup != nil
+	// Recorded before the reads so a build that is then abandoned still leaves
+	// the reason on the index: the abandonment is the case where an operator
+	// most needs to know the build read the live tree.
+	i.recordExportFailure(snap.exportFailure)
 	before, err := captureTreeState(snap.root, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir)
 	if err != nil {
 		// The comparison is the only content-level guard there is; running a build
@@ -2048,6 +2079,8 @@ func (i *Index) Readiness() Readiness {
 		Vault:           i.cfg.VaultName,
 		IndexAgeSeconds: indexAge,
 		Head:            i.head,
+		ExportError:     i.exportErr,
+		ExportHead:      i.exportHead,
 		Warnings:        i.taskWarnings + i.goalWarnings + i.topicWarnings,
 	}
 	if treeAge, known := FetchAge(i.cfg.VaultPath); known {
