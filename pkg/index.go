@@ -104,19 +104,26 @@ type Index struct {
 	cfg     Config
 	metrics Metrics
 
-	mu            sync.RWMutex
-	tasks         []TaskItem
-	goals         []GoalItem
-	topics        []TopicItem
-	taskByID      map[string]int
-	goalByID      map[string]int
-	topicByID     map[string]int
-	invalidTasks  map[string]string
-	invalidGoals  map[string]string
-	taskSets      taskSets
-	taskWarnings  int
-	goalWarnings  int
-	topicWarnings int
+	mu           sync.RWMutex
+	tasks        []TaskItem
+	goals        []GoalItem
+	topics       []TopicItem
+	taskByID     map[string]int
+	goalByID     map[string]int
+	topicByID    map[string]int
+	invalidTasks map[string]string
+	invalidGoals map[string]string
+	// configuredVaults is every vault vault-cli's config declares, projected
+	// once at startup so GET /api/v1/vaults serves it without a config read or a
+	// subprocess per request. vaultsConfigured distinguishes "not loaded" from
+	// "configured with no vaults": the first must answer an error, the second an
+	// empty list.
+	configuredVaults []VaultInfo
+	vaultsConfigured bool
+	taskSets         taskSets
+	taskWarnings     int
+	goalWarnings     int
+	topicWarnings    int
 	// verifiedAt is when the index was last confirmed to match the working tree:
 	// set by a successful Build, and advanced by Verify on every refresh tick that
 	// finds the HEAD unmoved. It is the index's staleness clock, so a loop that
@@ -206,6 +213,24 @@ type Index struct {
 
 // SetAttachedWriters installs the writer for each attached vault. It is called
 // once at startup, before the first write.
+// SetConfiguredVaults records the vault list GET /api/v1/vaults serves. It is
+// set once at startup from vault-cli's config; an empty slice is a real answer.
+func (i *Index) SetConfiguredVaults(vaults []VaultInfo) {
+	i.mu.Lock()
+	i.configuredVaults = vaults
+	i.vaultsConfigured = true
+	i.mu.Unlock()
+}
+
+// ConfiguredVaults returns the configured vault list and whether it was ever
+// set. A caller that gets false must answer an error, never an empty list: an
+// empty answer would tell a consumer that no vault is configured.
+func (i *Index) ConfiguredVaults() ([]VaultInfo, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.configuredVaults, i.vaultsConfigured
+}
+
 func (i *Index) SetAttachedWriters(writers map[string]gitrest.Client) {
 	i.mu.Lock()
 	i.attachedWriters = writers

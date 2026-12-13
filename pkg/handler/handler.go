@@ -749,6 +749,7 @@ func registerAPIRoutes(
 ) {
 	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, store, clock))
 	api.Path("/assignees").Methods(http.MethodGet).HandlerFunc(handleListAssignees(index))
+	api.Path("/vaults").Methods(http.MethodGet).HandlerFunc(handleListVaults(index))
 	api.Path("/tasks").Methods(http.MethodPost).HandlerFunc(handleCreateTask(deps))
 	api.Path("/tasks/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTaskDocument(deps))
 	api.Path("/tasks/{id}").Methods(http.MethodPatch).HandlerFunc(handlePatchTask(deps))

@@ -186,6 +186,33 @@ type attachedVault struct {
 	state vaultapi.PageState
 }
 
+// configuredVaults projects vault-cli's config into the vault list
+// GET /api/v1/vaults serves. It reads the config file in Go — never a
+// vault-cli subprocess — because taking that subprocess off the daemon's path
+// is the point of the endpoint. Every configured vault is included, task-bearing
+// or not: a consumer resolving a session's working directory needs the vault it
+// is about to open, and that is not always one with a tasks_dir.
+func (a *args) configuredVaults(ctx context.Context) ([]vaultapi.VaultInfo, error) {
+	vaults, err := config.NewLoader(a.VaultCLIConfig).GetAllVaults(ctx)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "load vault-cli config %q", a.VaultCLIConfig)
+	}
+	out := make([]vaultapi.VaultInfo, 0, len(vaults))
+	for _, vault := range vaults {
+		out = append(out, vaultapi.VaultInfo{
+			Name:              vault.Name,
+			Path:              vault.Path,
+			TasksDir:          vault.GetTasksDir(),
+			GoalsDir:          vault.GetGoalsDir(),
+			ClaudeScript:      vault.ClaudeScript,
+			WorkerLauncher:    vault.GetWorkerLauncher(),
+			ManagerLauncher:   vault.GetManagerLauncher(),
+			SessionProjectDir: vault.SessionProjectDir,
+		})
+	}
+	return out, nil
+}
+
 // attachedVaults builds one read-only index per vault in vault-cli's config,
 // skipping the primary vault, which the main index already serves.
 //
@@ -603,6 +630,16 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	changes := newChangeHub(index)
 	if err := index.Build(ctx, store); err != nil {
 		glog.Warningf("initial index build failed: %v", err)
+	}
+	// The vault list GET /api/v1/vaults serves. It is read here, in Go, from the
+	// same config loader multi-vault mode uses — never by shelling `vault-cli
+	// config list`, which is the call this endpoint exists to retire. A load
+	// failure leaves the list unset so the endpoint answers 503 rather than an
+	// empty list that would read as "no vault configured".
+	if configured, err := a.configuredVaults(ctx); err != nil {
+		glog.Warningf("vault list unavailable: %v", err)
+	} else {
+		index.SetConfiguredVaults(configured)
 	}
 
 	attached, err := a.attachedVaults(ctx)
