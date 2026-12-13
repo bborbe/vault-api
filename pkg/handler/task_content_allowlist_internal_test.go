@@ -117,11 +117,16 @@ var otherProducerFields = map[string]bool{
 	"release_notes_url": true, // go-version-watcher
 	"repo":              true, // the release watcher
 	"retry_count":       true, // the controller's result writer, on the git path
-	"run_outcome":       true, // github-pr-review-agent stampRunOutcome
-	"short_id":          true, // sentry-watcher
-	"title":             true, // every watcher's create
-	"vuln_count":        true, // github-vuln-watcher
-	"vulns":             true, // github-vuln-watcher
+	// running is written by vault-ui's board, not by the agent fleet: RunTask sets
+	// it on every work-on, after WorkOn.Execute has already flipped the task's
+	// daily-note line. The fleet reads it back (claude-supervisor's page_running),
+	// which is why the key is admitted rather than dropped from the write.
+	"running":     true, // bborbe/vault-ui RunTask, on the work-on path
+	"run_outcome": true, // github-pr-review-agent stampRunOutcome
+	"short_id":    true, // sentry-watcher
+	"title":       true, // every watcher's create
+	"vuln_count":  true, // github-vuln-watcher
+	"vulns":       true, // github-vuln-watcher
 }
 
 var _ = Describe("agent pipeline frontmatter allowlist", func() {

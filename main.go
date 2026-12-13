@@ -135,7 +135,7 @@ type application struct {
 	// 2026-12-13 at 27% of a core on an otherwise idle process. A HEAD-based skip does
 	// not help here: HEAD moves every ~12s on a git-ai-sync vault, so the skip would
 	// almost never fire. Bounding the cadence is what removes the cost.
-	LinkRefreshInterval libtime.Duration `required:"false" arg:"link-refresh-interval"  env:"LINK_REFRESH_INTERVAL"  usage:"how often the link index is rebuilt across all vaults (one stat per page per vault); 0 = every refresh tick"  default:"60s"`
+	LinkRefreshInterval libtime.Duration `required:"false" arg:"link-refresh-interval"   env:"LINK_REFRESH_INTERVAL"   usage:"how often the link index is rebuilt across all vaults (one stat per page per vault); 0 = every refresh tick"                                                                                                                   default:"60s"`
 	// ChangedSetMinInterval bounds how often the primary vault's changed-set
 	// refresh runs. That refresh spawns two git subprocesses — `git diff
 	// --name-only <head> -- <dirs>` and `git ls-files --others` — over the page
