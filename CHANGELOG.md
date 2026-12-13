@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.74.0
 
 - feat: **`GET /api/v1/goals/{id}/content` and `GET /api/v1/topics/{id}/content` serve a goal or topic page as typed `{frontmatter, body}`, with the topic's declared `## Goals` members parsed server-side.** Raw text was already reachable through `/pages/{path}`, but that returns the whole file including the fence, so a consumer reading through it still parses the frontmatter itself — the client-side parse the typed surface exists to remove. `body` is placed exactly where `taskBody` puts a task's, so the two routes mirror `GET /api/v1/tasks/{id}`; the topic route adds `members`, parsed from all three shapes the vault writes (a wikilink bullet, a plain scalar, and a nested item that declares a task directly because a cross-vault wikilink resolves nowhere). The list projection's `goals` field is a different thing and stays as it is — it is populated for 1 of 37 topics, while every topic declares its membership in the body. `taskBody` is renamed `pageBody` since goals and topics use it too. Tests: `pkg/handler/goal_topic_content_test.go`. Task: cc92ff86-7da6-4265-a2c2-ae350cac4fa3
 
