@@ -184,7 +184,7 @@ func guardCompleteGate(w http.ResponseWriter, request map[string]any, doc docume
 	if value != string(domain.TaskStatusCompleted) {
 		return true
 	}
-	body := taskBody(string(doc.raw))
+	body := pageBody(string(doc.raw))
 	if replaced, ok := request["body"].(string); ok {
 		body = replaced
 	}
