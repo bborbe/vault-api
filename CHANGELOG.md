@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`GET /api/v1/vaults` serves every configured vault's name, path and launcher fields.** Projected once at startup from `config.NewLoader(...).GetAllVaults` — the same loader multi-vault mode uses, with no `vault-cli` subprocess — so a daemon reads its vault list over HTTP instead of shelling `vault-cli config list`. The route answers 503 `vault_list_unavailable` until the list is loaded, never an empty list that would read as "no vault configured". Tests: `pkg/handler/vaults_test.go` (503 before load, both config directions). Task: 4a572b9a-e244-4967-981e-8f9d243f9196
+
 ## v0.70.0
 
 - fix: **an attached vault whose HEAD has not moved and whose working tree is clean under its page directories skips the page walk entirely.** v0.67.0 bounded *how often* the walk runs; on a multi-vault instance the walks themselves were still the process's remaining CPU cost, because 12 attached vaults each re-stat their corpus every `ATTACHED_SCAN_INTERVAL` and the two largest hold 25k and 35k pages. Measured 2026-12-12 on the live instance: **8 of 10 attached vaults were clean on a single sample, including the 35k-page one**, so most walks were proving nothing had changed. `TreeIdle` now answers that question with one `git status --porcelain` over the page dirs, and the refresh skips the walk when it returns true and HEAD is unchanged — a clean status costs one git process, the walk it replaces costs one stat per page. It fails open: any git error returns false and the walk runs, so an unreadable repository can never freeze a vault's rows. Tests: `pkg/pagewatch_test.go` (no repository → not idle; committed tree → idle; a new page → not idle; a commit → idle again). Task: 8c519241-c7fc-49b2-befb-62962064ef7a
