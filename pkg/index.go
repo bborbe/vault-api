@@ -390,7 +390,7 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 // the published set stable past the build itself (RebuildFreshQuery) call this
 // so no other build can swap a different set in before they read it.
 func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) error {
-	snap, err := i.snapshotBeforeReads()
+	snap, err := i.snapshotBeforeReads(ctx)
 	if snap.cleanup != nil {
 		defer snap.cleanup()
 	}
@@ -470,12 +470,12 @@ func (i *Index) recordExportFailure(failure *exportFailure) {
 //
 // The returned snapshot is always non-nil, so the caller can defer its cleanup
 // before checking the error.
-func (i *Index) snapshotBeforeReads() (*buildSnapshot, error) {
+func (i *Index) snapshotBeforeReads(ctx context.Context) (*buildSnapshot, error) {
 	snap := &buildSnapshot{
 		generation: i.currentGeneration(),
 		head:       ResolveHead(i.cfg.VaultPath),
 	}
-	snap.root, snap.cleanup, snap.exportFailure = i.buildRootFor(snap.head)
+	snap.root, snap.cleanup, snap.exportFailure = i.buildRootFor(ctx, snap.head)
 	snap.fromExport = snap.cleanup != nil
 	// Recorded before the reads so a build that is then abandoned still leaves
 	// the reason on the index: the abandonment is the case where an operator

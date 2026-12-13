@@ -7,6 +7,7 @@ package vaultapi
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"os/exec"
@@ -56,7 +57,7 @@ type exportFailure struct {
 //
 // The third return is the export failure, or nil when an export succeeded. The
 // caller stores it on the index so /readiness can name it.
-func (i *Index) buildRootFor(head string) (string, func(), *exportFailure) {
+func (i *Index) buildRootFor(ctx context.Context, head string) (string, func(), *exportFailure) {
 	if head == "" {
 		return i.cfg.VaultPath, nil, nil
 	}
@@ -64,7 +65,13 @@ func (i *Index) buildRootFor(head string) (string, func(), *exportFailure) {
 	var failure *exportFailure
 	for attempt := 0; attempt < exportAttempts; attempt++ {
 		if attempt > 0 {
-			time.Sleep(exportRetryBackoff)
+			// A cancelled build must not spend its retries: the caller is shutting
+			// down or has already answered, and a fresh build will follow.
+			select {
+			case <-ctx.Done():
+				return i.cfg.VaultPath, nil, &exportFailure{head: attemptHead, err: ctx.Err()}
+			case <-time.After(exportRetryBackoff):
+			}
 			// The ref is the likeliest thing to have moved, and re-resolving it is
 			// what makes the retry succeed: exporting the commit HEAD no longer
 			// names is the build publishIfUnmoved would abandon anyway.
