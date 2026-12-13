@@ -192,7 +192,7 @@ type attachedVault struct {
 // is the point of the endpoint. Every configured vault is included, task-bearing
 // or not: a consumer resolving a session's working directory needs the vault it
 // is about to open, and that is not always one with a tasks_dir.
-func (a *args) configuredVaults(ctx context.Context) ([]vaultapi.VaultInfo, error) {
+func (a *application) configuredVaults(ctx context.Context) ([]vaultapi.VaultInfo, error) {
 	vaults, err := config.NewLoader(a.VaultCLIConfig).GetAllVaults(ctx)
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "load vault-cli config %q", a.VaultCLIConfig)
