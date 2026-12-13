@@ -180,6 +180,28 @@ type TaskItem struct {
 	// carried two of them would leave the third to the record endpoint and defeat
 	// the point.
 	DeclaredWait string `json:"declared_wait,omitempty"`
+	// TargetVault is the page's `target_vault:` — the vault the row belongs to.
+	// Served because claude-supervisor's UnclaimableFrontmatter parses it locally
+	// today; a consumer still reading it from the record endpoint's untyped map
+	// keeps a second definition of the page.
+	TargetVault string `json:"target_vault"`
+	// CreatedBy is the page's `created_by:` — who created the row. Served for the
+	// `recurring-task-creator` exemption in claude-supervisor's expired-defer rule.
+	CreatedBy string `json:"created_by"`
+	// Recurring is the page's `recurring:` value, carried verbatim. A non-empty
+	// value exempts the row from that same expired-defer rule; without it the
+	// consumer must parse the page's frontmatter itself.
+	Recurring string `json:"recurring"`
+	// CreatedDate is the page's `created_date:` passed through as written — a
+	// date-only value stays YYYY-MM-DD, a timestamp keeps its full form — and nil
+	// when the field is absent. It is a *string rather than DeferDate's
+	// *time.Time because the consumer truncates it to the first ten characters,
+	// and a parse would add a failure mode the raw value does not have.
+	CreatedDate *string `json:"created_date,omitempty"`
+	// JobStartedAt is the page's `job_started_at:`, passed through on the same
+	// terms as CreatedDate. Its first ten characters are the window date
+	// claude-supervisor's UnclaimableWindowDate truncates to.
+	JobStartedAt *string `json:"job_started_at,omitempty"`
 }
 
 // IsTerminalStatus reports whether a task status ends the task's life. The vault

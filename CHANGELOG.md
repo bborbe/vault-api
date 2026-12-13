@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **the task list projection carries `target_vault`, `created_date`, `job_started_at`, `created_by` and `recurring`.** `TaskItem` gains the five fields, so `claude-supervisor`'s `UnclaimableFrontmatter`, `UnclaimableWindowDate` and expired-defer readers take them from the typed row instead of parsing the page's frontmatter map — the coupling vault-api exists to remove. The three string fields are served empty when absent; the two dates are `*string` passed through as written, because the consumer truncates them to their first ten characters and a parse would only add a failure mode. Additive; no existing field changes. Tests: `pkg/handler/task_projection_test.go` (a populated fixture serves all five, a bare fixture serves none — a struct-only change and a hardcoded default each fail one half). Task: 389f5793-6877-4131-8800-c7f6607b51c2
+
 ## v0.71.1
 
 - fix: **the task PATCH allowlist admits `running`, so a board work-on completes instead of answering 500 after its daily-note write.** `github.com/bborbe/agent` moves to v0.152.1, whose `taskPipelineFields` now carries `running`. vault-ui's `RunTask` sets the field on every work-on, after `WorkOn.Execute` has already flipped the task's daily-note line; this API refused it as `400 unknown_field`, so the response reported the whole operation as failed to a caller whose write half had already landed, and a retry re-ran the work-on. The field round-trips — `claude-supervisor`'s `page_running` shells `vault-cli <kind> get <subject> running` and `subject_running` reads the page frontmatter — so dropping it from the write was not an option. Task: 1f5bfec1-b04f-48f7-bc24-58b53d561dd1
