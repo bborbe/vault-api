@@ -418,6 +418,17 @@ type Readiness struct {
 	// operator diagnosing a red pod does: it says which half went stale.
 	TreeAgeSeconds *int64 `json:"tree_age_seconds"`
 	Head           string `json:"head"`
+	// ExportError names why the last build could not export HEAD, and is empty
+	// when the export succeeded. It exists because an export failure is not
+	// fatal: the build falls back to the live working tree, and publishIfUnmoved
+	// then abandons that build as soon as HEAD moves — which it does every ~40 s.
+	// The index therefore stops advancing with no error on any other surface, and
+	// a caller sees only "not ready" or a stale row. Measured 2026-12-12: 67
+	// minutes of failed reads whose only trace was a log line repeated 502 times.
+	ExportError string `json:"export_error,omitempty"`
+	// ExportHead is the commit the failed export tried, so the error can be
+	// matched to a ref. Empty when ExportError is empty.
+	ExportHead string `json:"export_head,omitempty"`
 	// RepoHead is the repository's HEAD right now, read from disk at request time.
 	// It is reported alongside Head (the commit the index was built from) because
 	// the two diverge for up to a full rebuild interval, and during that window a
