@@ -83,6 +83,36 @@ var _ = Describe("Task list projection and running filter", func() {
 		return index, root
 	}
 
+	// newVaultFromFixtures builds a vault whose task pages are the named files
+	// under testdata/taskitem-fields, copied verbatim. The pages live as files
+	// rather than as inline frontmatter so the YAML under test stays readable and
+	// diffable — one page per file, as the task's SC2 requires.
+	newVaultFromFixtures := func(name string, fixtures ...string) (*vaultapi.Index, string) {
+		root := GinkgoT().TempDir()
+		tasksDir := filepath.Join(root, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(root, "23 Topics"), 0o700)).To(Succeed())
+		for _, fixture := range fixtures {
+			body, err := os.ReadFile(filepath.Join("testdata", "taskitem-fields", fixture+".md"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(os.WriteFile(filepath.Join(tasksDir, fixture+".md"), body, 0o600)).To(Succeed())
+		}
+		config := storage.DefaultConfig()
+		config.TasksDir = "25 Tasks"
+		config.GoalsDir = "24 Goals"
+		config.TopicsDir = "23 Topics"
+		index := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: root,
+			VaultName: name,
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, fakeMetrics{})
+		Expect(index.Build(ctx, storage.NewPageStorage(config))).To(Succeed())
+		return index, root
+	}
+
 	call := func(path string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodGet, path, bytes.NewBufferString(""))
 		request.Header.Set("X-Gateway-Secret", secret)
@@ -253,5 +283,42 @@ var _ = Describe("Task list projection and running filter", func() {
 		recorder := call("/api/v1/goals?fields=nope")
 		Expect(recorder.Code).To(Equal(http.StatusBadRequest))
 		Expect(errorCode(recorder)).To(Equal("unknown_field"))
+	})
+
+	It("serves the five fields the unclaimable readers parse locally", func() {
+		// The populated page proves the values are projected from frontmatter; the
+		// bare page proves they are not defaults. A struct-only change leaves the
+		// populated row empty, and a hardcoded value fills the bare row — each
+		// failure shows up in exactly one of the two halves below.
+		index, root := newVaultFromFixtures("private-personal", "Populated", "Bare")
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.NewDateTime(2026, 12, 2, 12, 0, 0, 0, time.UTC))
+		router = handler.NewHandler(
+			ctx, index, newTestStore(), secret, root, "25 Tasks", "private-personal",
+			&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+		)
+
+		items, code := rows("/api/v1/tasks")
+		Expect(code).To(Equal(http.StatusOK))
+		byTitle := map[string]map[string]any{}
+		for _, item := range items {
+			title, ok := item["title"].(string)
+			Expect(ok).To(BeTrue())
+			byTitle[title] = item
+		}
+
+		populated := byTitle["Populated"]
+		Expect(populated["target_vault"]).To(Equal("personal"))
+		Expect(populated["created_date"]).To(Equal("2026-12-13"))
+		Expect(populated["job_started_at"]).To(Equal("2026-12-13T10:38:30Z"))
+		Expect(populated["created_by"]).To(Equal("recurring-task-creator"))
+		Expect(populated["recurring"]).To(Equal("weekly"))
+
+		bare := byTitle["Bare"]
+		Expect(bare["target_vault"]).To(Equal(""))
+		Expect(bare["created_by"]).To(Equal(""))
+		Expect(bare["recurring"]).To(Equal(""))
+		Expect(bare).NotTo(HaveKey("created_date"))
+		Expect(bare).NotTo(HaveKey("job_started_at"))
 	})
 })

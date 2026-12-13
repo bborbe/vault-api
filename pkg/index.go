@@ -1200,6 +1200,16 @@ func (i *Index) taskItem(
 		ProgressHash: ProgressHash(body),
 		Met:          CheckboxCount(body, ""),
 		DeclaredWait: task.GetString("declared_wait"),
+		// The five fields claude-supervisor's unclaimable / expired-defer readers
+		// parse locally today. Projected from the same parsed page, so they cost no
+		// additional read. The two dates are passed through as written rather than
+		// parsed: the consumer only needs their first ten characters, and a parse
+		// would introduce a failure mode the raw value does not have.
+		TargetVault:  task.GetString("target_vault"),
+		CreatedBy:    task.GetString("created_by"),
+		Recurring:    task.GetString("recurring"),
+		CreatedDate:  optionalString(task.GetString("created_date")),
+		JobStartedAt: optionalString(task.GetString("job_started_at")),
 	}, "", true
 }
 
