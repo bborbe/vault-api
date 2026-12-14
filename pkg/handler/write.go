@@ -221,7 +221,7 @@ func handleApprove(deps writeDeps) http.HandlerFunc {
 			document.frontmatter["approved_at"] != nil
 		if err := rules.ValidateApprove(
 			request.ApprovedBy,
-			document.phase(),
+			rules.TaskApprovalPhase(document.phase(), document.status()),
 			hasRecord,
 			now,
 		); err != nil {
