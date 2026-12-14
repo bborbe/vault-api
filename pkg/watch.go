@@ -323,6 +323,7 @@ func removeOneEvent(index *Index, ev ops.WatchEvent) bool {
 		index.ClearInvalidGoal(ev.Name)
 	case "topic":
 		index.RemoveTopic(ev.Path)
+		index.ClearInvalidTopic(ev.Name)
 	default:
 		return false
 	}

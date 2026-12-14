@@ -104,15 +104,16 @@ type Index struct {
 	cfg     Config
 	metrics Metrics
 
-	mu           sync.RWMutex
-	tasks        []TaskItem
-	goals        []GoalItem
-	topics       []TopicItem
-	taskByID     map[string]int
-	goalByID     map[string]int
-	topicByID    map[string]int
-	invalidTasks map[string]string
-	invalidGoals map[string]string
+	mu            sync.RWMutex
+	tasks         []TaskItem
+	goals         []GoalItem
+	topics        []TopicItem
+	taskByID      map[string]int
+	goalByID      map[string]int
+	topicByID     map[string]int
+	invalidTasks  map[string]string
+	invalidGoals  map[string]string
+	invalidTopics map[string]string
 	// configuredVaults is every vault vault-cli's config declares, projected
 	// once at startup so GET /api/v1/vaults serves it without a config read or a
 	// subprocess per request. vaultsConfigured distinguishes "not loaded" from
@@ -353,17 +354,18 @@ func newTaskSets() taskSets {
 // open-task gauge.
 func NewIndex(cfg Config, metrics Metrics) *Index {
 	return &Index{
-		cfg:          cfg,
-		metrics:      metrics,
-		tasks:        make([]TaskItem, 0),
-		goals:        make([]GoalItem, 0),
-		taskByID:     map[string]int{},
-		goalByID:     map[string]int{},
-		topicByID:    map[string]int{},
-		invalidTasks: map[string]string{},
-		invalidGoals: map[string]string{},
-		taskSets:     newTaskSets(),
-		refreshStat:  map[changedPage]PageFileState{},
+		cfg:           cfg,
+		metrics:       metrics,
+		tasks:         make([]TaskItem, 0),
+		goals:         make([]GoalItem, 0),
+		taskByID:      map[string]int{},
+		goalByID:      map[string]int{},
+		topicByID:     map[string]int{},
+		invalidTasks:  map[string]string{},
+		invalidGoals:  map[string]string{},
+		invalidTopics: map[string]string{},
+		taskSets:      newTaskSets(),
+		refreshStat:   map[changedPage]PageFileState{},
 	}
 }
 
@@ -506,6 +508,7 @@ type buildResult struct {
 	goalByID      map[string]int
 	topics        []TopicItem
 	topicWarnings int
+	invalidTopics map[string]string
 	topicByID     map[string]int
 }
 
@@ -537,7 +540,11 @@ func (i *Index) readPages(
 		i.markUnbuilt()
 		return nil, err
 	}
-	result.topics, result.topicWarnings, result.topicByID, err = i.buildTopics(ctx, pages, root)
+	result.topics, result.invalidTopics, result.topicWarnings, result.topicByID, err = i.buildTopics(
+		ctx,
+		pages,
+		root,
+	)
 	if err != nil {
 		i.markUnbuilt()
 		return nil, err
@@ -648,6 +655,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.goalWarnings = result.goalWarnings
 	i.goalByID = result.goalByID
 	i.topics = result.topics
+	i.invalidTopics = nonNilStringMap(result.invalidTopics)
 	i.topicWarnings = result.topicWarnings
 	i.topicByID = result.topicByID
 	i.verifiedAt = time.Now()
@@ -941,6 +949,13 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 		i.RemoveTask(relPath(i.cfg.VaultPath, page.FilePath))
 		return
 	}
+	i.upsertTaskItem(item)
+}
+
+// upsertTaskItem swaps one task row into the index by path, clears any invalid
+// entry the page carried, and announces the row. It is the shared tail of
+// UpsertTask and of the degraded row a refresh serves for an unparseable page.
+func (i *Index) upsertTaskItem(item TaskItem) {
 	i.mu.Lock()
 	// A FRESH slice, never an in-place write. Build hands its slice to
 	// openTasksByState after releasing the lock, so mutating an element of the
@@ -1643,6 +1658,15 @@ func (i *Index) ClearInvalidTask(name string) {
 	}
 }
 
+// ClearInvalidTopic is ClearInvalidTask for topics.
+func (i *Index) ClearInvalidTopic(name string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if clearInvalidEntry(i.invalidTopics, name) && i.topicWarnings > 0 {
+		i.topicWarnings--
+	}
+}
+
 // ClearInvalidGoal is ClearInvalidTask for goals.
 func (i *Index) ClearInvalidGoal(name string) {
 	i.mu.Lock()
@@ -1666,10 +1690,22 @@ func clearInvalidEntry(invalid map[string]string, name string) bool {
 	return cleared
 }
 
+// nonNilStringMap returns in, or an empty map when in is nil, so a published
+// invalid map is never nil for a reader that ranges over it.
+func nonNilStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return map[string]string{}
+	}
+	return in
+}
+
 // UpsertTopic applies one edited topic page in place, replacing the entry at the
 // same Path or appending.
 func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {
 	item := i.topicItem(page, i.cfg.VaultPath)
+	// A page that failed to parse is indexed now, so its warning entry has to go —
+	// the counterpart of markInvalidTopic, and the reason topics carry an invalid map
+	// rather than a bare count.
 	i.mu.Lock()
 	topics := make([]TopicItem, 0, len(i.topics)+1)
 	replaced := false
@@ -1687,6 +1723,9 @@ func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {
 	byID := make(map[string]int, len(topics)*3)
 	for idx, topic := range topics {
 		registerTopicKeys(byID, topic, idx)
+	}
+	if clearInvalidEntry(i.invalidTopics, page.Name) && i.topicWarnings > 0 {
+		i.topicWarnings--
 	}
 	i.generation++
 	i.topics = topics
@@ -2001,33 +2040,34 @@ func (i *Index) buildTopics(
 	ctx context.Context,
 	pages pageindex.PageIndex,
 	root string,
-) ([]TopicItem, int, map[string]int, error) {
+) ([]TopicItem, map[string]string, int, map[string]int, error) {
 	if i.cfg.TopicsDir == "" {
-		return []TopicItem{}, 0, map[string]int{}, nil
+		return []TopicItem{}, map[string]string{}, 0, map[string]int{}, nil
 	}
 	dir := filepath.Join(root, i.cfg.TopicsDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return []TopicItem{}, 0, map[string]int{}, nil
+			return []TopicItem{}, map[string]string{}, 0, map[string]int{}, nil
 		}
-		return nil, 0, nil, err
+		return nil, nil, 0, nil, err
 	}
 	listed, err := pages.ListPages(ctx, root, i.cfg.TopicsDir)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, nil, 0, nil, err
 	}
 
 	readable := make(map[string]struct{}, len(listed))
 	for _, page := range listed {
 		readable[page.Name] = struct{}{}
 	}
-	warnings := 0
+	invalid := map[string]string{}
 	for _, name := range files {
 		if _, ok := readable[name]; !ok {
-			warnings++
+			invalid[name] = "unparseable frontmatter"
 		}
 	}
+	warnings := len(invalid)
 
 	topics := make([]TopicItem, 0, len(listed))
 	byID := make(map[string]int, len(listed))
@@ -2036,7 +2076,7 @@ func (i *Index) buildTopics(
 		idx := len(topics) - 1
 		registerTopicKeys(byID, topics[idx], idx)
 	}
-	return topics, warnings, byID, nil
+	return topics, invalid, warnings, byID, nil
 }
 
 // GetTask resolves one task by identifier or filename slug. found is false when

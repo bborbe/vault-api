@@ -222,6 +222,7 @@ func ApplyPageChange(
 			index.ClearInvalidGoal(change.Name)
 		case "topic":
 			index.RemoveTopic(change.Path)
+			index.ClearInvalidTopic(change.Name)
 		}
 		return true
 	}

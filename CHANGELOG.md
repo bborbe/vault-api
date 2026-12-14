@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 - feat: **allow `status: hold` alongside a `defer_date` — drop the `409 hold_with_defer_date` refusal.** `hold` means paused and `defer_date` is a hide-until visibility gate, so the two are orthogonal. The PATCH guard still refuses a missing or past request-supplied `defer_date` (`409 defer_date_required`) and the `defer_date` write allowlist is unchanged. Tests: `pkg/handler/patch_guards_test.go` (task) and `pkg/handler/entity_write_test.go` (goal, on_hold goal) now assert the write is allowed.
 
+- fix: **the incremental refresh no longer keeps a stale row for a page whose frontmatter stops parsing.** A read failure on a changed page was treated as transient, so a page whose frontmatter broke kept serving its pre-break row and was retried on every tick, holding the refresh partial forever. It now treats the page the way a full build does — a task whose status line is still legible is served degraded, a goal or topic has its row dropped and is recorded invalid once, and the entry is cleared again when the page is repaired (topics now carry the same invalid map tasks and goals already had). A read that fails on well-formed content, judged by the storage layer's own `ParseFrontmatterMap`, is still retried as transient; a cancelled context reports "parses" so a shutting-down process leaves the row for the next tick rather than dropping it. Tests: `pkg/changedset_unparseable_test.go`.
+
 ## v0.75.0
 
 ## v0.74.2

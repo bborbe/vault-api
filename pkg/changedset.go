@@ -339,6 +339,13 @@ func (i *Index) applyChangedPage(
 	}
 	read, err := store.ReadPage(ctx, i.cfg.VaultPath, page.dir, page.name)
 	if err != nil {
+		// A file that reads but does not parse is not a transient failure: retrying
+		// it re-fails on every tick, keeps its stale pre-break row served, and holds
+		// the refresh partial forever. Treat it the way a full build does.
+		if i.applyUnparseablePage(ctx, page, path) {
+			i.rememberPageStat(page, info)
+			return true
+		}
 		glog.Warningf(
 			"refresh: reading %q failed, leaving its row for the next tick: %v",
 			path,
@@ -359,6 +366,110 @@ func (i *Index) applyChangedPage(
 	}
 	i.rememberPageStat(page, info)
 	return true
+}
+
+// applyUnparseablePage handles a page whose bytes are readable but whose
+// frontmatter the page storage rejected, and reports whether it did. It mirrors
+// the full build, so an incremental refresh and a rebuild describe the page
+// identically: the stale row goes, a task whose status line is still legible is
+// served degraded, and anything else is recorded as invalid and counted once.
+//
+// It reports false — the transient case the caller retries — when the file
+// cannot be read, or when its frontmatter is well-formed, since then the read
+// failure was not about the content.
+func (i *Index) applyUnparseablePage(
+	ctx context.Context,
+	page changedPage,
+	path string,
+) bool {
+	// #nosec G304 -- path is built from the configured vault path and a page
+	// name the git diff of that same vault returned.
+	content, err := os.ReadFile(path)
+	if err != nil || frontmatterParses(ctx, content) {
+		return false
+	}
+	relPath := filepath.Join(page.dir, page.name+".md")
+	switch page.dir {
+	case i.cfg.GoalsDir:
+		i.RemoveGoal(relPath)
+		i.markInvalidGoal(page.name, "unparseable frontmatter")
+	case i.cfg.TopicsDir:
+		// The stale row goes and the page is recorded invalid, counted once. The
+		// invalid map is what lets a later repair clear both, and what a snapshot
+		// carries so a warm start reports the same warning count.
+		i.RemoveTopic(relPath)
+		i.markInvalidTopic(page.name, "unparseable frontmatter")
+	default:
+		i.RemoveTask(relPath)
+		if item, ok := i.degradedTaskItem(page.name, i.cfg.VaultPath); ok {
+			i.upsertTaskItem(item)
+			return true
+		}
+		i.markInvalidTask(page.name, "unparseable frontmatter")
+	}
+	return true
+}
+
+// frontmatterParses reports whether the storage layer would parse content's
+// frontmatter. It calls that layer's own parser rather than re-deriving the rule,
+// because the two answers must agree exactly: a page this accepts but the library
+// rejects keeps the every-tick retry this change exists to end.
+func frontmatterParses(ctx context.Context, content []byte) bool {
+	// A cancelled context is not a verdict about the page: report "parses" so the
+	// caller leaves the row alone and retries, instead of dropping a page whose only
+	// fault is that the process was shutting down.
+	if ctx.Err() != nil {
+		return true
+	}
+	_, err := storage.ParseFrontmatterMap(ctx, content)
+	return err == nil
+}
+
+// markInvalidTopic is markInvalidTask for topics.
+func (i *Index) markInvalidTopic(name, reason string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.invalidTopics == nil {
+		i.invalidTopics = map[string]string{}
+	}
+	if markInvalidEntry(i.invalidTopics, name, reason) {
+		i.topicWarnings++
+	}
+	i.generation++
+}
+
+// markInvalidTask records a page as invalid under its name and slug, counting it
+// once — the same bookkeeping buildTasks writes — and is idempotent, so a page
+// the refresh re-reads while it stays broken is not counted again.
+func (i *Index) markInvalidTask(name, reason string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if markInvalidEntry(i.invalidTasks, name, reason) {
+		i.taskWarnings++
+	}
+	i.generation++
+}
+
+// markInvalidGoal is markInvalidTask for goals.
+func (i *Index) markInvalidGoal(name, reason string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.invalidGoals == nil {
+		i.invalidGoals = map[string]string{}
+	}
+	if markInvalidEntry(i.invalidGoals, name, reason) {
+		i.goalWarnings++
+	}
+	i.generation++
+}
+
+// markInvalidEntry records name and its slug and reports whether the page was
+// new to the map, which is when the caller counts a warning.
+func markInvalidEntry(invalid map[string]string, name, reason string) bool {
+	_, present := invalid[name]
+	invalid[name] = reason
+	invalid[slugify(name)] = reason
+	return !present
 }
 
 // pageStatUnchanged reports whether the page file carries the size and
@@ -401,6 +512,7 @@ func (i *Index) removeChangedPage(page changedPage) {
 		i.ClearInvalidGoal(page.name)
 	case i.cfg.TopicsDir:
 		i.RemoveTopic(relPath)
+		i.ClearInvalidTopic(page.name)
 	default:
 		i.RemoveTask(relPath)
 		i.ClearInvalidTask(page.name)
