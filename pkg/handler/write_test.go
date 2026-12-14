@@ -357,6 +357,45 @@ var _ = Describe("Write endpoints", func() {
 			Expect(decode(recorder)["error"]).To(Equal("approval_required"))
 			Expect(writer.calls).To(BeEmpty())
 		})
+
+		// The reported symptom, pinned at the layer it was reported on: a board
+		// drag writes the phase, and a phase-less card must be sent to the approve
+		// endpoint rather than answered with an invalid transition.
+		It("sends a phase-less open task to the approve endpoint", func() {
+			seed("status: in_progress\n" +
+				"task_identifier: " + taskIdentifier + "\n")
+
+			recorder := call(
+				http.MethodPatch, "/api/v1/tasks/"+taskIdentifier+"/phase",
+				`{"phase":"planning"}`,
+			)
+
+			Expect(recorder.Code).To(Equal(http.StatusConflict))
+			body := decode(recorder)
+			Expect(body["error"]).To(Equal("approval_required"))
+			Expect(body["allowed"]).To(Equal([]any{"POST /api/v1/tasks/{id}/approve"}))
+			Expect(writer.calls).To(BeEmpty())
+		})
+
+		// A finished row is not in the inbox, so pointing it at the approve
+		// endpoint would name an endpoint that refuses it too.
+		DescribeTable("refuses a finished phase-less task as an invalid transition",
+			func(status string) {
+				seed("status: " + status + "\n" +
+					"task_identifier: " + taskIdentifier + "\n")
+
+				recorder := call(
+					http.MethodPatch, "/api/v1/tasks/"+taskIdentifier+"/phase",
+					`{"phase":"planning"}`,
+				)
+
+				Expect(recorder.Code).To(Equal(http.StatusConflict))
+				Expect(decode(recorder)["error"]).To(Equal("invalid_transition"))
+				Expect(writer.calls).To(BeEmpty())
+			},
+			Entry("completed", "completed"),
+			Entry("aborted", "aborted"),
+		)
 	})
 
 	It("publishes from the status and approve handlers too", func() {
@@ -550,6 +589,44 @@ var _ = Describe("Write endpoints", func() {
 			Expect(decode(recorder)["error"]).To(Equal("not_approvable"))
 			Expect(writer.calls).To(BeEmpty())
 		})
+
+		// The board renders a task with no phase key in its Todo column, so the
+		// operator's drag to Planning must approve it — not refuse it as
+		// "(none)" and leave the card stuck there.
+		It("approves an open task that has no phase key", func() {
+			seed("status: in_progress\nassignee: bborbe\n" +
+				"task_identifier: " + taskIdentifier + "\n")
+
+			recorder := call(
+				http.MethodPost, "/api/v1/tasks/"+taskIdentifier+"/approve",
+				`{"approved_by":"operator"}`,
+			)
+
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+			Expect(decode(recorder)["phase"]).To(Equal("planning"))
+			Expect(writer.calls).To(HaveLen(1))
+			Expect(writer.calls[0].content).To(ContainSubstring("phase: planning\n"))
+			Expect(writer.calls[0].content).To(ContainSubstring("status: in_progress\n"))
+			Expect(writer.calls[0].content).To(ContainSubstring("approved_by: operator\n"))
+		})
+
+		DescribeTable("refuses a finished task that has no phase key",
+			func(status string) {
+				seed("status: " + status + "\n" +
+					"task_identifier: " + taskIdentifier + "\n")
+
+				recorder := call(
+					http.MethodPost, "/api/v1/tasks/"+taskIdentifier+"/approve",
+					`{"approved_by":"operator"}`,
+				)
+
+				Expect(recorder.Code).To(Equal(http.StatusConflict))
+				Expect(decode(recorder)["error"]).To(Equal("not_approvable"))
+				Expect(writer.calls).To(BeEmpty())
+			},
+			Entry("completed", "completed"),
+			Entry("aborted", "aborted"),
+		)
 
 		It("refuses a task that already carries an approval record", func() {
 			seed("status: todo\nphase: todo\napproved_by: someone\n" +

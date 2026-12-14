@@ -7,6 +7,7 @@ package vaultapi
 import (
 	"context"
 	stderrors "errors"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -29,6 +30,10 @@ const IndexSnapshotFormat = 1
 // commit names more than this share of the vault's pages, a full build is
 // cheaper and is what runs. It also bounds how far a snapshot may lag.
 const MaxCatchUpRatio = 0.20
+
+// commitIDPattern matches a git object id. A snapshot's IndexedHead reaches the
+// git command line, and a value beginning with "-" would be parsed as an option.
+var commitIDPattern = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
 // ErrSnapshotRejected reports that a persisted index was not used. The wrapped
 // message names the reason; the caller answers every rejection with a full build.
@@ -203,6 +208,12 @@ func (i *Index) WarmStart(
 		return 0, err
 	}
 	base := snap.Header.IndexedHead
+	// The snapshot file is untrusted input to git: a value starting with "-" would
+	// be read as an option (git diff --output=<path> writes a file). Only a commit
+	// id reaches the command line.
+	if !commitIDPattern.MatchString(base) {
+		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "indexed head %q is not a commit id", base)
+	}
 	if _, err := gitOutput(ctx, i.cfg.VaultPath, "cat-file", "-e", base+"^{commit}"); err != nil {
 		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "commit %s is gone: %v", base, err)
 	}
@@ -226,11 +237,11 @@ func (i *Index) WarmStart(
 	}
 
 	i.installSnapshot(snap)
-	applied, _, err := i.RefreshChanged(ctx, store)
+	_, parsed, err := i.RefreshChanged(ctx, store)
 	if err != nil && !stderrors.Is(err, ErrPartialRefresh) {
-		return applied, errors.Wrapf(ctx, err, "catch-up from %s", base)
+		return parsed, errors.Wrapf(ctx, err, "catch-up from %s", base)
 	}
-	return applied, nil
+	return parsed, nil
 }
 
 // installSnapshot swaps the snapshot's rows in and rebuilds the derived maps. It
@@ -260,7 +271,6 @@ func (i *Index) installSnapshot(snap *IndexSnapshot) {
 	}
 
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	i.generation++
 	// A restored set counts as published: a later full build must diff against
 	// these rows and announce only what changed, exactly as after a cold build.
@@ -281,6 +291,13 @@ func (i *Index) installSnapshot(snap *IndexSnapshot) {
 	i.refreshStat = map[changedPage]PageFileState{}
 	i.indexedHead = snap.Header.IndexedHead
 	i.head = snap.Header.IndexedHead
+	// Read under the lock, set after releasing it — the same order Build uses, so a
+	// scrape never sees the new counts against the old index. Without this the gauge
+	// stays empty after a warm start and a quiet vault never corrects it.
+	counts := openTasksByState(body.Tasks)
+	i.mu.Unlock()
+
+	i.metrics.SetOpenTasks(counts)
 }
 
 // IsSnapshotRejected reports whether err is a snapshot rejection rather than a

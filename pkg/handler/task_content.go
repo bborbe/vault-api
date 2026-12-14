@@ -513,7 +513,21 @@ func fieldRefusal(
 var patchFields = unionFields(
 	typedTaskFields,
 	agentPipelineFields,
-	map[string]bool{"claude_session_started": true},
+	map[string]bool{
+		"claude_session_started": true,
+		// flag_set_by admits the flagged-tick provenance key. The shared
+		// bborbe/agent allowlist does not carry it, so a create from a
+		// recurring Schedule that stamps `flag: true` + `flag_set_by: operator`
+		// was refused whole with `400 unknown_field field=flag_set_by` and its
+		// row never materialized. Measured 2026-12-14 on
+		// agent-task-controller-personal-0: the morning-preparation create was
+		// declined by the other three controllers as cross-vault, the owning
+		// controller logged nothing (its failure line passes a 10 s rate
+		// sampler), and no `Morning Preparation - 2026-12-14` file appeared
+		// while every sibling Schedule's did. Same class as `created` (v0.34.1)
+		// and `claude_session_id` (v0.22.7).
+		"flag_set_by": true,
+	},
 )
 
 // patchFieldRefusal answers the request itself when a named field may not be
@@ -587,7 +601,9 @@ func patchTransitions(w http.ResponseWriter, request map[string]any, document do
 			writeRefusalError(w, rules.UnknownPhase(fmt.Sprint(raw)), document.item.Path)
 			return false
 		}
-		if err := rules.ValidatePhaseTransition(document.phase(), target); err != nil {
+		if err := rules.ValidateTaskPhaseTransition(
+			document.phase(), document.status(), target,
+		); err != nil {
 			writeRefusalError(w, err, document.item.Path)
 			return false
 		}

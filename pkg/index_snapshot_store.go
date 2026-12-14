@@ -147,6 +147,13 @@ func WarmOrBuild(
 	snapshots IndexSnapshotStore,
 	build string,
 ) error {
+	// No build identity means persistence is disabled for this binary, not that the
+	// snapshot is wrong: leave the file alone so the next stamped build still finds
+	// it. Deleting here would let one unstamped start (a -buildvcs=false image)
+	// destroy the state a properly built instance wrote.
+	if build == "" {
+		return index.Build(ctx, store)
+	}
 	start := time.Now()
 	snap, err := snapshots.Load(ctx, index, build)
 	if err == nil && snap != nil {

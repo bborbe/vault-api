@@ -275,5 +275,86 @@ var _ = Describe("Index snapshot", func() {
 			Expect(err).To(BeNil())
 			Expect(files).To(BeEmpty(), "an unchanged index is not rewritten")
 		})
+
+		It("leaves the snapshot alone when this binary has no build identity", func() {
+			snap := warmIndex()
+			snapshots := vaultapi.NewFileIndexSnapshotStore(snapshotDir, cfg.VaultName)
+			Expect(snapshots.Save(ctx, snap)).To(Succeed())
+
+			// An unstamped build must not be read as "the snapshot is wrong": it
+			// builds in full and keeps the file for the next stamped build.
+			index := newIndex()
+			Expect(vaultapi.WarmOrBuild(ctx, index, store, snapshots, "")).To(Succeed())
+			Expect(served(index)).To(Equal(freshBuild()))
+
+			files, err := filepath.Glob(filepath.Join(snapshotDir, "*.gob"))
+			Expect(err).To(BeNil())
+			Expect(files).To(HaveLen(1), "an unstamped build destroys nothing")
+		})
+	})
+
+	Context("a topic page that stops parsing", func() {
+		var (
+			topicVault string
+			topicStore storage.PageStorage
+			topicCfg   vaultapi.Config
+		)
+
+		BeforeEach(func() {
+			var err error
+			topicVault, err = os.MkdirTemp("", "vault-api-topic")
+			Expect(err).To(BeNil())
+			Expect(os.MkdirAll(filepath.Join(topicVault, "25 Tasks"), 0o700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(topicVault, "23 Topics"), 0o700)).To(Succeed())
+			writeFile(filepath.Join(topicVault, "25 Tasks"), "Task A", taskPage("next"))
+			writeFile(filepath.Join(topicVault, "23 Topics"), "Topic A", "---\ntitle: Topic A\n---\n\nBody\n")
+			initGitRepo(topicVault)
+			commitAll(topicVault, "seed")
+
+			storageConfig := storage.DefaultConfig()
+			storageConfig.TasksDir = "25 Tasks"
+			storageConfig.GoalsDir = "24 Goals"
+			storageConfig.TopicsDir = "23 Topics"
+			topicStore = storage.NewPageStorage(storageConfig)
+			topicCfg = vaultapi.Config{
+				VaultPath:  topicVault,
+				VaultName:  "topics",
+				TasksDir:   "25 Tasks",
+				GoalsDir:   "24 Goals",
+				TopicsDir:  "23 Topics",
+				StaleAfter: 0,
+			}
+		})
+
+		AfterEach(func() {
+			Expect(os.RemoveAll(topicVault)).To(Succeed())
+		})
+
+		It("drops the stale row instead of retrying it every tick", func() {
+			index := vaultapi.NewIndex(topicCfg, vaultapi.NewNoopMetrics())
+			Expect(index.Build(ctx, topicStore)).To(Succeed())
+			topics, _, _ := index.QueryTopics()
+			Expect(topics).To(HaveLen(1))
+
+			// Break the frontmatter in the working tree: the next refresh must drop the
+			// row, not keep serving the pre-break one and re-fail forever.
+			Expect(os.WriteFile(
+				filepath.Join(topicVault, "23 Topics", "Topic A.md"),
+				[]byte("---\ntitle: [broken\n---\n"),
+				0o600,
+			)).To(Succeed())
+
+			_, _, err := index.RefreshChanged(ctx, topicStore)
+			Expect(err).To(BeNil(), "a broken page is not a partial refresh")
+			topics, warnings, _ := index.QueryTopics()
+			Expect(topics).To(BeEmpty())
+			Expect(warnings).To(Equal(1))
+
+			// Idempotent: a second tick counts nothing new.
+			_, _, err = index.RefreshChanged(ctx, topicStore)
+			Expect(err).To(BeNil())
+			_, warnings, _ = index.QueryTopics()
+			Expect(warnings).To(Equal(1))
+		})
 	})
 })

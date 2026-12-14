@@ -769,7 +769,10 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	if a.IndexSnapshotDir != "" && build != "" {
 		runners = append(runners, a.persistIndexSnapshots(index, snapshots, attached, build))
 	}
-	return run.CancelOnFirstFinish(ctx, runners...)
+	// CancelOnFirstFinish returns on the FIRST runner to finish, so the process
+	// would exit underneath a shutdown save that is still writing. Waiting for every
+	// runner to return is what makes the final save land before the process ends.
+	return run.CancelOnFirstFinishWait(ctx, runners...)
 }
 
 // warmIndex publishes the primary index from its snapshot when one validates and

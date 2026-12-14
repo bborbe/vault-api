@@ -17,7 +17,6 @@ import (
 	"github.com/bborbe/errors"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/golang/glog"
-	"gopkg.in/yaml.v3"
 )
 
 // ErrNoIndexedHead reports that no build has published yet, so there is no base
@@ -343,7 +342,7 @@ func (i *Index) applyChangedPage(
 		// A file that reads but does not parse is not a transient failure: retrying
 		// it re-fails on every tick, keeps its stale pre-break row served, and holds
 		// the refresh partial forever. Treat it the way a full build does.
-		if i.applyUnparseablePage(page, path) {
+		if i.applyUnparseablePage(ctx, page, path) {
 			i.rememberPageStat(page, info)
 			return true
 		}
@@ -377,13 +376,16 @@ func (i *Index) applyChangedPage(
 //
 // It reports false — the transient case the caller retries — when the file
 // cannot be read, or when its frontmatter is well-formed, since then the read
-// failure was not about the content. Topics also report false: they carry no
-// invalid bookkeeping to record the page under.
-func (i *Index) applyUnparseablePage(page changedPage, path string) bool {
+// failure was not about the content.
+func (i *Index) applyUnparseablePage(
+	ctx context.Context,
+	page changedPage,
+	path string,
+) bool {
 	// #nosec G304 -- path is built from the configured vault path and a page
 	// name the git diff of that same vault returned.
 	content, err := os.ReadFile(path)
-	if err != nil || frontmatterParses(content) {
+	if err != nil || frontmatterParses(ctx, content) {
 		return false
 	}
 	relPath := filepath.Join(page.dir, page.name+".md")
@@ -392,7 +394,12 @@ func (i *Index) applyUnparseablePage(page changedPage, path string) bool {
 		i.RemoveGoal(relPath)
 		i.markInvalidGoal(page.name, "unparseable frontmatter")
 	case i.cfg.TopicsDir:
-		return false
+		// A topic has no invalid map to record the page under, so the warning is
+		// counted when the row leaves — which happens once, on the tick that finds it
+		// broken. Later ticks find no row and count nothing.
+		if _, removed := i.RemoveTopic(relPath); removed {
+			i.addTopicWarning()
+		}
 	default:
 		i.RemoveTask(relPath)
 		if item, ok := i.degradedTaskItem(page.name, i.cfg.VaultPath); ok {
@@ -404,21 +411,21 @@ func (i *Index) applyUnparseablePage(page changedPage, path string) bool {
 	return true
 }
 
-// frontmatterParses reports whether content opens with a fenced YAML block that
-// decodes into a mapping. It is the content half of a failed page read: a page
-// that fails this is broken on disk, while one that passes failed for another
-// reason and is worth retrying.
-func frontmatterParses(content []byte) bool {
-	text := strings.ReplaceAll(string(content), "\r\n", "\n")
-	if !strings.HasPrefix(text, "---\n") {
-		return false
-	}
-	block, _, found := strings.Cut(text[len("---\n"):], "\n---")
-	if !found {
-		return false
-	}
-	var fields map[string]interface{}
-	return yaml.Unmarshal([]byte(block), &fields) == nil
+// frontmatterParses reports whether the storage layer would parse content's
+// frontmatter. It calls that layer's own parser rather than re-deriving the rule,
+// because the two answers must agree exactly: a page this accepts but the library
+// rejects keeps the every-tick retry this change exists to end.
+func frontmatterParses(ctx context.Context, content []byte) bool {
+	_, err := storage.ParseFrontmatterMap(ctx, content)
+	return err == nil
+}
+
+// addTopicWarning counts one topic page the index could not read.
+func (i *Index) addTopicWarning() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.topicWarnings++
+	i.generation++
 }
 
 // markInvalidTask records a page as invalid under its name and slug, counting it

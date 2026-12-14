@@ -238,6 +238,16 @@ var _ = Describe("ValidateApprove", func() {
 		)).To(BeNil())
 	})
 
+	// ValidateApprove stays strict: the goal and topic routes share it, and a
+	// goal or topic with no phase is not in an inbox. The task route widens the
+	// phase first, through TaskApprovalPhase.
+	It("still refuses an absent phase when asked directly", func() {
+		err := rules.ValidateApprove("operator", domain.TaskPhase(""), false, approvalInstant)
+		var refusal *rules.RefusalError
+		Expect(errors.As(err, &refusal)).To(BeTrue())
+		Expect(refusal.Code).To(Equal(rules.CodeNotApprovable))
+	})
+
 	DescribeTable(
 		"refuses with its named code",
 		func(approvedBy string, phase domain.TaskPhase, hasRecord bool, at time.Time, code string) {
@@ -259,6 +269,135 @@ var _ = Describe("ValidateApprove", func() {
 		Entry("existing record", "operator", domain.TaskPhaseTodo, true, approvalInstant,
 			rules.CodeAlreadyApproved),
 	)
+})
+
+// A task with no phase key is an unapproved inbox task — the same reading
+// ValidateStatusTransition and the board's Todo column already give it — so
+// every transition out of it is judged exactly as one out of todo.
+var _ = Describe("ValidatePhaseTransition from an absent phase", func() {
+	It("asks for approval on the move to planning, as todo does", func() {
+		err := rules.ValidatePhaseTransition(domain.TaskPhase(""), domain.TaskPhasePlanning)
+		var refusal *rules.RefusalError
+		Expect(errors.As(err, &refusal)).To(BeTrue())
+		Expect(refusal.Code).To(Equal(rules.CodeApprovalRequired))
+		Expect(refusal.Allowed).To(Equal([]string{rules.ApproveEndpoint}))
+	})
+
+	DescribeTable(
+		"refuses every other target exactly as todo does",
+		func(to domain.TaskPhase) {
+			absent := rules.ValidatePhaseTransition(domain.TaskPhase(""), to)
+			todo := rules.ValidatePhaseTransition(domain.TaskPhaseTodo, to)
+			var absentRefusal, todoRefusal *rules.RefusalError
+			Expect(errors.As(absent, &absentRefusal)).To(BeTrue())
+			Expect(errors.As(todo, &todoRefusal)).To(BeTrue())
+			Expect(absentRefusal.Code).To(Equal(todoRefusal.Code))
+			Expect(absentRefusal.Allowed).To(Equal(todoRefusal.Allowed))
+		},
+		Entry("execution", domain.TaskPhaseExecution),
+		Entry("ai_review", domain.TaskPhaseAIReview),
+		Entry("human_review", domain.TaskPhaseHumanReview),
+		Entry("done", domain.TaskPhaseDone),
+	)
+})
+
+// A task with no phase key renders in the board's Todo column, so it is in the
+// approval inbox — unless it is already finished.
+var _ = Describe("TaskApprovalPhase", func() {
+	DescribeTable(
+		"reads the phase an approval is judged at",
+		func(phase domain.TaskPhase, status domain.TaskStatus, want domain.TaskPhase) {
+			Expect(rules.TaskApprovalPhase(phase, status)).To(Equal(want))
+		},
+		Entry(
+			"absent phase, next",
+			domain.TaskPhase(""),
+			domain.TaskStatusNext,
+			domain.TaskPhaseTodo,
+		),
+		Entry(
+			"absent phase, in_progress",
+			domain.TaskPhase(""),
+			domain.TaskStatusInProgress,
+			domain.TaskPhaseTodo,
+		),
+		Entry(
+			"absent phase, hold",
+			domain.TaskPhase(""),
+			domain.TaskStatusHold,
+			domain.TaskPhaseTodo,
+		),
+		Entry(
+			"absent phase, absent status",
+			domain.TaskPhase(""),
+			domain.TaskStatus(""),
+			domain.TaskPhaseTodo,
+		),
+		Entry(
+			"absent phase, completed stays absent",
+			domain.TaskPhase(""),
+			domain.TaskStatusCompleted,
+			domain.TaskPhase(""),
+		),
+		Entry(
+			"absent phase, aborted stays absent",
+			domain.TaskPhase(""),
+			domain.TaskStatusAborted,
+			domain.TaskPhase(""),
+		),
+		Entry(
+			"a set phase is untouched",
+			domain.TaskPhaseExecution,
+			domain.TaskStatusInProgress,
+			domain.TaskPhaseExecution,
+		),
+	)
+
+	It("lets ValidateApprove accept an open phase-less task", func() {
+		Expect(rules.ValidateApprove(
+			"operator",
+			rules.TaskApprovalPhase(domain.TaskPhase(""), domain.TaskStatusInProgress),
+			false,
+			approvalInstant,
+		)).To(BeNil())
+	})
+})
+
+// The status-aware form: a finished row with no phase is not in the inbox, so it
+// must not be pointed at an approve endpoint that refuses it in turn.
+var _ = Describe("ValidateTaskPhaseTransition", func() {
+	It("still asks for approval on an open phase-less task", func() {
+		err := rules.ValidateTaskPhaseTransition(
+			domain.TaskPhase(""), domain.TaskStatusInProgress, domain.TaskPhasePlanning,
+		)
+		var refusal *rules.RefusalError
+		Expect(errors.As(err, &refusal)).To(BeTrue())
+		Expect(refusal.Code).To(Equal(rules.CodeApprovalRequired))
+	})
+
+	DescribeTable(
+		"refuses a finished phase-less task as an invalid transition",
+		func(status domain.TaskStatus) {
+			err := rules.ValidateTaskPhaseTransition(
+				domain.TaskPhase(""), status, domain.TaskPhasePlanning,
+			)
+			var refusal *rules.RefusalError
+			Expect(errors.As(err, &refusal)).To(BeTrue())
+			Expect(refusal.Code).To(Equal(rules.CodeInvalidTransition))
+			// The refusal names the phase as stored, never a judged value: the
+			// operator must be able to see the file has no phase at all.
+			Expect(refusal.From).To(Equal(""))
+		},
+		Entry("completed", domain.TaskStatusCompleted),
+		Entry("aborted", domain.TaskStatusAborted),
+	)
+
+	It("reports a set phase as stored, not normalized", func() {
+		err := rules.ValidatePhaseTransition(domain.TaskPhaseExecution, domain.TaskPhaseTodo)
+		var refusal *rules.RefusalError
+		Expect(errors.As(err, &refusal)).To(BeTrue())
+		Expect(refusal.From).To(Equal("execution"))
+	})
 })
 
 var _ = Describe("RefuseApprovalRecordWrite", func() {
