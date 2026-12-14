@@ -153,9 +153,35 @@ func TaskApprovalPhase(phase domain.TaskPhase, status domain.TaskStatus) domain.
 // ValidatePhaseTransition reports whether moving a task from one phase to
 // another is legal. An absent from-phase is judged as todo, so its only way out
 // is the approve endpoint. The returned error is always a *RefusalError.
+//
+// The refusal quotes the phase as it is stored, never the judged value: a task
+// whose phase key is a typo must still be reported with the typo, or the
+// operator loses the only signal that the stored value is invalid.
 func ValidatePhaseTransition(from, to domain.TaskPhase) error {
-	from = inboxPhase(from)
-	if from == domain.TaskPhaseTodo && to == domain.TaskPhasePlanning {
+	return validatePhaseTransition(from, to, inboxPhase(from))
+}
+
+// ValidateTaskPhaseTransition is ValidatePhaseTransition for a task whose status
+// is known. A terminal task with no phase is not in the approval inbox — the
+// approve endpoint refuses it — so its move is refused as an invalid transition
+// rather than pointed at an endpoint that would refuse it in turn.
+func ValidateTaskPhaseTransition(
+	from domain.TaskPhase,
+	status domain.TaskStatus,
+	to domain.TaskPhase,
+) error {
+	judged := inboxPhase(from)
+	if from == "" &&
+		(status == domain.TaskStatusCompleted || status == domain.TaskStatusAborted) {
+		judged = ""
+	}
+	return validatePhaseTransition(from, to, judged)
+}
+
+// validatePhaseTransition is the shared body: from is the phase as stored, judged
+// is the phase the graph is evaluated against.
+func validatePhaseTransition(from, to, judged domain.TaskPhase) error {
+	if judged == domain.TaskPhaseTodo && to == domain.TaskPhasePlanning {
 		return &RefusalError{
 			Code: CodeApprovalRequired,
 			Detail: fmt.Sprintf(
@@ -169,7 +195,7 @@ func ValidatePhaseTransition(from, to domain.TaskPhase) error {
 			Allowed: []string{ApproveEndpoint},
 		}
 	}
-	allowed := phaseEdges[from]
+	allowed := phaseEdges[judged]
 	if containsPhase(allowed, to) {
 		return nil
 	}

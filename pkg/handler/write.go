@@ -161,8 +161,9 @@ func handlePatchPhase(deps writeDeps) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		current := document.phase()
-		if err := rules.ValidatePhaseTransition(current, target); err != nil {
+		if err := rules.ValidateTaskPhaseTransition(
+			document.phase(), document.status(), target,
+		); err != nil {
 			writeRefusalError(w, err, document.item.Path)
 			return
 		}

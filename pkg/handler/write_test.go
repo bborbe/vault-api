@@ -357,6 +357,45 @@ var _ = Describe("Write endpoints", func() {
 			Expect(decode(recorder)["error"]).To(Equal("approval_required"))
 			Expect(writer.calls).To(BeEmpty())
 		})
+
+		// The reported symptom, pinned at the layer it was reported on: a board
+		// drag writes the phase, and a phase-less card must be sent to the approve
+		// endpoint rather than answered with an invalid transition.
+		It("sends a phase-less open task to the approve endpoint", func() {
+			seed("status: in_progress\n" +
+				"task_identifier: " + taskIdentifier + "\n")
+
+			recorder := call(
+				http.MethodPatch, "/api/v1/tasks/"+taskIdentifier+"/phase",
+				`{"phase":"planning"}`,
+			)
+
+			Expect(recorder.Code).To(Equal(http.StatusConflict))
+			body := decode(recorder)
+			Expect(body["error"]).To(Equal("approval_required"))
+			Expect(body["allowed"]).To(Equal([]any{"POST /api/v1/tasks/{id}/approve"}))
+			Expect(writer.calls).To(BeEmpty())
+		})
+
+		// A finished row is not in the inbox, so pointing it at the approve
+		// endpoint would name an endpoint that refuses it too.
+		DescribeTable("refuses a finished phase-less task as an invalid transition",
+			func(status string) {
+				seed("status: " + status + "\n" +
+					"task_identifier: " + taskIdentifier + "\n")
+
+				recorder := call(
+					http.MethodPatch, "/api/v1/tasks/"+taskIdentifier+"/phase",
+					`{"phase":"planning"}`,
+				)
+
+				Expect(recorder.Code).To(Equal(http.StatusConflict))
+				Expect(decode(recorder)["error"]).To(Equal("invalid_transition"))
+				Expect(writer.calls).To(BeEmpty())
+			},
+			Entry("completed", "completed"),
+			Entry("aborted", "aborted"),
+		)
 	})
 
 	It("publishes from the status and approve handlers too", func() {

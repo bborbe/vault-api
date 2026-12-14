@@ -363,6 +363,43 @@ var _ = Describe("TaskApprovalPhase", func() {
 	})
 })
 
+// The status-aware form: a finished row with no phase is not in the inbox, so it
+// must not be pointed at an approve endpoint that refuses it in turn.
+var _ = Describe("ValidateTaskPhaseTransition", func() {
+	It("still asks for approval on an open phase-less task", func() {
+		err := rules.ValidateTaskPhaseTransition(
+			domain.TaskPhase(""), domain.TaskStatusInProgress, domain.TaskPhasePlanning,
+		)
+		var refusal *rules.RefusalError
+		Expect(errors.As(err, &refusal)).To(BeTrue())
+		Expect(refusal.Code).To(Equal(rules.CodeApprovalRequired))
+	})
+
+	DescribeTable(
+		"refuses a finished phase-less task as an invalid transition",
+		func(status domain.TaskStatus) {
+			err := rules.ValidateTaskPhaseTransition(
+				domain.TaskPhase(""), status, domain.TaskPhasePlanning,
+			)
+			var refusal *rules.RefusalError
+			Expect(errors.As(err, &refusal)).To(BeTrue())
+			Expect(refusal.Code).To(Equal(rules.CodeInvalidTransition))
+			// The refusal names the phase as stored, never a judged value: the
+			// operator must be able to see the file has no phase at all.
+			Expect(refusal.From).To(Equal(""))
+		},
+		Entry("completed", domain.TaskStatusCompleted),
+		Entry("aborted", domain.TaskStatusAborted),
+	)
+
+	It("reports a set phase as stored, not normalized", func() {
+		err := rules.ValidatePhaseTransition(domain.TaskPhaseExecution, domain.TaskPhaseTodo)
+		var refusal *rules.RefusalError
+		Expect(errors.As(err, &refusal)).To(BeTrue())
+		Expect(refusal.From).To(Equal("execution"))
+	})
+})
+
 var _ = Describe("RefuseApprovalRecordWrite", func() {
 	It("names the approve endpoint as the only writer of the record", func() {
 		var refusal *rules.RefusalError
