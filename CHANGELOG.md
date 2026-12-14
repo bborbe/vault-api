@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## v0.37.4
+
+- fix: **the task create/PATCH allowlist admits `flag_set_by`.** The shared `github.com/bborbe/agent` task-frontmatter allowlist does not carry `flag_set_by`, and `fieldRefusal` refuses the whole request on the first unknown key. A recurring Schedule that stamps operator provenance — the flagged-tick pattern, `flag: true` + `flag_set_by: operator` — therefore answered `400 unknown_field field=flag_set_by` on every create and the day's row never materialized. Measured 2026-12-14 on `agent-task-controller-personal-0`: the `morning-preparation` create was declined by the other three controllers as cross-vault, the owning controller logged nothing (its failure line passes a 10 s rate sampler), and no `Morning Preparation - 2026-12-14` file appeared while every sibling Schedule's did. Same class as `claude_session_id` (v0.22.7) and `created` (v0.34.1). Backport onto the v0.37 line. Tests: `task_content_test.go` (the agent-pipeline allowlist now includes `flag_set_by`). Task: 5564f784-6fb6-447d-a9f2-446c2acff5bf
+
 ## v0.37.3
 
 - fix: **the task PATCH route reads its body under the task-body cap, not the 64 KiB write cap.** `PATCH /api/v1/tasks/{id}` accepts a whole document under `body`, but was decoded with `maxWriteBodyBytes`, so a result publish larger than 64 KiB was refused `400 invalid_body: http: request body too large` — the task never gained its `## Result`, stayed non-terminal, and was re-dispatched until its trigger cap parked it. The route now shares `maxTaskBodyBytes` with the create and content routes. Backport of `99a196fe` (PR #120). Tests: `task_content_test.go` (200 KiB accepted, 5 MiB refused). Task: 5760f2af-a1c8-4146-b40f-f0b0241e88b9

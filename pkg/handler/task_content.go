@@ -447,11 +447,29 @@ func fieldRefusal(
 	return ""
 }
 
+// flagSetByField admits `flag_set_by` on create and PATCH. The shared
+// task-frontmatter allowlist in github.com/bborbe/agent does not carry it, so a
+// create from a recurring Schedule that stamps operator provenance — the
+// flagged-tick pattern, `flag: true` + `flag_set_by: operator` — is refused whole
+// with `400 unknown_field field=flag_set_by` and the day's row never
+// materializes. Measured 2026-12-14 on agent-task-controller-personal-0: the
+// morning-preparation create was declined by the other three controllers as
+// cross-vault, the owning controller logged nothing (its failure line passes a
+// 10 s rate sampler), and no `Morning Preparation - 2026-12-14` file appeared
+// while every sibling Schedule's did.
+//
+// This is the same class as claude_session_id (v0.22.7) and `created` (v0.34.1):
+// one key absent from a closed allowlist refuses the whole request. It lives
+// here rather than in the agent library because the API is the only consumer
+// that refuses the create — the controller's PATCH writer sends only changed
+// keys, so it never re-sends an unchanged flag_set_by.
+var flagSetByField = map[string]bool{"flag_set_by": true}
+
 // patchFields is the frontmatter a PATCH may name: the typed surface plus the
 // keys the agent pipeline owns, unioned once at init. The call site below is
 // handed this flat map, not the two sets — the typed/pipeline distinction lives
 // at the two declarations above, not at the refusal.
-var patchFields = unionFields(typedTaskFields, agentPipelineFields)
+var patchFields = unionFields(typedTaskFields, agentPipelineFields, flagSetByField)
 
 // patchFieldRefusal answers the request itself when a named field may not be
 // written through PATCH, and returns "" when every field is allowed.
