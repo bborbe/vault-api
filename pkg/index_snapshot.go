@@ -1,0 +1,326 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package vaultapi
+
+import (
+	"context"
+	stderrors "errors"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/bborbe/errors"
+	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/golang/glog"
+)
+
+// IndexSnapshotFormat versions the on-disk layout of a persisted index. Bump it
+// whenever IndexSnapshotHeader or IndexSnapshotBody changes shape; a snapshot
+// written under another format is discarded, never decoded best-effort.
+//
+// The build identity already invalidates every snapshot a different binary
+// wrote, so this constant is the second key, for the case the identity cannot
+// see: two builds of the same commit that disagree on the layout (a dirty tree).
+const IndexSnapshotFormat = 1
+
+// MaxCatchUpRatio bounds a warm start: when the changed set since the snapshot's
+// commit names more than this share of the vault's pages, a full build is
+// cheaper and is what runs. It also bounds how far a snapshot may lag.
+const MaxCatchUpRatio = 0.20
+
+// ErrSnapshotRejected reports that a persisted index was not used. The wrapped
+// message names the reason; the caller answers every rejection with a full build.
+var ErrSnapshotRejected = stderrors.New("index snapshot rejected")
+
+// IndexSnapshotHeader is decoded before the body, so a snapshot from another
+// build or another vault is rejected without paying for its rows.
+type IndexSnapshotHeader struct {
+	Format int
+	// Build is the BuildIdentity of the binary that wrote the snapshot. A new
+	// build always starts from scratch: the row types may have changed shape.
+	Build     string
+	VaultName string
+	VaultPath string
+	TasksDir  string
+	GoalsDir  string
+	TopicsDir string
+	// IndexedHead is the commit the rows correspond to — the base the changed-set
+	// refresh diffs from on a warm start.
+	IndexedHead string
+	SavedAt     time.Time
+}
+
+// IndexSnapshotPage is one page a refresh last applied from the working tree.
+type IndexSnapshotPage struct {
+	Dir  string
+	Name string
+}
+
+// IndexSnapshotBody is everything a build publishes, minus what is derived from
+// it: the id maps and the filter sets are rebuilt from the rows on restore.
+type IndexSnapshotBody struct {
+	Tasks         []TaskItem
+	Goals         []GoalItem
+	Topics        []TopicItem
+	InvalidTasks  map[string]string
+	InvalidGoals  map[string]string
+	TaskWarnings  int
+	GoalWarnings  int
+	TopicWarnings int
+	// RefreshSeen carries the pages the last refresh applied from the working
+	// tree. Without it a page that was dirty when the snapshot was written and was
+	// reverted before the restart would be named by no diff and keep its dirty row.
+	RefreshSeen []IndexSnapshotPage
+}
+
+// IndexSnapshot is one persisted index.
+type IndexSnapshot struct {
+	Header IndexSnapshotHeader
+	Body   IndexSnapshotBody
+}
+
+// IndexSnapshotKey identifies a published index state: a save is skipped while it is
+// unchanged, so a quiet vault costs no writes.
+type IndexSnapshotKey struct {
+	generation  uint64
+	indexedHead string
+}
+
+// ExportSnapshot copies the published index into a snapshot stamped with build.
+// It reports false when there is nothing worth persisting: no build has
+// published, or the index has no commit to diff from (a vault without git),
+// which a warm start could not catch up from.
+func (i *Index) ExportSnapshot(
+	build string,
+	now time.Time,
+) (*IndexSnapshot, IndexSnapshotKey, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if !i.built || i.indexedHead == "" || build == "" {
+		return nil, IndexSnapshotKey{}, false
+	}
+	seen := make([]IndexSnapshotPage, 0, len(i.refreshSeen))
+	for page := range i.refreshSeen {
+		seen = append(seen, IndexSnapshotPage{Dir: page.dir, Name: page.name})
+	}
+	sort.Slice(seen, func(a, b int) bool {
+		if seen[a].Dir != seen[b].Dir {
+			return seen[a].Dir < seen[b].Dir
+		}
+		return seen[a].Name < seen[b].Name
+	})
+	snap := &IndexSnapshot{
+		Header: IndexSnapshotHeader{
+			Format:      IndexSnapshotFormat,
+			Build:       build,
+			VaultName:   i.cfg.VaultName,
+			VaultPath:   i.cfg.VaultPath,
+			TasksDir:    i.cfg.TasksDir,
+			GoalsDir:    i.cfg.GoalsDir,
+			TopicsDir:   i.cfg.TopicsDir,
+			IndexedHead: i.indexedHead,
+			SavedAt:     now,
+		},
+		Body: IndexSnapshotBody{
+			Tasks:         append([]TaskItem(nil), i.tasks...),
+			Goals:         append([]GoalItem(nil), i.goals...),
+			Topics:        append([]TopicItem(nil), i.topics...),
+			InvalidTasks:  copyStringMap(i.invalidTasks),
+			InvalidGoals:  copyStringMap(i.invalidGoals),
+			TaskWarnings:  i.taskWarnings,
+			GoalWarnings:  i.goalWarnings,
+			TopicWarnings: i.topicWarnings,
+			RefreshSeen:   seen,
+		},
+	}
+	return snap, IndexSnapshotKey{generation: i.generation, indexedHead: i.indexedHead}, true
+}
+
+// SnapshotKey reports the published state's key without copying it, so a saver
+// can tell whether anything moved since its last write.
+func (i *Index) SnapshotKey() IndexSnapshotKey {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return IndexSnapshotKey{generation: i.generation, indexedHead: i.indexedHead}
+}
+
+// ValidateSnapshotHeader checks that a header was written by this build, in this
+// format, for this vault's configuration. Every failure wraps ErrSnapshotRejected
+// and names the field that differs.
+func (i *Index) ValidateSnapshotHeader(
+	ctx context.Context,
+	header IndexSnapshotHeader,
+	build string,
+) error {
+	reject := func(format string, args ...interface{}) error {
+		return errors.Wrapf(ctx, ErrSnapshotRejected, format, args...)
+	}
+	switch {
+	case build == "":
+		return reject("this binary has no build identity")
+	case header.Format != IndexSnapshotFormat:
+		return reject("format %d, want %d", header.Format, IndexSnapshotFormat)
+	case header.Build != build:
+		return reject("build identity %q, want %q", header.Build, build)
+	case header.VaultName != i.cfg.VaultName,
+		header.VaultPath != i.cfg.VaultPath,
+		header.TasksDir != i.cfg.TasksDir,
+		header.GoalsDir != i.cfg.GoalsDir,
+		header.TopicsDir != i.cfg.TopicsDir:
+		return reject(
+			"config identity %s|%s|%s|%s|%s, want %s|%s|%s|%s|%s",
+			header.VaultName, header.VaultPath, header.TasksDir, header.GoalsDir, header.TopicsDir,
+			i.cfg.VaultName, i.cfg.VaultPath, i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir,
+		)
+	case header.IndexedHead == "":
+		return reject("no indexed head")
+	}
+	return nil
+}
+
+// WarmStart serves the index from a snapshot instead of a full build: it
+// validates the snapshot, checks its commit still exists and that the change set
+// since it is within MaxCatchUpRatio, installs the rows, then applies only the
+// changed pages through RefreshChanged. It returns the number of pages the
+// catch-up applied.
+//
+// Any failure before the rows are installed leaves the index untouched. A failure
+// of the catch-up itself (other than a partial refresh, which the refresh loop
+// retries) is returned so the caller full-builds over the installed rows. Every
+// error means "run a full build"; the snapshot is never served unvalidated.
+func (i *Index) WarmStart(
+	ctx context.Context,
+	store storage.PageStorage,
+	snap *IndexSnapshot,
+	build string,
+) (int, error) {
+	if snap == nil {
+		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "no snapshot")
+	}
+	if err := i.ValidateSnapshotHeader(ctx, snap.Header, build); err != nil {
+		return 0, err
+	}
+	base := snap.Header.IndexedHead
+	if _, err := gitOutput(ctx, i.cfg.VaultPath, "cat-file", "-e", base+"^{commit}"); err != nil {
+		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "commit %s is gone: %v", base, err)
+	}
+	changed, err := ChangedSet(
+		ctx,
+		i.cfg.VaultPath,
+		base,
+		[]string{i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir},
+	)
+	if err != nil {
+		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "change set since %s: %v", base, err)
+	}
+	total := len(snap.Body.Tasks) + len(snap.Body.Goals) + len(snap.Body.Topics)
+	if total == 0 || float64(len(changed)) > MaxCatchUpRatio*float64(total) {
+		return 0, errors.Wrapf(
+			ctx,
+			ErrSnapshotRejected,
+			"%d changed page(s) since %s exceed %.0f%% of %d",
+			len(changed), base, MaxCatchUpRatio*100, total,
+		)
+	}
+
+	i.installSnapshot(snap)
+	applied, _, err := i.RefreshChanged(ctx, store)
+	if err != nil && !stderrors.Is(err, ErrPartialRefresh) {
+		return applied, errors.Wrapf(ctx, err, "catch-up from %s", base)
+	}
+	return applied, nil
+}
+
+// installSnapshot swaps the snapshot's rows in and rebuilds the derived maps. It
+// does not mark the index built: only the catch-up that follows makes the rows
+// current, and markRefreshed is what records that.
+func (i *Index) installSnapshot(snap *IndexSnapshot) {
+	i.buildMu.Lock()
+	defer i.buildMu.Unlock()
+
+	body := snap.Body
+	taskByID := make(map[string]int, len(body.Tasks)*3)
+	sets := newTaskSets()
+	for idx, item := range body.Tasks {
+		registerTask(taskByID, sets, item, idx)
+	}
+	goalByID := make(map[string]int, len(body.Goals)*3)
+	for idx, item := range body.Goals {
+		registerGoalKeys(goalByID, item, idx)
+	}
+	topicByID := make(map[string]int, len(body.Topics)*3)
+	for idx, item := range body.Topics {
+		registerTopicKeys(topicByID, item, idx)
+	}
+	seen := make(map[changedPage]struct{}, len(body.RefreshSeen))
+	for _, page := range body.RefreshSeen {
+		seen[changedPage{dir: page.Dir, name: page.Name}] = struct{}{}
+	}
+
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.generation++
+	// A restored set counts as published: a later full build must diff against
+	// these rows and announce only what changed, exactly as after a cold build.
+	i.publishes++
+	i.tasks = body.Tasks
+	i.taskByID = taskByID
+	i.taskSets = sets
+	i.invalidTasks = nonNilStringMap(body.InvalidTasks)
+	i.taskWarnings = body.TaskWarnings
+	i.goals = body.Goals
+	i.goalByID = goalByID
+	i.invalidGoals = nonNilStringMap(body.InvalidGoals)
+	i.goalWarnings = body.GoalWarnings
+	i.topics = body.Topics
+	i.topicByID = topicByID
+	i.topicWarnings = body.TopicWarnings
+	i.refreshSeen = seen
+	i.refreshStat = map[changedPage]PageFileState{}
+	i.indexedHead = snap.Header.IndexedHead
+	i.head = snap.Header.IndexedHead
+}
+
+// IsSnapshotRejected reports whether err is a snapshot rejection rather than a
+// failure of the catch-up itself; both lead to a full build, the log differs.
+func IsSnapshotRejected(err error) bool {
+	return stderrors.Is(err, ErrSnapshotRejected)
+}
+
+func copyStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func nonNilStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return map[string]string{}
+	}
+	return in
+}
+
+// snapshotFileName maps a vault name onto a file name that cannot escape the
+// snapshot directory.
+func snapshotFileName(vaultName string) string {
+	var b strings.Builder
+	for _, r := range vaultName {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return "index-" + b.String() + ".gob"
+}
+
+// logSnapshotDiscard is the one line an operator greps for when a restart was
+// cold: it names the vault and the reason.
+func logSnapshotDiscard(vaultName string, err error) {
+	glog.Warningf("index snapshot discarded for %s, full build: %v", vaultName, err)
+}

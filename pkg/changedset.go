@@ -17,6 +17,7 @@ import (
 	"github.com/bborbe/errors"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/golang/glog"
+	"gopkg.in/yaml.v3"
 )
 
 // ErrNoIndexedHead reports that no build has published yet, so there is no base
@@ -339,6 +340,13 @@ func (i *Index) applyChangedPage(
 	}
 	read, err := store.ReadPage(ctx, i.cfg.VaultPath, page.dir, page.name)
 	if err != nil {
+		// A file that reads but does not parse is not a transient failure: retrying
+		// it re-fails on every tick, keeps its stale pre-break row served, and holds
+		// the refresh partial forever. Treat it the way a full build does.
+		if i.applyUnparseablePage(page, path) {
+			i.rememberPageStat(page, info)
+			return true
+		}
 		glog.Warningf(
 			"refresh: reading %q failed, leaving its row for the next tick: %v",
 			path,
@@ -359,6 +367,92 @@ func (i *Index) applyChangedPage(
 	}
 	i.rememberPageStat(page, info)
 	return true
+}
+
+// applyUnparseablePage handles a page whose bytes are readable but whose
+// frontmatter the page storage rejected, and reports whether it did. It mirrors
+// the full build, so an incremental refresh and a rebuild describe the page
+// identically: the stale row goes, a task whose status line is still legible is
+// served degraded, and anything else is recorded as invalid and counted once.
+//
+// It reports false — the transient case the caller retries — when the file
+// cannot be read, or when its frontmatter is well-formed, since then the read
+// failure was not about the content. Topics also report false: they carry no
+// invalid bookkeeping to record the page under.
+func (i *Index) applyUnparseablePage(page changedPage, path string) bool {
+	// #nosec G304 -- path is built from the configured vault path and a page
+	// name the git diff of that same vault returned.
+	content, err := os.ReadFile(path)
+	if err != nil || frontmatterParses(content) {
+		return false
+	}
+	relPath := filepath.Join(page.dir, page.name+".md")
+	switch page.dir {
+	case i.cfg.GoalsDir:
+		i.RemoveGoal(relPath)
+		i.markInvalidGoal(page.name, "unparseable frontmatter")
+	case i.cfg.TopicsDir:
+		return false
+	default:
+		i.RemoveTask(relPath)
+		if item, ok := i.degradedTaskItem(page.name, i.cfg.VaultPath); ok {
+			i.upsertTaskItem(item)
+			return true
+		}
+		i.markInvalidTask(page.name, "unparseable frontmatter")
+	}
+	return true
+}
+
+// frontmatterParses reports whether content opens with a fenced YAML block that
+// decodes into a mapping. It is the content half of a failed page read: a page
+// that fails this is broken on disk, while one that passes failed for another
+// reason and is worth retrying.
+func frontmatterParses(content []byte) bool {
+	text := strings.ReplaceAll(string(content), "\r\n", "\n")
+	if !strings.HasPrefix(text, "---\n") {
+		return false
+	}
+	block, _, found := strings.Cut(text[len("---\n"):], "\n---")
+	if !found {
+		return false
+	}
+	var fields map[string]interface{}
+	return yaml.Unmarshal([]byte(block), &fields) == nil
+}
+
+// markInvalidTask records a page as invalid under its name and slug, counting it
+// once — the same bookkeeping buildTasks writes — and is idempotent, so a page
+// the refresh re-reads while it stays broken is not counted again.
+func (i *Index) markInvalidTask(name, reason string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if markInvalidEntry(i.invalidTasks, name, reason) {
+		i.taskWarnings++
+	}
+	i.generation++
+}
+
+// markInvalidGoal is markInvalidTask for goals.
+func (i *Index) markInvalidGoal(name, reason string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.invalidGoals == nil {
+		i.invalidGoals = map[string]string{}
+	}
+	if markInvalidEntry(i.invalidGoals, name, reason) {
+		i.goalWarnings++
+	}
+	i.generation++
+}
+
+// markInvalidEntry records name and its slug and reports whether the page was
+// new to the map, which is when the caller counts a warning.
+func markInvalidEntry(invalid map[string]string, name, reason string) bool {
+	_, present := invalid[name]
+	invalid[name] = reason
+	invalid[slugify(name)] = reason
+	return !present
 }
 
 // pageStatUnchanged reports whether the page file carries the size and

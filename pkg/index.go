@@ -941,6 +941,13 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 		i.RemoveTask(relPath(i.cfg.VaultPath, page.FilePath))
 		return
 	}
+	i.upsertTaskItem(item)
+}
+
+// upsertTaskItem swaps one task row into the index by path, clears any invalid
+// entry the page carried, and announces the row. It is the shared tail of
+// UpsertTask and of the degraded row a refresh serves for an unparseable page.
+func (i *Index) upsertTaskItem(item TaskItem) {
 	i.mu.Lock()
 	// A FRESH slice, never an in-place write. Build hands its slice to
 	// openTasksByState after releasing the lock, so mutating an element of the
