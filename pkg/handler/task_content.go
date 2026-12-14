@@ -123,7 +123,7 @@ func (d document) view() TaskDocument {
 		ID:          d.item.ID,
 		Title:       d.item.Title,
 		Frontmatter: d.frontmatter,
-		Body:        taskBody(string(d.raw)),
+		Body:        pageBody(string(d.raw)),
 	}
 }
 
