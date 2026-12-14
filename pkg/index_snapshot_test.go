@@ -306,11 +306,17 @@ var _ = Describe("Index snapshot", func() {
 			Expect(err).To(BeNil())
 			Expect(os.MkdirAll(filepath.Join(topicVault, "25 Tasks"), 0o700)).To(Succeed())
 			Expect(os.MkdirAll(filepath.Join(topicVault, "23 Topics"), 0o700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(topicVault, "24 Goals"), 0o700)).To(Succeed())
 			writeFile(filepath.Join(topicVault, "25 Tasks"), "Task A", taskPage("next"))
 			writeFile(
 				filepath.Join(topicVault, "23 Topics"),
 				"Topic A",
 				"---\ntitle: Topic A\n---\n\nBody\n",
+			)
+			writeFile(
+				filepath.Join(topicVault, "24 Goals"),
+				"Goal A",
+				"---\ntitle: Goal A\n---\n\nBody\n",
 			)
 			initGitRepo(topicVault)
 			commitAll(topicVault, "seed")
@@ -359,6 +365,48 @@ var _ = Describe("Index snapshot", func() {
 			Expect(err).To(BeNil())
 			_, warnings, _ = index.QueryTopics()
 			Expect(warnings).To(Equal(1))
+
+			// Repaired: the row comes back and the warning goes with it, which a bare
+			// counter could never do.
+			Expect(os.WriteFile(
+				filepath.Join(topicVault, "23 Topics", "Topic A.md"),
+				[]byte("---\ntitle: Topic A\n---\n\nBody\n"),
+				0o600,
+			)).To(Succeed())
+			_, _, err = index.RefreshChanged(ctx, topicStore)
+			Expect(err).To(BeNil())
+			topics, warnings, _ = index.QueryTopics()
+			Expect(topics).To(HaveLen(1))
+			Expect(warnings).To(Equal(0))
+		})
+
+		It("drops a goal row whose frontmatter stops parsing, and clears it on repair", func() {
+			index := vaultapi.NewIndex(topicCfg, vaultapi.NewNoopMetrics())
+			Expect(index.Build(ctx, topicStore)).To(Succeed())
+			goals, warnings, _ := index.QueryGoals()
+			Expect(goals).To(HaveLen(1))
+			Expect(warnings).To(Equal(0))
+
+			goalPath := filepath.Join(topicVault, "24 Goals", "Goal A.md")
+			Expect(
+				os.WriteFile(goalPath, []byte("---\ntitle: [broken\n---\n"), 0o600),
+			).To(Succeed())
+			_, _, err := index.RefreshChanged(ctx, topicStore)
+			Expect(err).To(BeNil())
+			goals, warnings, _ = index.QueryGoals()
+			Expect(goals).To(BeEmpty())
+			Expect(warnings).To(Equal(1))
+
+			Expect(os.WriteFile(
+				goalPath,
+				[]byte("---\ntitle: Goal A\n---\n\nBody\n"),
+				0o600,
+			)).To(Succeed())
+			_, _, err = index.RefreshChanged(ctx, topicStore)
+			Expect(err).To(BeNil())
+			goals, warnings, _ = index.QueryGoals()
+			Expect(goals).To(HaveLen(1))
+			Expect(warnings).To(Equal(0))
 		})
 	})
 })

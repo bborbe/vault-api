@@ -71,6 +71,7 @@ type IndexSnapshotBody struct {
 	Topics        []TopicItem
 	InvalidTasks  map[string]string
 	InvalidGoals  map[string]string
+	InvalidTopics map[string]string
 	TaskWarnings  int
 	GoalWarnings  int
 	TopicWarnings int
@@ -134,6 +135,7 @@ func (i *Index) ExportSnapshot(
 			Topics:        append([]TopicItem(nil), i.topics...),
 			InvalidTasks:  copyStringMap(i.invalidTasks),
 			InvalidGoals:  copyStringMap(i.invalidGoals),
+			InvalidTopics: copyStringMap(i.invalidTopics),
 			TaskWarnings:  i.taskWarnings,
 			GoalWarnings:  i.goalWarnings,
 			TopicWarnings: i.topicWarnings,
@@ -286,6 +288,7 @@ func (i *Index) installSnapshot(snap *IndexSnapshot) {
 	i.goalWarnings = body.GoalWarnings
 	i.topics = body.Topics
 	i.topicByID = topicByID
+	i.invalidTopics = nonNilStringMap(body.InvalidTopics)
 	i.topicWarnings = body.TopicWarnings
 	i.refreshSeen = seen
 	i.refreshStat = map[changedPage]PageFileState{}

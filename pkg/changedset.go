@@ -394,12 +394,11 @@ func (i *Index) applyUnparseablePage(
 		i.RemoveGoal(relPath)
 		i.markInvalidGoal(page.name, "unparseable frontmatter")
 	case i.cfg.TopicsDir:
-		// A topic has no invalid map to record the page under, so the warning is
-		// counted when the row leaves — which happens once, on the tick that finds it
-		// broken. Later ticks find no row and count nothing.
-		if _, removed := i.RemoveTopic(relPath); removed {
-			i.addTopicWarning()
-		}
+		// The stale row goes and the page is recorded invalid, counted once. The
+		// invalid map is what lets a later repair clear both, and what a snapshot
+		// carries so a warm start reports the same warning count.
+		i.RemoveTopic(relPath)
+		i.markInvalidTopic(page.name, "unparseable frontmatter")
 	default:
 		i.RemoveTask(relPath)
 		if item, ok := i.degradedTaskItem(page.name, i.cfg.VaultPath); ok {
@@ -416,15 +415,26 @@ func (i *Index) applyUnparseablePage(
 // because the two answers must agree exactly: a page this accepts but the library
 // rejects keeps the every-tick retry this change exists to end.
 func frontmatterParses(ctx context.Context, content []byte) bool {
+	// A cancelled context is not a verdict about the page: report "parses" so the
+	// caller leaves the row alone and retries, instead of dropping a page whose only
+	// fault is that the process was shutting down.
+	if ctx.Err() != nil {
+		return true
+	}
 	_, err := storage.ParseFrontmatterMap(ctx, content)
 	return err == nil
 }
 
-// addTopicWarning counts one topic page the index could not read.
-func (i *Index) addTopicWarning() {
+// markInvalidTopic is markInvalidTask for topics.
+func (i *Index) markInvalidTopic(name, reason string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.topicWarnings++
+	if i.invalidTopics == nil {
+		i.invalidTopics = map[string]string{}
+	}
+	if markInvalidEntry(i.invalidTopics, name, reason) {
+		i.topicWarnings++
+	}
 	i.generation++
 }
 
@@ -502,6 +512,7 @@ func (i *Index) removeChangedPage(page changedPage) {
 		i.ClearInvalidGoal(page.name)
 	case i.cfg.TopicsDir:
 		i.RemoveTopic(relPath)
+		i.ClearInvalidTopic(page.name)
 	default:
 		i.RemoveTask(relPath)
 		i.ClearInvalidTask(page.name)
