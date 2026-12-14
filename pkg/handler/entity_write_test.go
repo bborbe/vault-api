@@ -124,6 +124,29 @@ var _ = Describe("Entity write routes", func() {
 		Expect(writer.calls).To(HaveLen(1))
 	})
 
+	// `running` is the board's liveness bit, and vault-ui's RunGoal/RunTopic sets it
+	// on every start. Both kinds must accept it. The persisted frontmatter is
+	// asserted as well as the status code: a 200 that dropped the key would read as
+	// admitted while leaving the row un-runnable.
+	It("patches running on a goal", func() {
+		seedGoal("status: next\n")
+		recorder := call(http.MethodPatch, goalPath, `{"running":true}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring("running: true"))
+	})
+
+	// The topic spec sends the board's own shape. GoalSet/TopicSet pass the value
+	// as the string "true" (vault-ui pkg/mutations/goals.go), which persists quoted
+	// — so a bool-only spec would prove a shape the producer never emits.
+	It("patches running on a topic", func() {
+		seedTopic("status: next\n")
+		recorder := call(http.MethodPatch, topicPath, `{"running":"true"}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring(`running: "true"`))
+	})
+
 	It("refuses a non-allowlisted goal field", func() {
 		seedGoal("status: next\n")
 		recorder := call(http.MethodPatch, goalPath, `{"task_identifier":"x"}`)

@@ -29,12 +29,20 @@ const (
 // the task allowlist minus the task-only keys, and deliberately excludes
 // flag_set_by/flag_set_at: provenance is written by the same invocation that sets
 // `flag`, never by a standalone field write.
+//
+// `running` is admitted because the board writes it on every start of either
+// kind: vault-ui's RunGoal and RunTopic set the field after WorkOn.Execute has
+// already flipped the row, so refusing it answered 400 for an operation whose
+// write half had landed — the same failure the task allowlist closed in v0.71.1.
+// It is listed here rather than unioned from lib.TaskPipelineFields(): that set
+// carries keys (current_job, completed_date, trigger_count) a goal or topic page
+// has no meaning for.
 var entityAllowedFields = map[string]bool{
 	"status": true, "phase": true, "assignee": true, "claude_session_id": true,
 	"claude_session_started": true, "flag": true, "defer_date": true,
 	"due_date": true, "target_date": true, "planned_date": true, "start_date": true,
 	"priority": true, "category": true, "themes": true, "page_type": true,
-	"stopped": true, "stop_date": true, "goals": true,
+	"stopped": true, "stop_date": true, "goals": true, "running": true,
 }
 
 // entityDocument is a goal or topic page loaded for writing.
