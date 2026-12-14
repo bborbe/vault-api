@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.77.1
 
 - fix: **a goreleaser-built binary carries a build identity, so the persisted index works on the released binary.** `BuildIdentity` keyed the snapshot on `vcs.revision`, which a goreleaser build never has (it builds outside the git checkout), so every released binary returned `""` and logged `index snapshots disabled: this binary has no clean VCS stamp` — the feature shipped in v0.77.0 was dead on the cask binary (verified: `go version -m /opt/homebrew/bin/vault-api` shows no `vcs.revision`). Without a VCS stamp the identity now falls back to the link-time `version.Version` tag (`-X …/pkg/version.Version={{ .Tag }}`), which is a distinct build per release; a dev build with no VCS stamp still has no identity and never persists. The Docker image keeps its `vcs.revision` path. Tests: `pkg/build_identity_internal_test.go`.
 
