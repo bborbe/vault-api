@@ -43,13 +43,16 @@ func buildIdentityFrom(tag string, settings []debug.BuildSetting) string {
 			modified = setting.Value == "true"
 		}
 	}
-	if revision == "" {
-		if tag == "" || tag == "dev" {
-			return ""
+	// A release tag is a distinct build on its own. A goreleaser build reports
+	// vcs.modified=true (its checkout is not clean), so the dirty flag must not
+	// disqualify a release: only a dev build needs a clean VCS stamp.
+	if tag != "" && tag != "dev" {
+		if revision != "" && !modified {
+			return tag + "+" + revision
 		}
 		return tag
 	}
-	if modified {
+	if revision == "" || modified {
 		return ""
 	}
 	return tag + "+" + revision
