@@ -187,6 +187,46 @@ func (i *Index) ValidateSnapshotHeader(
 	return nil
 }
 
+// validateRestoredPages rejects a snapshot whose RefreshSeen names a page
+// outside the configured page directories. A restored entry becomes a file path
+// on the next refresh (`filepath.Join(VaultPath, Dir, Name+".md")`), so a
+// tampered snapshot must not be able to point one out of the vault. The same
+// rule the diff path enforces in pageFromPath applies here: a configured
+// directory and a bare page name, nothing that could climb or escape.
+func (i *Index) validateRestoredPages(ctx context.Context, snap *IndexSnapshot) error {
+	for _, page := range snap.Body.RefreshSeen {
+		switch page.Dir {
+		case i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir:
+			if page.Dir == "" {
+				return errors.Wrapf(
+					ctx,
+					ErrSnapshotRejected,
+					"restored page %q names an empty page directory",
+					page.Name,
+				)
+			}
+		default:
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored page %q names directory %q, outside the vault configuration",
+				page.Name,
+				page.Dir,
+			)
+		}
+		if page.Name == "" || page.Name == "." || page.Name == ".." ||
+			strings.ContainsAny(page.Name, "/\\\x00") {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored page name %q is not a page name",
+				page.Name,
+			)
+		}
+	}
+	return nil
+}
+
 // WarmStart serves the index from a snapshot instead of a full build: it
 // validates the snapshot, checks its commit still exists and that the change set
 // since it is within MaxCatchUpRatio, installs the rows, then applies only the
@@ -207,6 +247,9 @@ func (i *Index) WarmStart(
 		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "no snapshot")
 	}
 	if err := i.ValidateSnapshotHeader(ctx, snap.Header, build); err != nil {
+		return 0, err
+	}
+	if err := i.validateRestoredPages(ctx, snap); err != nil {
 		return 0, err
 	}
 	base := snap.Header.IndexedHead

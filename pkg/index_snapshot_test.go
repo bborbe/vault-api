@@ -221,6 +221,33 @@ var _ = Describe("Index snapshot", func() {
 			commitAll(vaultPath, "too many changes")
 			expectFullBuild(snap)
 		})
+
+		It("(f) rejects a snapshot whose restored page escapes the vault", func() {
+			// The escaped page must exist and parse: only then does the guard
+			// discriminate — an unguarded warm start would index it, and the served
+			// set would differ from a fresh build's.
+			escapeDir := filepath.Base(vaultPath) + "-escape"
+			escapePath := filepath.Join(vaultPath, "..", escapeDir)
+			Expect(os.MkdirAll(escapePath, 0o700)).To(Succeed())
+			defer func() { Expect(os.RemoveAll(escapePath)).To(Succeed()) }()
+			Expect(os.WriteFile(
+				filepath.Join(escapePath, "Escaped.md"),
+				[]byte(taskFrontmatter("status: next", "phase: execution")),
+				0o600,
+			)).To(Succeed())
+
+			for _, page := range []vaultapi.IndexSnapshotPage{
+				{Dir: "../" + escapeDir, Name: "Escaped"},
+				{Dir: "../../etc", Name: "passwd"},
+				{Dir: "25 Tasks", Name: "../../outside"},
+				{Dir: "25 Tasks", Name: ""},
+			} {
+				snap := warmIndex()
+				poison(snap)
+				snap.Body.RefreshSeen = append(snap.Body.RefreshSeen, page)
+				expectFullBuild(snap)
+			}
+		})
 	})
 
 	Context("file store", func() {

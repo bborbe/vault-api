@@ -115,6 +115,15 @@ func (s *fileIndexSnapshotStore) Save(ctx context.Context, snap *IndexSnapshot) 
 		return errors.Wrapf(ctx, err, "rename snapshot to %s", s.path)
 	}
 	committed = true
+	// Sync the directory so the rename itself is durable, not only the file's
+	// contents: a crash after this returns must not leave the old entry.
+	if dir, err := os.Open(s.dir); err == nil {
+		syncErr := dir.Sync()
+		_ = dir.Close()
+		if syncErr != nil {
+			return errors.Wrapf(ctx, syncErr, "sync snapshot dir %s", s.dir)
+		}
+	}
 	return nil
 }
 
