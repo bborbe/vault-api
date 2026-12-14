@@ -102,74 +102,41 @@ func guardSessionImmutability(w http.ResponseWriter, request map[string]any, doc
 	return true
 }
 
-// guardDeferDate refuses a missing or past defer date, and refuses a hold status
-// alongside a defer date (a deferred task stays in_progress).
+// guardDeferDate refuses a missing or past defer date. A status hold alongside a
+// defer date is allowed: hold means paused and defer_date is a hide-until
+// visibility gate, so the two are orthogonal.
 func guardDeferDate(
 	w http.ResponseWriter,
 	request map[string]any,
 	doc document,
 	now time.Time,
 ) bool {
-	return resolveDeferHold(w, request, doc.frontmatter, doc.item.Path, now)
+	return resolveDeferHold(w, request, doc.item.Path, now)
 }
 
-// resolveDeferHold refuses a past/missing defer date and a hold status alongside a
-// defer date, resolving each side from the request or the file. It returns false
-// when it refused (the response is already written). Shared by the task and
-// entity guards so the two paths cannot drift.
+// resolveDeferHold refuses a past/missing defer date supplied by the request.
+// It returns false when it refused (the response is already written). Shared by
+// the task and entity guards so the two paths cannot drift.
 func resolveDeferHold(
 	w http.ResponseWriter,
 	request map[string]any,
-	frontmatter map[string]any,
 	path string,
 	now time.Time,
 ) bool {
 	rawDefer, deferPresent := request["defer_date"]
-	rawStatus, statusPresent := request["status"]
-	if !deferPresent && !statusPresent {
-		return true
-	}
-	hasDefer, ok := hasEffectiveDefer(w, rawDefer, deferPresent, frontmatter, path, now)
-	if !ok {
-		return false
-	}
-	status := ""
-	if statusPresent {
-		status, _ = rawStatus.(string)
-	} else {
-		status, _ = frontmatter["status"].(string)
-	}
-	if canonicalGoalStatus(status) == string(domain.TaskStatusHold) && hasDefer {
-		writeRefusalError(w, rules.RefuseHoldWithDeferDate(), path)
-		return false
-	}
-	return true
-}
-
-// hasEffectiveDefer reports whether a defer_date is in effect, validating a
-// request-supplied one. ok=false means the date is invalid and the caller refuses.
-func hasEffectiveDefer(
-	w http.ResponseWriter,
-	rawDefer any,
-	deferPresent bool,
-	frontmatter map[string]any,
-	path string,
-	now time.Time,
-) (bool, bool) {
 	if !deferPresent {
-		existing, _ := frontmatter["defer_date"].(string)
-		return existing != "", true
+		return true
 	}
 	value, _ := rawDefer.(string)
 	if value == "" {
-		return false, true
+		return true
 	}
 	date, valid := parseDate(value)
 	if !valid || date.Before(now.Truncate(24*time.Hour)) {
 		writeRefusalError(w, rules.RefuseDeferDate(value), path)
-		return false, false
+		return false
 	}
-	return true, true
+	return true
 }
 
 // guardCompleteGate refuses a write that sets status: completed unless the task's
