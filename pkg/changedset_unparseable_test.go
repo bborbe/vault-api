@@ -94,6 +94,35 @@ var _ = Describe("Incremental refresh of a page that stops parsing", func() {
 		Expect(warnings).To(Equal(0))
 	})
 
+	It("serves a task whose frontmatter breaks degraded, as a full build does", func() {
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// The YAML is broken but the status line is still legible, which is the case a
+		// full build serves degraded — the refresh must not keep the old row nor drop it.
+		taskPath := filepath.Join(vaultPath, "25 Tasks", "Task A.md")
+		Expect(os.WriteFile(
+			taskPath,
+			[]byte("---\nstatus: next\nphase: [broken\n---\n\nBody\n"),
+			0o600,
+		)).To(Succeed())
+
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).To(BeNil())
+		tasks, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(tasks).To(HaveLen(1))
+		Expect(tasks[0].Status).To(Equal("next"))
+		Expect(warnings).To(Equal(0))
+
+		// A page with no legible status is dropped and counted once.
+		Expect(os.WriteFile(taskPath, []byte(brokenPage), 0o600)).To(Succeed())
+		_, _, err = index.RefreshChanged(ctx, store)
+		Expect(err).To(BeNil())
+		tasks, warnings, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(tasks).To(BeEmpty())
+		Expect(warnings).To(Equal(1))
+	})
+
 	It("drops a goal row whose frontmatter stops parsing, and clears it on repair", func() {
 		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
 		Expect(index.Build(ctx, store)).To(Succeed())
