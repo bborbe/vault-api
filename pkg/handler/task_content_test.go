@@ -407,6 +407,16 @@ var _ = Describe("Task content endpoints", func() {
 				// agent-task-controller-seibert-personal-0: 400 unknown_field
 				// field=created, the command dropped whole, no file written.
 				"created": `"2026-11-23"`,
+				// The flagged-tick provenance key. A recurring Schedule that asks
+				// the tick to open its row stamps `flag: true` +
+				// `flag_set_by: operator`; its absence from the allowlist refused
+				// the whole create — measured 2026-12-14 on
+				// agent-task-controller-personal-0: the morning-preparation
+				// create was declined by the other three controllers as
+				// cross-vault, the owning controller logged nothing (its failure
+				// line passes a 10 s rate sampler), and no row appeared while
+				// every sibling Schedule's did.
+				"flag_set_by": `"operator"`,
 				// Watcher create keys: each must survive the create allowlist,
 				// not only PATCH. fieldRefusal names one refused key per attempt,
 				// so a partial set reads as a different bug on every retry.
