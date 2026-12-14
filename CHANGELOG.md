@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **allow `status: hold` alongside a `defer_date` — drop the `409 hold_with_defer_date` refusal.** `hold` means paused and `defer_date` is a hide-until visibility gate, so the two are orthogonal. The PATCH guard still refuses a missing or past request-supplied `defer_date` (`409 defer_date_required`) and the `defer_date` write allowlist is unchanged. Tests: `pkg/handler/patch_guards_test.go` (task) and `pkg/handler/entity_write_test.go` (goal, on_hold goal) now assert the write is allowed.
+
 ## v0.75.0
 
 ## v0.74.2
