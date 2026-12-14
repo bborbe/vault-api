@@ -307,7 +307,11 @@ var _ = Describe("Index snapshot", func() {
 			Expect(os.MkdirAll(filepath.Join(topicVault, "25 Tasks"), 0o700)).To(Succeed())
 			Expect(os.MkdirAll(filepath.Join(topicVault, "23 Topics"), 0o700)).To(Succeed())
 			writeFile(filepath.Join(topicVault, "25 Tasks"), "Task A", taskPage("next"))
-			writeFile(filepath.Join(topicVault, "23 Topics"), "Topic A", "---\ntitle: Topic A\n---\n\nBody\n")
+			writeFile(
+				filepath.Join(topicVault, "23 Topics"),
+				"Topic A",
+				"---\ntitle: Topic A\n---\n\nBody\n",
+			)
 			initGitRepo(topicVault)
 			commitAll(topicVault, "seed")
 
