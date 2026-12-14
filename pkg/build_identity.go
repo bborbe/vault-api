@@ -17,8 +17,13 @@ import (
 // The release tag alone is not enough — every untagged build reports
 // version.Version "dev" — so the commit Go stamps into the binary is the core of
 // the identity. A build from a modified tree has no stable identity (two dirty
-// builds of one commit can differ), and neither does a build with no VCS stamp;
-// both return "", which disables persistence rather than risk a wrong decode.
+// builds of one commit can differ) and returns "", which disables persistence
+// rather than risk a wrong decode.
+//
+// A goreleaser build carries no VCS stamp at all (it builds outside the git
+// checkout), so a binary without vcs.revision falls back to the link-time tag:
+// a release tag is a distinct build, while "dev" is not, so a dev build with no
+// VCS stamp still has no identity.
 func BuildIdentity() string {
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
@@ -38,7 +43,13 @@ func buildIdentityFrom(tag string, settings []debug.BuildSetting) string {
 			modified = setting.Value == "true"
 		}
 	}
-	if revision == "" || modified {
+	if revision == "" {
+		if tag == "" || tag == "dev" {
+			return ""
+		}
+		return tag
+	}
+	if modified {
 		return ""
 	}
 	return tag + "+" + revision
