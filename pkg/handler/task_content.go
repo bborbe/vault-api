@@ -601,7 +601,9 @@ func patchTransitions(w http.ResponseWriter, request map[string]any, document do
 			writeRefusalError(w, rules.UnknownPhase(fmt.Sprint(raw)), document.item.Path)
 			return false
 		}
-		if err := rules.ValidatePhaseTransition(document.phase(), target); err != nil {
+		if err := rules.ValidateTaskPhaseTransition(
+			document.phase(), document.status(), target,
+		); err != nil {
 			writeRefusalError(w, err, document.item.Path)
 			return false
 		}
