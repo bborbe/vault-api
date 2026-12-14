@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.74.1
 
 - fix: **the goal and topic PATCH allowlist admits `running`, so a Start on either kind persists the field instead of answering 400 `unknown_field`.** v0.71.1 closed this for tasks by moving to `agent@v0.152.1`, whose `taskPipelineFields` carries `running`; goals and topics kept a hand-written local map with no library union, so the same field was refused there. vault-ui's `RunGoal` and `RunTopic` write it after `WorkOn.Execute` has already flipped the row, which made the refusal a 400 on an operation whose write half had landed — and left the row un-runnable, since the tick reads `running` to decide a session should be alive on it. The DELETE side already admitted the key (`delete_field.go`), so a goal could have `running` cleared but never set. Listed explicitly rather than unioned from `lib.TaskPipelineFields()`: that set carries task-only keys (`current_job`, `completed_date`, `trigger_count`) a goal or topic page has no meaning for. Tests: `pkg/handler/entity_write_test.go` (a goal and a topic each accept `running`, asserting the persisted frontmatter as well as the status — a 200 that dropped the key would read as admitted; the topic case sends the board's own string `"true"`, which persists quoted). Task: 4bde6e73-3c87-4c91-83ef-4f84847a950c
 
