@@ -649,7 +649,9 @@ func (a *application) inboundSecret() string {
 // answers /healthz 200 and everything else 503 {"status":"starting"}.
 func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 	gate := handler.NewBootGate()
-	return run.CancelOnFirstFinish(ctx,
+	// Wait for both halves: when the HTTP server exits first it cancels boot, and
+	// returning immediately would cut off boot's shutdown snapshot save mid-write.
+	return run.CancelOnFirstFinishWait(ctx,
 		libhttp.NewServer(a.Listen, gate),
 		func(ctx context.Context) error { return a.boot(ctx, gate) },
 	)
