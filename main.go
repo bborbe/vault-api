@@ -172,6 +172,11 @@ type application struct {
 	// published — silently, since the instance still serves reads and looks
 	// healthy. Set this to a path that survives a pod restart.
 	EventBaselinePath string `required:"false" arg:"event-baseline-path"     env:"EVENT_BASELINE_PATH"     usage:"file persisting the last published commit so a restart resumes from it. Empty = process-local baseline, which silently skips changes pushed while the process was down."`
+	// IndexSnapshotDir persists each vault's index so a same-build restart loads
+	// it and catches up from the git diff instead of re-parsing every page. Empty
+	// disables persistence: every start is a full build, as before. A snapshot is
+	// keyed by the build identity, so a new version always starts from scratch.
+	IndexSnapshotDir string `required:"false" arg:"index-snapshot-dir"      env:"INDEX_SNAPSHOT_DIR"      usage:"directory persisting each vault's index across restarts of the same build; empty = disabled (every start is a full build)"`
 	// MultiVault adds every other vault in vault-cli's config to the list
 	// queries, the way vault-ui serves every configured vault. It is read-only for
 	// those vaults: lookups by id, writes and change events stay with
@@ -193,6 +198,8 @@ type attachedVault struct {
 	// state is the per-file page state taken just before the startup build, so an
 	// edit landing during that build is seen on the first incremental tick.
 	state vaultapi.PageState
+	// snapshots persists this vault's index across restarts of the same build.
+	snapshots vaultapi.IndexSnapshotStore
 }
 
 // configuredVaults projects vault-cli's config into the vault list
@@ -228,7 +235,10 @@ func (a *application) configuredVaults(ctx context.Context) ([]vaultapi.VaultInf
 // A vault whose index fails to build is still attached: it is logged with the
 // fixed unavailable token now, reported by /readiness, and retried by its refresh
 // loop. Dropping it instead would make its rows vanish with nothing saying so.
-func (a *application) attachedVaults(ctx context.Context) ([]attachedVault, error) {
+func (a *application) attachedVaults(
+	ctx context.Context,
+	build string,
+) ([]attachedVault, error) {
 	if !a.MultiVault {
 		return nil, nil
 	}
@@ -275,12 +285,13 @@ func (a *application) attachedVaults(ctx context.Context) ([]attachedVault, erro
 			glog.Warningf("attached watch: initial scan of %q failed: %v", cfg.VaultName, stateErr)
 		}
 		extra := attachedVault{
-			index: vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics()),
-			store: storage.NewPageStorage(storageConfig),
-			cfg:   cfg,
-			state: state,
+			index:     vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics()),
+			store:     storage.NewPageStorage(storageConfig),
+			cfg:       cfg,
+			state:     state,
+			snapshots: vaultapi.NewFileIndexSnapshotStore(a.IndexSnapshotDir, cfg.VaultName),
 		}
-		if err := extra.index.Build(ctx, extra.store); err != nil {
+		if err := vaultapi.WarmOrBuild(ctx, extra.index, extra.store, extra.snapshots, build); err != nil {
 			glog.Warningf("%s: %v", vaultapi.UnavailableLine(vault.Name), err)
 		}
 		attached = append(attached, extra)
@@ -638,7 +649,9 @@ func (a *application) inboundSecret() string {
 // answers /healthz 200 and everything else 503 {"status":"starting"}.
 func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 	gate := handler.NewBootGate()
-	return run.CancelOnFirstFinish(ctx,
+	// Wait for both halves: when the HTTP server exits first it cancels boot, and
+	// returning immediately would cut off boot's shutdown snapshot save mid-write.
+	return run.CancelOnFirstFinishWait(ctx,
 		libhttp.NewServer(a.Listen, gate),
 		func(ctx context.Context) error { return a.boot(ctx, gate) },
 	)
@@ -665,9 +678,7 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 		StaleAfter: a.StaleAfter.Duration(),
 	}, metrics)
 	changes := newChangeHub(index)
-	if err := index.Build(ctx, store); err != nil {
-		glog.Warningf("initial index build failed: %v", err)
-	}
+	build, snapshots := a.warmIndex(ctx, index, store)
 	// The vault list GET /api/v1/vaults serves. It is read here, in Go, from the
 	// same config loader multi-vault mode uses — never by shelling `vault-cli
 	// config list`, which is the call this endpoint exists to retire. A load
@@ -679,7 +690,7 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 		index.SetConfiguredVaults(configured)
 	}
 
-	attached, err := a.attachedVaults(ctx)
+	attached, err := a.attachedVaults(ctx, build)
 	if err != nil {
 		return errors.Wrap(ctx, err, "attach vaults")
 	}
@@ -757,7 +768,88 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	for _, extra := range attached {
 		runners = append(runners, a.attachedRefresh(extra))
 	}
-	return run.CancelOnFirstFinish(ctx, runners...)
+	if a.IndexSnapshotDir != "" && build != "" {
+		runners = append(runners, a.persistIndexSnapshots(index, snapshots, attached, build))
+	}
+	// CancelOnFirstFinish returns on the FIRST runner to finish, so the process
+	// would exit underneath a shutdown save that is still writing. Waiting for every
+	// runner to return is what makes the final save land before the process ends.
+	return run.CancelOnFirstFinishWait(ctx, runners...)
+}
+
+// warmIndex publishes the primary index from its snapshot when one validates and
+// catches up, or with a full build. It returns the build identity and the store
+// the background saver reuses, so a rejected snapshot and the save path agree.
+func (a *application) warmIndex(
+	ctx context.Context,
+	index *vaultapi.Index,
+	store storage.PageStorage,
+) (string, vaultapi.IndexSnapshotStore) {
+	build := a.snapshotBuild()
+	snapshots := vaultapi.NewFileIndexSnapshotStore(a.IndexSnapshotDir, a.VaultName)
+	if err := vaultapi.WarmOrBuild(ctx, index, store, snapshots, build); err != nil {
+		glog.Warningf("initial index build failed: %v", err)
+	}
+	return build, snapshots
+}
+
+// snapshotBuild returns the build identity that keys the persisted index, and
+// says once why persistence is off when a directory is configured but this
+// binary cannot name the code it was built from.
+func (a *application) snapshotBuild() string {
+	if a.IndexSnapshotDir == "" {
+		return ""
+	}
+	build := vaultapi.BuildIdentity()
+	if build == "" {
+		glog.Warningf(
+			"index snapshots disabled: this binary has no clean VCS stamp, so a snapshot " +
+				"could not be tied to the code that wrote it; every start is a full build",
+		)
+	}
+	return build
+}
+
+// indexSnapshotInterval bounds how stale a persisted index may be when the
+// process dies without a clean shutdown. A clean shutdown saves once more, so a
+// planned restart always finds the last published state.
+const indexSnapshotInterval = time.Minute
+
+// persistIndexSnapshots saves every vault's index whenever its published state
+// moved, and once more on shutdown so the next start of the same build is warm.
+func (a *application) persistIndexSnapshots(
+	index *vaultapi.Index,
+	snapshots vaultapi.IndexSnapshotStore,
+	attached []attachedVault,
+	build string,
+) run.Func {
+	return func(ctx context.Context) error {
+		last := make([]vaultapi.IndexSnapshotKey, 1+len(attached))
+		saveAll := func(ctx context.Context) {
+			last[0] = vaultapi.SaveSnapshotIfChanged(ctx, index, snapshots, build, last[0])
+			for n, extra := range attached {
+				last[n+1] = vaultapi.SaveSnapshotIfChanged(
+					ctx, extra.index, extra.snapshots, build, last[n+1],
+				)
+			}
+		}
+		saveAll(ctx)
+		ticker := time.NewTicker(indexSnapshotInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				// ctx is already cancelled; the final save must still run to completion,
+				// bounded so a hung disk cannot hold the shutdown open.
+				final, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				saveAll(final)
+				cancel()
+				return nil
+			case <-ticker.C:
+				saveAll(ctx)
+			}
+		}
+	}
 }
 
 // newChangeHub installs the local change stream on the primary index. The stream

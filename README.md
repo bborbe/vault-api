@@ -86,6 +86,30 @@ mismatch drops every task this instance publishes as `foreign vault` and nothing
 spawned. Omitted, it falls back to `--vault-name` — correct only where the two names are
 the same.
 
+### Persisted index
+
+`--index-snapshot-dir` / `INDEX_SNAPSHOT_DIR` keeps each vault's index across restarts,
+as one file per vault (`index-<vault>.gob`). Without it every start is a full build,
+during which the boot gate answers `503 {"status":"starting"}`. With it a restart of the
+**same build** loads the snapshot and re-reads only the pages the git diff since the
+snapshot's commit names.
+
+The snapshot is written whenever the published index changes (checked every minute) and
+once more on shutdown. It is used only when all of these hold; otherwise the log says
+`index snapshot discarded for <vault>, full build: <reason>`, the file is removed, and a
+full build runs:
+
+- it was written by this exact build — the release tag plus the commit Go stamps into the
+  binary. A build from a modified tree, or one with no VCS stamp, has no identity and never
+  persists. A new version therefore always starts from scratch;
+- its format version and vault configuration (name, path, page dirs) match;
+- its commit still exists in the vault repository;
+- the change set since it names at most 20 % of the vault's pages.
+
+A warm start logs `index snapshot loaded for <vault> at <commit>, catch-up applied <n>
+page(s)`. On a cluster, point the directory at the instance's persistent volume, next to
+the event baseline.
+
 ## Build
 
 ```bash
