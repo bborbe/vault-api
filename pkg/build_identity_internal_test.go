@@ -34,7 +34,13 @@ var _ = Describe("buildIdentityFrom", func() {
 		Expect(buildIdentityFrom("dev", settings("abc123", "true"))).To(BeEmpty())
 	})
 
-	It("has no identity without a VCS stamp", func() {
-		Expect(buildIdentityFrom("v0.75.0", nil)).To(BeEmpty())
+	It("falls back to the release tag without a VCS stamp", func() {
+		// A goreleaser build carries no VCS stamp; its link-time tag is the identity.
+		Expect(buildIdentityFrom("v0.75.0", nil)).To(Equal("v0.75.0"))
+	})
+
+	It("has no identity for a dev build without a VCS stamp", func() {
+		Expect(buildIdentityFrom("dev", nil)).To(BeEmpty())
+		Expect(buildIdentityFrom("", nil)).To(BeEmpty())
 	})
 })
