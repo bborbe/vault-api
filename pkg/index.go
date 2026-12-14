@@ -1690,6 +1690,15 @@ func clearInvalidEntry(invalid map[string]string, name string) bool {
 	return cleared
 }
 
+// nonNilStringMap returns in, or an empty map when in is nil, so a published
+// invalid map is never nil for a reader that ranges over it.
+func nonNilStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return map[string]string{}
+	}
+	return in
+}
+
 // UpsertTopic applies one edited topic page in place, replacing the entry at the
 // same Path or appending.
 func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {

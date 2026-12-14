@@ -360,13 +360,6 @@ func copyStringMap(in map[string]string) map[string]string {
 	return out
 }
 
-func nonNilStringMap(in map[string]string) map[string]string {
-	if in == nil {
-		return map[string]string{}
-	}
-	return in
-}
-
 // snapshotFileName maps a vault name onto a file name that cannot escape the
 // snapshot directory.
 func snapshotFileName(vaultName string) string {

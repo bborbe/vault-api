@@ -344,8 +344,6 @@ const (
 	CodeTDRDecisionBossOnly = "tdr_decision_is_boss_only"
 	// CodeDeferDateRequired refuses a missing or past defer date.
 	CodeDeferDateRequired = "defer_date_required"
-	// CodeHoldWithDeferDate refuses a hold status alongside a defer date.
-	CodeHoldWithDeferDate = "hold_with_defer_date"
 	// CodeCompleteGateFailed refuses status: completed while the gate is open.
 	CodeCompleteGateFailed = "complete_gate_failed"
 )
@@ -378,14 +376,6 @@ func RefuseDeferDate(raw string) error {
 	return &RefusalError{
 		Code:   CodeDeferDateRequired,
 		Detail: fmt.Sprintf("refusing defer_date %q: a future ISO date is required", raw),
-	}
-}
-
-// RefuseHoldWithDeferDate is the refusal for hold plus a defer date.
-func RefuseHoldWithDeferDate() error {
-	return &RefusalError{
-		Code:   CodeHoldWithDeferDate,
-		Detail: "refusing status hold alongside a defer_date: a deferred task stays in_progress",
 	}
 }
 
