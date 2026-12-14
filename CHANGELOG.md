@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **allow `status: hold` alongside a `defer_date` — drop the `409 hold_with_defer_date` refusal.** `hold` means paused and `defer_date` is a hide-until visibility gate, so the two are orthogonal. The PATCH guard still refuses a missing or past request-supplied `defer_date` (`409 defer_date_required`) and the `defer_date` write allowlist is unchanged. Tests: `pkg/handler/patch_guards_test.go` (task) and `pkg/handler/entity_write_test.go` (goal, on_hold goal) now assert the write is allowed.
+
 ## v0.75.0
 
 - feat: **sign the Darwin release binary with a stable identity.** `.goreleaser.yaml` gains a `builds[].hooks.post` step (`scripts/sign-darwin.sh`) that signs each Darwin target with the `bborbe local codesign` certificate and the fixed identifier `de.bborbe.vault-api`, before archiving, so the cask installs a cert-keyed binary whose designated requirement (`identifier "de.bborbe.vault-api" and certificate leaf = H"21185e9c…"`) is identical across releases instead of a per-build `cdhash`. This is what lets a TCC grant on the binary — its read of the Documents tree in particular — survive `brew upgrade` instead of dying with the old build. The release now runs locally via `scripts/release.sh`, which refuses to build when the signing identity is absent from the login keychain; the GitHub Actions release workflow is removed because a CI runner holds no signing key.

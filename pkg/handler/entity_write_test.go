@@ -171,12 +171,13 @@ var _ = Describe("Entity write routes", func() {
 		Expect(writer.calls).To(BeEmpty())
 	})
 
-	It("refuses hold when the goal carries a defer date", func() {
+	It("allows hold when the goal carries a defer date", func() {
 		seedGoal("status: next\ndefer_date: \"2030-01-01\"\n")
 		recorder := call(http.MethodPatch, goalPath, `{"status":"hold"}`)
-		Expect(recorder.Code).To(Equal(http.StatusConflict))
-		Expect(decode(recorder)["error"]).To(Equal("hold_with_defer_date"))
-		Expect(writer.calls).To(BeEmpty())
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring("status: hold"))
+		Expect(writer.calls[0].content).To(ContainSubstring("defer_date"))
 	})
 
 	It("refuses a session overwrite on a goal", func() {
@@ -295,12 +296,12 @@ var _ = Describe("Entity write routes", func() {
 		Expect(writer.calls).To(BeEmpty())
 	})
 
-	It("refuses a defer date on a hold goal", func() {
+	It("allows a defer date on a hold goal", func() {
 		seedGoal("status: hold\n")
 		recorder := call(http.MethodPatch, goalPath, `{"defer_date":"2030-01-01"}`)
-		Expect(recorder.Code).To(Equal(http.StatusConflict))
-		Expect(decode(recorder)["error"]).To(Equal("hold_with_defer_date"))
-		Expect(writer.calls).To(BeEmpty())
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring("defer_date"))
 	})
 
 	It("refuses an unknown goal phase", func() {
@@ -321,11 +322,11 @@ var _ = Describe("Entity write routes", func() {
 		Expect(writer.calls).To(BeEmpty())
 	})
 
-	It("refuses a defer date on an on_hold goal", func() {
+	It("allows a defer date on an on_hold goal", func() {
 		seedGoal("status: on_hold\n")
 		recorder := call(http.MethodPatch, goalPath, `{"defer_date":"2030-01-01"}`)
-		Expect(recorder.Code).To(Equal(http.StatusConflict))
-		Expect(decode(recorder)["error"]).To(Equal("hold_with_defer_date"))
-		Expect(writer.calls).To(BeEmpty())
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring("defer_date"))
 	})
 })

@@ -281,11 +281,12 @@ var _ = Describe("Patch and delete guards", func() {
 		Expect(writer.calls).To(HaveLen(1))
 	})
 
-	It("refuses hold when the file already carries a defer date", func() {
+	It("allows hold when the file already carries a defer date", func() {
 		seed("status: in_progress\nphase: execution\ndefer_date: \"2030-01-01\"\n", taskBody)
 		recorder := call(http.MethodPatch, taskPath, `{"status":"hold"}`)
-		Expect(recorder.Code).To(Equal(http.StatusConflict))
-		Expect(decode(recorder)["error"]).To(Equal("hold_with_defer_date"))
-		Expect(writer.calls).To(BeEmpty())
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring("status: hold"))
+		Expect(writer.calls[0].content).To(ContainSubstring("defer_date"))
 	})
 })

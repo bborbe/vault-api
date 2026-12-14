@@ -390,8 +390,7 @@ func applyEntityGuards(
 		doc.set("flag_set_by", "operator")
 		doc.set("flag_set_at", now)
 	}
-	// Resolve the effective defer_date and status from the request or the file,
-	// so hold+defer is refused whichever side carries each key. A pre-existing
-	// hold+defer page is not re-refused on an unrelated PATCH.
-	return resolveDeferHold(w, request, doc.frontmatter, doc.path, now)
+	// Validate a defer_date supplied by the request. A hold status alongside a
+	// defer_date is allowed (hold means paused; defer_date is a hide-until gate).
+	return resolveDeferHold(w, request, doc.path, now)
 }
