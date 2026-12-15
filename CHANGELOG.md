@@ -6,6 +6,14 @@ All notable changes to this project will be documented in this file.
 
 - feat: **the task projection carries `task_identifier`, `required_decision` and `wide_reach_decision`, and a typed `GET /api/v1/decisions/{name}` route serves a `40 Decisions` record page's `related_task`, `acked_revision` and body.** `TaskItem` gains the three task-page fields `claude-supervisor`'s `pkg/decisionresolve` still reads from a frontmatter map (`task_identifier` is the raw frontmatter value, empty on a page that never recorded one, never the filename-slug `id` fallback; the other two are served empty when absent). The new route addresses a record by its filename stem and returns the two record-page fields as top-level JSON keys plus a `body` byte-identical to the consumer's `SplitFrontmatter` body — the newline immediately after the closing `---` is part of it, because the consumer hashes that exact text (do not reuse `pageBody`, which strips it). New flag `--decisions-dir` / `DECISIONS_DIR` (default `40 Decisions`, empty disables the route). Tests: `pkg/handler/task_projection_test.go` (populated and bare fixtures), `pkg/handler/decisions_test.go` (typed fields and byte-exact body, empty-form fixture, 404). Task: 58BD9C1E-E249-479D-AEB1-00EB50BE95D2
 
+## v0.77.4
+
+- fix: **a task page whose name contains `..` no longer fails the whole build.** vault-cli's index `ReadPage` rejects any name containing `..` even when it is a bare filename (e.g. a title quoting `go test ./pkg/...`); `taskBody` now reads that listed page's file directly instead of failing the build.
+
+## v0.77.3
+
+- fix: **the boot gate opens once the primary vault is ready and attached vaults warm in the background.** On a multi-vault instance the gate waited for every attached vault's serial snapshot load/catch-up before answering `/readiness` 200; the background warm is bounded to `attachedWarmConcurrency` at a time. Empty vaults no longer discard their snapshot (`total == 0` guard in `pkg/index_snapshot.go` rejected 0 changed pages against a 0-page cap), so they stop full-building every restart; an empty snapshot is still rejected when pages exist at that commit.
+
 ## v0.77.2
 
 - fix: **a goreleaser release binary keeps its build identity even though its checkout reports `vcs.modified=true`.** v0.77.1's fallback only applied when there was no VCS stamp; the actual release binary carries `vcs.revision` **and** `vcs.modified=true` (goreleaser builds from a dirty tree), so `BuildIdentity()` still returned `""` and every start logged `index snapshots disabled: this binary has no clean VCS stamp`. A release tag (not `""` and not `"dev"`) is now the identity whether the tree is clean or not; a dev build still needs a clean VCS stamp. Tests: `pkg/build_identity_internal_test.go` (release tag with `vcs.modified=true` returns the tag).

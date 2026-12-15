@@ -272,13 +272,24 @@ func (i *Index) WarmStart(
 		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "change set since %s: %v", base, err)
 	}
 	total := len(snap.Body.Tasks) + len(snap.Body.Goals) + len(snap.Body.Topics)
-	if total == 0 || float64(len(changed)) > MaxCatchUpRatio*float64(total) {
+	// An empty vault's snapshot has total 0; with no changed pages it is valid
+	// and must not be discarded (0 > 0 is false). Any changed page on an empty
+	// snapshot exceeds the cap and falls back to a full build, as before.
+	if float64(len(changed)) > MaxCatchUpRatio*float64(total) {
 		return 0, errors.Wrapf(
 			ctx,
 			ErrSnapshotRejected,
 			"%d changed page(s) since %s exceed %.0f%% of %d",
 			len(changed), base, MaxCatchUpRatio*100, total,
 		)
+	}
+	// A snapshot with no rows is only valid when the vault really has no pages
+	// at that commit; an empty body against a vault whose pages exist is a
+	// corrupt snapshot and must full-build rather than serve an empty index.
+	if total == 0 {
+		if err := i.validateEmptySnapshot(ctx, base); err != nil {
+			return 0, err
+		}
 	}
 
 	i.installSnapshot(snap)
@@ -287,6 +298,35 @@ func (i *Index) WarmStart(
 		return parsed, errors.Wrapf(ctx, err, "catch-up from %s", base)
 	}
 	return parsed, nil
+}
+
+// validateEmptySnapshot rejects an empty snapshot when the vault has pages at
+// its indexed commit. An empty body is only trustworthy for a vault that
+// genuinely has no pages there; anything else is a corrupt snapshot.
+func (i *Index) validateEmptySnapshot(ctx context.Context, base string) error {
+	scoped := make([]string, 0, 3)
+	for _, dir := range []string{i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir} {
+		if dir != "" {
+			scoped = append(scoped, dir)
+		}
+	}
+	if len(scoped) == 0 {
+		return nil
+	}
+	args := append([]string{"ls-tree", "-r", "--name-only", "-z", base, "--"}, scoped...)
+	pages, err := gitOutput(ctx, i.cfg.VaultPath, args...)
+	if err != nil {
+		return errors.Wrapf(ctx, ErrSnapshotRejected, "empty snapshot page check: %v", err)
+	}
+	if pages != "" {
+		return errors.Wrapf(
+			ctx,
+			ErrSnapshotRejected,
+			"empty snapshot for a vault with pages at %s",
+			base,
+		)
+	}
+	return nil
 }
 
 // installSnapshot swaps the snapshot's rows in and rebuilds the derived maps. It

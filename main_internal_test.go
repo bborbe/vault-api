@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -428,5 +429,57 @@ var _ = Describe("attachedTick", func() {
 
 		Expect(index.SetScanUnavailable(false)).To(BeTrue())
 		Expect(primary.Readiness().UnavailableVaults).To(BeEmpty())
+	})
+})
+
+var _ = Describe("attachedWarmAndRefresh", func() {
+	It("warms the attached index before entering the refresh loop", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		root := GinkgoT().TempDir()
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		Expect(os.WriteFile(
+			filepath.Join(root, "T", "One.md"),
+			[]byte("---\ntitle: One\nstatus: next\nphase: todo\n---\n\nBody\n"),
+			0o600,
+		)).To(Succeed())
+		git := func(args ...string) {
+			out, err := exec.Command("git", append([]string{"-C", root}, args...)...).
+				CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), string(out))
+		}
+		git("init", "-q")
+		git("config", "user.email", "test@local")
+		git("config", "user.name", "test")
+		git("add", "-A")
+		git("commit", "-qm", "seed")
+
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		extra := attachedVault{
+			index:     index,
+			store:     storage.NewPageStorage(storageConfig),
+			cfg:       cfg,
+			snapshots: vaultapi.NewFileIndexSnapshotStore(GinkgoT().TempDir(), "v"),
+		}
+		app := &application{
+			AttachedPollInterval: libtime.Duration(20 * time.Millisecond),
+			RefreshInterval:      libtime.Duration(time.Hour),
+		}
+		sem := make(chan struct{}, 1)
+		done := make(chan error, 1)
+		go func() { done <- app.attachedWarmAndRefresh(extra, "", sem)(ctx) }()
+
+		Eventually(index.Built, 5*time.Second).Should(BeTrue())
+		Eventually(index.IndexedHead, 5*time.Second).Should(Equal(vaultapi.ResolveHead(root)))
+		Eventually(func() int { return len(sem) }, 5*time.Second).Should(Equal(0))
+		cancel()
+		Eventually(done, 5*time.Second).Should(Receive())
 	})
 })
