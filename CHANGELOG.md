@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- perf: **a cold index build parses task pages in parallel and builds goals and topics concurrently.** `readPages` built the three page directories sequentially, and `buildTasks` re-read and parsed every task page one at a time (`taskBody` → `ReadPage`), which made a cold start dominated by a single-threaded loop. The three directories now build concurrently (`run.CancelOnFirstErrorWait`, first error cancels the rest), and task pages are parsed by a bounded worker pool sized to `GOMAXPROCS` (capped at the page count); results land at their listing position so the served order and warnings are unchanged. Tests: `pkg/index_test.go` (parallel parse order + warnings; concurrency-safe test helpers), `pkg/fresh_test.go`.
+
 ## v0.78.0
 
 - fix: **`GET /readiness` answers one named vault's own readiness via `?vault=<name>`.** In multi-vault mode the endpoint reported only the primary vault's state: an attached vault whose build was failing appeared in `unavailable_vaults` by name with no reason and no state fields of its own. `?vault=<name>` returns that vault's own `Readiness` body (the primary when the name matches, otherwise the attached vault), 404 `unknown_vault` for a name this instance does not serve, and 400 for an empty, repeated or comma-separated value or an unknown query parameter. The `pkg/snapshot.go` export-failure warning line now names the failing vault (`vault=<name> index build reads the live working tree: cannot export HEAD …`), so an attached vault's export failure is visible outside the primary's `/readiness`. Tests: `pkg/handler/readiness_test.go`, `pkg/attached_test.go`, `pkg/snapshot_test.go`.

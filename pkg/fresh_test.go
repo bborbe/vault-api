@@ -335,7 +335,7 @@ type writeDuringBuildStorage struct {
 	vaultPath string
 	pagesDir  string
 	always    bool
-	bumped    bool
+	once      sync.Once
 }
 
 func (s *writeDuringBuildStorage) ReadPage(
@@ -344,14 +344,21 @@ func (s *writeDuringBuildStorage) ReadPage(
 	pagesDir string,
 	name string,
 ) (*domain.Page, error) {
-	if s.always || !s.bumped {
-		s.bumped = true
+	bump := func() {
 		// Read a page that is not the one under test and upsert it: this bumps the
 		// generation exactly as a concurrent create does, without changing what the
 		// build is reading.
 		if page, err := s.PageStorage.ReadPage(ctx, s.vaultPath, s.pagesDir, "Bravo"); err == nil {
 			s.index.UpsertTask(ctx, page)
 		}
+	}
+	// Task pages are parsed by a bounded worker pool, so ReadPage runs on several
+	// goroutines at once: the first-read-only bump needs sync.Once to stay a
+	// single bump under concurrency.
+	if s.always {
+		bump()
+	} else {
+		s.once.Do(bump)
 	}
 	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
 }
@@ -390,6 +397,7 @@ func (s *cancelDuringBuildStorage) ReadPage(
 type commitEveryReadStorage struct {
 	storage.PageStorage
 	vaultPath string
+	mu        sync.Mutex
 	n         int
 }
 
@@ -399,6 +407,8 @@ func (s *commitEveryReadStorage) ReadPage(
 	pagesDir string,
 	name string,
 ) (*domain.Page, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.n++
 	marker := filepath.Join(s.vaultPath, "commit-marker.txt")
 	Expect(os.WriteFile(marker, []byte(fmt.Sprintf("%d", s.n)), 0o600)).To(Succeed())
@@ -423,6 +433,7 @@ func (s *commitEveryReadStorage) ReadPage(
 type commitMarkerEveryReadStorage struct {
 	storage.PageStorage
 	vaultPath string
+	mu        sync.Mutex
 	n         int
 }
 
@@ -432,6 +443,8 @@ func (s *commitMarkerEveryReadStorage) ReadPage(
 	pagesDir string,
 	name string,
 ) (*domain.Page, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.n++
 	marker := filepath.Join(s.vaultPath, "commit-marker.txt")
 	Expect(os.WriteFile(marker, []byte(fmt.Sprintf("%d", s.n)), 0o600)).To(Succeed())
