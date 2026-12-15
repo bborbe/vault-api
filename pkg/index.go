@@ -2226,6 +2226,24 @@ func (i *Index) Readiness() Readiness {
 	return readiness
 }
 
+// ReadinessFor reports the readiness of one named vault this instance serves:
+// the primary when the name matches its own, otherwise the attached vault
+// carrying that name. The bool is false when no served vault has that name, so
+// a caller can answer a named read for an unknown vault without falling back to
+// the primary. The name comparison is case-insensitive, matching the list
+// queries and the named write lookup.
+func (i *Index) ReadinessFor(vault string) (Readiness, bool) {
+	if strings.EqualFold(vault, i.cfg.VaultName) {
+		return i.Readiness(), true
+	}
+	for _, extra := range i.attachedIndexes() {
+		if strings.EqualFold(extra.cfg.VaultName, vault) {
+			return extra.Readiness(), true
+		}
+	}
+	return Readiness{}, false
+}
+
 // Attach registers secondary vault indexes whose rows the list queries merge
 // with this index's own. It is the multi-vault mode's only seam: lookups by id,
 // writes and change events stay with this (the primary) vault, so a caller that

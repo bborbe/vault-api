@@ -99,11 +99,21 @@ func (i *Index) buildRootFor(ctx context.Context, head string) (string, func(), 
 	// tree is the case the stability guard exists to check, and an operator
 	// reading a divergence needs to know which source produced it.
 	glog.Warningf(
-		"index build reads the live working tree: cannot export HEAD %s: %v",
+		"%s: cannot export HEAD %s: %v",
+		ExportFailureLine(i.cfg.VaultName),
 		failure.head,
 		failure.err,
 	)
 	return i.cfg.VaultPath, nil, failure
+}
+
+// ExportFailureLine is the log token that names the vault whose index build
+// could not export HEAD and fell back to the live working tree. It is a fixed
+// shape so an operator and a probe can grep it, and it names the vault because
+// the primary's /readiness answer carries only the primary's export_error: an
+// attached vault's export failure is otherwise invisible outside this line.
+func ExportFailureLine(vault string) string {
+	return "vault=" + vault + " index build reads the live working tree"
 }
 
 // exportCommit writes the named paths of the given commit into a new temporary

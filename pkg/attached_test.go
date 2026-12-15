@@ -143,6 +143,35 @@ var _ = Describe("Index with attached vaults", func() {
 			To(Equal("vault=seibert-personal rows_source=unavailable"))
 	})
 
+	It("reports a named vault's own readiness", func() {
+		good, root := newVaultIndex(ctx, "seibert-brogrammers", vaultapi.NewNoopMetrics())
+		roots = append(roots, root)
+		storageConfig := storage.DefaultConfig()
+		broken := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: filepath.Join(os.TempDir(), "vault-api-attached-does-not-exist"),
+			VaultName: "seibert-personal",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(broken.Build(ctx, storage.NewPageStorage(storageConfig))).NotTo(Succeed())
+		primary.Attach(good, broken)
+
+		ready, found := primary.ReadinessFor("private-personal")
+		Expect(found).To(BeTrue())
+		Expect(ready.Ready).To(BeTrue())
+
+		ready, found = primary.ReadinessFor("seibert-brogrammers")
+		Expect(found).To(BeTrue())
+		Expect(ready.Ready).To(BeTrue())
+
+		failing, found := primary.ReadinessFor("seibert-personal")
+		Expect(found).To(BeTrue())
+		Expect(failing.Ready).To(BeFalse())
+
+		_, found = primary.ReadinessFor("nope")
+		Expect(found).To(BeFalse())
+	})
+
 	It("does not publish an attached vault's open-task counts through the noop metrics", func() {
 		metrics := &testMetrics{reads: map[string]int64{}}
 		withReal, root := newVaultIndex(ctx, "private-agent", metrics)
