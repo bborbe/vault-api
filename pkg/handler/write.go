@@ -75,6 +75,10 @@ type writeDeps struct {
 	// vault the index was built over. An empty value disables the route — a caller
 	// that serves no daily notes should not mount a write surface for one.
 	dailyDir string
+	// decisionsDir is the vault-relative directory the decision record pages live
+	// in. It comes from the index config on the same terms as dailyDir; an empty
+	// value disables GET /api/v1/decisions/{name}.
+	decisionsDir string
 }
 
 // vaultParam returns the vault a write names, from the ?vault= query parameter.

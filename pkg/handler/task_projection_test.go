@@ -321,4 +321,40 @@ var _ = Describe("Task list projection and running filter", func() {
 		Expect(bare).NotTo(HaveKey("created_date"))
 		Expect(bare).NotTo(HaveKey("job_started_at"))
 	})
+
+	It("serves the five fields the decisionresolve readers parse locally", func() {
+		// The populated page proves the three task-page fields are projected from
+		// frontmatter; the bare page proves they are not defaults. task_identifier
+		// is the raw frontmatter value, so a page without one serves "" even though
+		// its id falls back to the filename slug.
+		index, root := newVaultFromFixtures("private-personal", "Populated", "Bare")
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.NewDateTime(2026, 12, 2, 12, 0, 0, 0, time.UTC))
+		router = handler.NewHandler(
+			ctx, index, newTestStore(), secret, root, "25 Tasks", "private-personal",
+			&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+		)
+
+		items, code := rows("/api/v1/tasks")
+		Expect(code).To(Equal(http.StatusOK))
+		byTitle := map[string]map[string]any{}
+		for _, item := range items {
+			title, ok := item["title"].(string)
+			Expect(ok).To(BeTrue())
+			byTitle[title] = item
+		}
+
+		populated := byTitle["Populated"]
+		Expect(populated["task_identifier"]).To(Equal("11111111-1111-4111-8111-111111111111"))
+		Expect(populated["required_decision"]).To(Equal("TDR 2026-12-01 - Example Decision"))
+		Expect(populated["wide_reach_decision"]).To(Equal("pending"))
+
+		bare := byTitle["Bare"]
+		Expect(bare["task_identifier"]).To(Equal(""))
+		Expect(bare["required_decision"]).To(Equal(""))
+		Expect(bare["wide_reach_decision"]).To(Equal(""))
+		// The bare page's id falls back to its filename slug; task_identifier is
+		// the raw frontmatter reading and must stay empty.
+		Expect(bare["id"]).To(Equal("bare"))
+	})
 })

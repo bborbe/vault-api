@@ -33,6 +33,10 @@ type Config struct {
 	// TopicsDir is the directory the topic pages live in. Empty disables topic
 	// indexing, which is what a caller that only serves tasks and goals wants.
 	TopicsDir string
+	// DecisionsDir is the directory the decision record pages live in. Empty
+	// disables the decisions route: a caller that serves no decision records
+	// should not mount a read surface for a directory it does not have.
+	DecisionsDir string
 	// DailyDir is the directory the daily notes live in. Empty disables the
 	// daily-note write route, which is what a caller that serves no daily notes
 	// wants: the route writes a page the index never reads, so mounting it where
@@ -1134,16 +1138,7 @@ func (i *Index) taskItem(
 	//
 	// The sibling `status` rule above is deliberately unchanged: no page is
 	// currently dropped by it, so widening it would be a guess rather than a fix.
-	phase := ""
-	phaseRaw := ""
-	if rawPhase := task.GetString("phase"); rawPhase != "" {
-		normalized, ok := domain.NormalizeTaskPhase(rawPhase)
-		if ok {
-			phase = string(normalized)
-		} else {
-			phaseRaw = rawPhase
-		}
-	}
+	phase, phaseRaw := normalizeTaskPhase(task)
 
 	id := task.TaskIdentifier()
 	if id == "" {
@@ -1225,7 +1220,27 @@ func (i *Index) taskItem(
 		Recurring:    task.GetString("recurring"),
 		CreatedDate:  optionalString(task.GetString("created_date")),
 		JobStartedAt: optionalString(task.GetString("job_started_at")),
+		// The three task-page fields pkg/decisionresolve reads; TaskIdentifier is the
+		// raw frontmatter value, not ID.
+		TaskIdentifier:    task.GetString("task_identifier"),
+		RequiredDecision:  task.GetString("required_decision"),
+		WideReachDecision: task.GetString("wide_reach_decision"),
 	}, "", true
+}
+
+// normalizeTaskPhase returns the task's normalised phase and the raw value when
+// it does not normalise. A page whose phase is not a normalised task phase keeps
+// the raw value in phaseRaw so a consumer can still read what the page said.
+func normalizeTaskPhase(task *domain.Task) (string, string) {
+	rawPhase := task.GetString("phase")
+	if rawPhase == "" {
+		return "", ""
+	}
+	normalized, ok := domain.NormalizeTaskPhase(rawPhase)
+	if !ok {
+		return "", rawPhase
+	}
+	return string(normalized), ""
 }
 
 // taskBody returns the body of one task page, for the two sweep fields the list
@@ -2181,6 +2196,12 @@ func (i *Index) TopicsDir() string {
 // GoalsDir. Empty means the daily-note write route is not mounted.
 func (i *Index) DailyDir() string {
 	return i.cfg.DailyDir
+}
+
+// DecisionsDir is the configured decision-record directory, on the same terms as
+// DailyDir. Empty means the decisions read route is not mounted.
+func (i *Index) DecisionsDir() string {
+	return i.cfg.DecisionsDir
 }
 
 // IndexedVaults names every vault this instance serves — the primary first,
