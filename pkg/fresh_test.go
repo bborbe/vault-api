@@ -80,6 +80,31 @@ var _ = Describe("RebuildFresh", func() {
 		Expect(items[0].Title).To(Equal("Alpha"))
 	})
 
+	It(
+		"answers from a live-tree build when the export fails deterministically and the tree moves",
+		func() {
+			// The 2026-12-11/12 outage: the commit tree carries no page directory, so
+			// every build reads the live working tree, and a HEAD move during the read
+			// used to abandon it — leaving the index unadvancing and every fresh read
+			// at 503 index_not_fresh.
+			Expect(os.WriteFile(filepath.Join(vaultPath, "ticker.txt"), []byte("seed\n"), 0o600)).
+				To(Succeed())
+			initAndCommit(vaultPath, "seed")
+			writeFile(tasksDir, "Alpha", taskFrontmatter(
+				"status: in_progress",
+				"phase: execution",
+				"task_identifier: 11111111-1111-1111-1111-111111111111",
+			))
+
+			moving := &commitMarkerEveryReadStorage{PageStorage: store, vaultPath: vaultPath}
+			items, _, _, err := index.RebuildFreshQuery(ctx, moving, vaultapi.TaskFilter{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(items).To(HaveLen(1))
+			Expect(items[0].Title).To(Equal("Alpha"))
+			Expect(index.Readiness().ExportError).NotTo(BeEmpty())
+		},
+	)
+
 	It("does not exhaust its retries when commits land during every attempt", func() {
 		// The hard case: commits arrive faster than a rebuild completes, so no attempt
 		// can end with a HEAD that is still current. Each attempt still publishes a
@@ -380,6 +405,39 @@ func (s *commitEveryReadStorage) ReadPage(
 	for _, args := range [][]string{
 		{"add", "-A"},
 		{"commit", "-q", "-m", fmt.Sprintf("churn %d", s.n)},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", s.vaultPath}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+	}
+	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
+}
+
+// commitMarkerEveryReadStorage moves HEAD on every page read by committing only
+// commit-marker.txt, so the commit tree keeps carrying no page directory — the
+// shape of the deterministic export failure while git-ai-sync commits.
+type commitMarkerEveryReadStorage struct {
+	storage.PageStorage
+	vaultPath string
+	n         int
+}
+
+func (s *commitMarkerEveryReadStorage) ReadPage(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+	name string,
+) (*domain.Page, error) {
+	s.n++
+	marker := filepath.Join(s.vaultPath, "commit-marker.txt")
+	Expect(os.WriteFile(marker, []byte(fmt.Sprintf("%d", s.n)), 0o600)).To(Succeed())
+	for _, args := range [][]string{
+		{"add", "commit-marker.txt"},
+		{"commit", "-q", "-m", fmt.Sprintf("churn %d", s.n), "--", "commit-marker.txt"},
 	} {
 		cmd := exec.Command("git", append([]string{"-C", s.vaultPath}, args...)...)
 		cmd.Env = append(os.Environ(),

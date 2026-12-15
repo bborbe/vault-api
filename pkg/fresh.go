@@ -82,7 +82,12 @@ func (i *Index) rebuildFreshLocked(ctx context.Context, store storage.PageStorag
 		// the content of the head it names, so the set is consistent and at most one
 		// commit behind. Refusing it is what turned git-ai-sync's ~40 s commit cadence
 		// into `503 index_not_fresh` and failed the 2026-12-03 17:15Z ownership run.
-		if i.publishCount() != before && (i.headIsCurrent() || i.lastPublishFromExport()) {
+		//
+		// A live-tree publish is accepted when the export failed: the commit carries no
+		// page content to read, so the live tree is the only set there is, and refusing
+		// it would keep every fresh read at 503 while commits keep moving HEAD.
+		if i.publishCount() != before &&
+			(i.headIsCurrent() || i.lastPublishFromExport() || i.lastPublishFromFallback()) {
 			return nil
 		}
 	}
@@ -107,6 +112,17 @@ func (i *Index) lastPublishFromExport() bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.publishedFromExport
+}
+
+// lastPublishFromFallback reports whether the last published set was read from
+// the live working tree because the snapshot export of HEAD failed. The export
+// is what pins a set to a commit, so when it fails the live tree is the only
+// content there is; accepting the publish keeps a deterministic export failure
+// from turning every fresh read into a 503 while commits keep landing.
+func (i *Index) lastPublishFromFallback() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.publishedFromFallback
 }
 
 // headIsCurrent reports whether the last successful build's HEAD still matches
