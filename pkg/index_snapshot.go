@@ -283,6 +283,14 @@ func (i *Index) WarmStart(
 			len(changed), base, MaxCatchUpRatio*100, total,
 		)
 	}
+	// A snapshot with no rows is only valid when the vault really has no pages
+	// at that commit; an empty body against a vault whose pages exist is a
+	// corrupt snapshot and must full-build rather than serve an empty index.
+	if total == 0 {
+		if err := i.validateEmptySnapshot(ctx, base); err != nil {
+			return 0, err
+		}
+	}
 
 	i.installSnapshot(snap)
 	_, parsed, err := i.RefreshChanged(ctx, store)
@@ -290,6 +298,35 @@ func (i *Index) WarmStart(
 		return parsed, errors.Wrapf(ctx, err, "catch-up from %s", base)
 	}
 	return parsed, nil
+}
+
+// validateEmptySnapshot rejects an empty snapshot when the vault has pages at
+// its indexed commit. An empty body is only trustworthy for a vault that
+// genuinely has no pages there; anything else is a corrupt snapshot.
+func (i *Index) validateEmptySnapshot(ctx context.Context, base string) error {
+	scoped := make([]string, 0, 3)
+	for _, dir := range []string{i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir} {
+		if dir != "" {
+			scoped = append(scoped, dir)
+		}
+	}
+	if len(scoped) == 0 {
+		return nil
+	}
+	args := append([]string{"ls-tree", "-r", "--name-only", "-z", base, "--"}, scoped...)
+	pages, err := gitOutput(ctx, i.cfg.VaultPath, args...)
+	if err != nil {
+		return errors.Wrapf(ctx, ErrSnapshotRejected, "empty snapshot page check: %v", err)
+	}
+	if pages != "" {
+		return errors.Wrapf(
+			ctx,
+			ErrSnapshotRejected,
+			"empty snapshot for a vault with pages at %s",
+			base,
+		)
+	}
+	return nil
 }
 
 // installSnapshot swaps the snapshot's rows in and rebuilds the derived maps. It

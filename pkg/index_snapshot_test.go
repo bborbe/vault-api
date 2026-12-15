@@ -183,6 +183,26 @@ var _ = Describe("Index snapshot", func() {
 			Expect(applied).To(Equal(0))
 			Expect(index.Built()).To(BeTrue())
 		})
+
+		It("rejects an empty snapshot for a vault whose pages exist at that commit", func() {
+			snap := &vaultapi.IndexSnapshot{
+				Header: vaultapi.IndexSnapshotHeader{
+					Format:      vaultapi.IndexSnapshotFormat,
+					Build:       build,
+					VaultName:   cfg.VaultName,
+					VaultPath:   cfg.VaultPath,
+					TasksDir:    cfg.TasksDir,
+					GoalsDir:    cfg.GoalsDir,
+					TopicsDir:   cfg.TopicsDir,
+					IndexedHead: vaultapi.ResolveHead(vaultPath),
+					SavedAt:     time.Now(),
+				},
+			}
+			index := newIndex()
+			_, err := index.WarmStart(ctx, store, snap, build)
+			Expect(err).NotTo(BeNil())
+			Expect(vaultapi.IsSnapshotRejected(err)).To(BeTrue())
+		})
 	})
 
 	Context("fail-closed", func() {

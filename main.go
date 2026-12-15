@@ -45,6 +45,12 @@ const publisherRetryInterval = 30 * time.Second
 // cost the incremental path exists to avoid.
 const attachedFullRebuildInterval = 10 * time.Minute
 
+// attachedWarmConcurrency bounds how many attached vaults load their snapshot
+// and catch up at the same time after the boot gate opens. Loading every
+// snapshot at once on a 12-vault instance spikes CPU and memory; the primary
+// vault is already served while these run.
+const attachedWarmConcurrency = 2
+
 // rebuildInterval is the minimum gap between full index rebuilds in the git-HEAD
 // refresh loop. A vault that commits continuously would otherwise re-read the whole
 // index on every commit; this bounds the rate at the cost of the tree trailing by at
@@ -250,8 +256,8 @@ func (a *application) attachedVaults(
 	}
 	attached := make([]attachedVault, 0, len(vaults))
 	for _, vault := range vaults {
-		// Each Build reads a whole vault, so a shutdown during startup must not
-		// wait for every remaining vault to finish.
+		// Construction is cheap, but a cancelled boot must not start attaching
+		// vaults it is about to abandon.
 		select {
 		case <-ctx.Done():
 			return nil, errors.Wrap(ctx, ctx.Err(), "attach vaults cancelled")
@@ -294,7 +300,11 @@ func (a *application) attachedVaults(
 // attachedWarmAndRefresh warms one attached vault in the background and then
 // keeps it current. It runs after the boot gate opens, so an attached vault's
 // snapshot load and catch-up never delay the primary vault's readiness.
-func (a *application) attachedWarmAndRefresh(extra attachedVault, build string) run.Func {
+func (a *application) attachedWarmAndRefresh(
+	extra attachedVault,
+	build string,
+	warmSem chan struct{},
+) run.Func {
 	return func(ctx context.Context) error {
 		state, stateErr := vaultapi.ScanPageState(extra.cfg)
 		if stateErr != nil {
@@ -308,8 +318,15 @@ func (a *application) attachedWarmAndRefresh(extra attachedVault, build string) 
 			)
 		}
 		extra.state = state
-		if err := vaultapi.WarmOrBuild(ctx, extra.index, extra.store, extra.snapshots, build); err != nil {
-			glog.Warningf("%s: %v", vaultapi.UnavailableLine(extra.cfg.VaultName), err)
+		select {
+		case warmSem <- struct{}{}:
+		case <-ctx.Done():
+			return nil
+		}
+		warmErr := vaultapi.WarmOrBuild(ctx, extra.index, extra.store, extra.snapshots, build)
+		<-warmSem
+		if warmErr != nil {
+			glog.Warningf("%s: %v", vaultapi.UnavailableLine(extra.cfg.VaultName), warmErr)
 		}
 		return a.attachedRefresh(extra)(ctx)
 	}
@@ -775,13 +792,14 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	))
 	glog.V(1).Infof("boot gate opened: first index published")
 
+	warmSem := make(chan struct{}, attachedWarmConcurrency)
 	runners := []run.Func{
 		a.refresh(index, store, feed, baselineStore),
 		a.publishTaskEvents(taskPublisher),
 		a.refreshLinks(links),
 	}
 	for _, extra := range attached {
-		runners = append(runners, a.attachedWarmAndRefresh(extra, build))
+		runners = append(runners, a.attachedWarmAndRefresh(extra, build, warmSem))
 	}
 	if a.IndexSnapshotDir != "" && build != "" {
 		runners = append(runners, a.persistIndexSnapshots(index, snapshots, attached, build))
