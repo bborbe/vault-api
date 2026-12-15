@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **a task page whose name contains `..` no longer fails the whole build.** vault-cli's index `ReadPage` rejects any name containing `..` even when it is a bare filename (e.g. a title quoting `go test ./pkg/...`); `taskBody` now reads that listed page's file directly instead of failing the build.
+
 ## v0.77.3
 
 - fix: **the boot gate opens once the primary vault is ready and attached vaults warm in the background.** On a multi-vault instance the gate waited for every attached vault's serial snapshot load/catch-up before answering `/readiness` 200; the background warm is bounded to `attachedWarmConcurrency` at a time. Empty vaults no longer discard their snapshot (`total == 0` guard in `pkg/index_snapshot.go` rejected 0 changed pages against a 0-page cap), so they stop full-building every restart; an empty snapshot is still rejected when pages exist at that commit.

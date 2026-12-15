@@ -1248,10 +1248,23 @@ func (i *Index) taskBody(
 	page *domain.Page,
 ) (string, error) {
 	full, err := pages.ReadPage(ctx, root, i.cfg.TasksDir, page.Name)
-	if err != nil {
+	if err == nil {
+		return string(full.Content), nil
+	}
+	// vault-cli's index ReadPage rejects any name containing "..", so a page
+	// the index already listed — e.g. a title quoting "go test ./pkg/..." —
+	// would fail the whole build. The name came from ListEntries (a bare file
+	// name), so read that file directly rather than rejecting a valid page.
+	if !strings.Contains(err.Error(), "invalid page name") ||
+		page.Name == "" || page.Name == "." || page.Name == ".." ||
+		strings.ContainsAny(page.Name, `/\`) {
 		return "", errors.Wrapf(ctx, err, "read body of task page %q", page.Name)
 	}
-	return string(full.Content), nil
+	content, readErr := os.ReadFile(filepath.Join(root, i.cfg.TasksDir, page.Name+".md"))
+	if readErr != nil {
+		return "", errors.Wrapf(ctx, readErr, "read body of task page %q", page.Name)
+	}
+	return body(content), nil
 }
 
 // metricsSessionIDs returns the session id of every recorded metrics session, in
