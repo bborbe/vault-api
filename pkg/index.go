@@ -142,9 +142,9 @@ type Index struct {
 	scanUnavailable bool
 	// exportErr and exportHead name the last snapshot export failure and the
 	// commit it tried, cleared by the next build that exports successfully. A
-	// build that falls back to the live working tree cannot publish (see
-	// publishIfUnmoved), so without these /readiness shows a service that looks
-	// merely slow while every rebuild is being abandoned.
+	// build that falls back to the live working tree publishes even when the tree
+	// moves while it reads (see publishIfUnmoved), so without these /readiness
+	// would show a healthy index while every build read the live tree.
 	exportErr  string
 	exportHead string
 	head       string
@@ -195,6 +195,13 @@ type Index struct {
 	// fresh read can answer from it instead of retrying into a 503 while commits keep
 	// landing. Guarded by mu.
 	publishedFromExport bool
+	// publishedFromFallback records that the last published set was read from the
+	// live working tree because the snapshot export of HEAD failed, and was
+	// published even though the tree moved while it read. The export is what pins
+	// a set to a commit, so when it fails the live tree is the only content there
+	// is; a fresh read can answer from that set instead of retrying into a 503
+	// while commits keep landing. Guarded by mu.
+	publishedFromFallback bool
 	// buildMu serializes every Build — the refresh loop's, the startup build's and
 	// RebuildFresh's alike. Without it two builds can overlap: one that read the
 	// tree before a fresh rebuild can publish its set after that rebuild returned,
@@ -574,6 +581,59 @@ func (i *Index) pageSetStable(root string, before treeState) bool {
 	return false
 }
 
+// publishMovedHead decides and logs what a build does when HEAD moved while it
+// read, and reports whether it may publish. The caller holds i.mu.
+//
+// A build that read the live working tree has pages that are a mix of two
+// commits, so publishing it would stamp the newer head over older content and
+// the refresh loop would never rebuild. A build that read an EXPORT is not in
+// that position: the export is the content of `head` exactly, so the set is
+// consistent and belongs to the head it names. Abandoning it there costs the
+// caller a 503 for no reason — measured 2026-12-03, the 17:15Z ownership run
+// failed with `fresh task read failed: context canceled` after two abandoned
+// rebuilds while git-ai-sync committed every ~40 s, so the metric went an hour
+// stale. Publishing it keeps the index behind the tree for one refresh tick,
+// which is what the loop is for.
+//
+// A build that fell back to the live working tree because the EXPORT FAILED is
+// published too. The export is what pins a set to a commit, and when it fails
+// deterministically (the commit tree carries no page directory) there is no
+// commit content to read at all: abandoning every build leaves the index
+// unadvancing and every fresh read at 503 index_not_fresh while git-ai-sync
+// keeps moving HEAD. The live tree is the only content there is, and the refresh
+// loop rebuilds on its next tick.
+func (i *Index) publishMovedHead(snap *buildSnapshot, current string) bool {
+	if !snap.fromExport && snap.exportFailure == nil {
+		glog.Warningf(
+			"index build abandoned: the tree moved while it was reading (%s -> %s); "+
+				"keeping the current index",
+			snap.head,
+			current,
+		)
+		return false
+	}
+	if snap.fromExport {
+		glog.Infof(
+			"index build published for %s although the tree moved to %s while it read; "+
+				"the export pins the content to %s and the refresh loop rebuilds on its next tick",
+			snap.head,
+			current,
+			snap.head,
+		)
+		return true
+	}
+	glog.Infof(
+		"index build published for %s although the tree moved to %s while it read; "+
+			"the export of %s failed (%v), so the build read the live working tree "+
+			"and the refresh loop rebuilds on its next tick",
+		snap.head,
+		current,
+		snap.head,
+		snap.exportFailure.err,
+	)
+	return true
+}
+
 // publishIfUnmoved swaps the read results in only if nothing committed and, on a
 // build that read the live tree, the tree did not move while it was reading. It
 // reports whether it published: an abandonment leaves the previous set in place,
@@ -596,33 +656,10 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 		return false
 	}
 	if current := ResolveHead(i.cfg.VaultPath); current != snap.head {
-		// A build that read the live working tree has pages that are a mix of two
-		// commits, so publishing it would stamp the newer head over older content and
-		// the refresh loop would never rebuild. A build that read an EXPORT is not in
-		// that position: the export is the content of `head` exactly, so the set is
-		// consistent and belongs to the head it names. Abandoning it there costs the
-		// caller a 503 for no reason — measured 2026-12-03, the 17:15Z ownership run
-		// failed with `fresh task read failed: context canceled` after two abandoned
-		// rebuilds while git-ai-sync committed every ~40 s, so the metric went an hour
-		// stale. Publishing it keeps the index behind the tree for one refresh tick,
-		// which is what the loop is for.
-		if !snap.fromExport {
+		if !i.publishMovedHead(snap, current) {
 			i.mu.Unlock()
-			glog.Warningf(
-				"index build abandoned: the tree moved while it was reading (%s -> %s); "+
-					"keeping the current index",
-				snap.head,
-				current,
-			)
 			return false
 		}
-		glog.Infof(
-			"index build published for %s although the tree moved to %s while it read; "+
-				"the export pins the content to %s and the refresh loop rebuilds on its next tick",
-			snap.head,
-			current,
-			snap.head,
-		)
 	}
 	// A first build has no previous rows to diff against: announcing every goal
 	// and topic as "changed" would flood the stream on every daemon start.
@@ -640,6 +677,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.generation++
 	i.publishes++
 	i.publishedFromExport = snap.fromExport
+	i.publishedFromFallback = !snap.fromExport && snap.exportFailure != nil
 	// A full build re-read every page, so the per-page stats the incremental path
 	// cached no longer describe what the index holds. Clearing them costs one
 	// re-apply per dirty page and stops a stale stat from skipping a page the

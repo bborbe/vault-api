@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the index keeps advancing when the snapshot export fails deterministically.** A commit whose tree carries no page directory makes every build fall back to the live working tree, and `publishIfUnmoved` abandoned each fallback build as soon as HEAD moved (git-ai-sync commits every ~40 s), so the index never advanced and every fresh read answered `503 index_not_fresh`. A live-tree build whose export failed now publishes instead of abandoning, and `RebuildFreshQuery` accepts it. Tests: `pkg/fresh_test.go`, `pkg/snapshot_test.go`.
+
 ## v0.77.4
 
 - fix: **a task page whose name contains `..` no longer fails the whole build.** vault-cli's index `ReadPage` rejects any name containing `..` even when it is a bare filename (e.g. a title quoting `go test ./pkg/...`); `taskBody` now reads that listed page's file directly instead of failing the build.
