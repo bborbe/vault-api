@@ -635,9 +635,10 @@ func (i *Index) publishMovedHead(snap *buildSnapshot, current string) bool {
 }
 
 // publishIfUnmoved swaps the read results in only if nothing committed and, on a
-// build that read the live tree, the tree did not move while it was reading. It
-// reports whether it published: an abandonment leaves the previous set in place,
-// so Build returns nil for both outcomes and this return value is what separates
+// build that read the live tree, either the tree did not move while it was
+// reading or the export of HEAD had failed (see publishMovedHead). It reports
+// whether it published: an abandonment leaves the previous set in place, so
+// Build returns nil for both outcomes and this return value is what separates
 // them.
 func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool {
 	i.mu.Lock()
