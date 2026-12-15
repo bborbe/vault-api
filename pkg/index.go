@@ -1248,10 +1248,46 @@ func (i *Index) taskBody(
 	page *domain.Page,
 ) (string, error) {
 	full, err := pages.ReadPage(ctx, root, i.cfg.TasksDir, page.Name)
-	if err != nil {
-		return "", errors.Wrapf(ctx, err, "read body of task page %q", page.Name)
+	if err == nil {
+		return string(full.Content), nil
 	}
-	return string(full.Content), nil
+	// vault-cli's index ReadPage rejects any bare name containing "..", so a
+	// page the index already listed — e.g. a title quoting "go test ./pkg/..." —
+	// would fail the whole build. Read that listed file directly when the name
+	// is a safe base name; the content is returned raw, as ReadPage does.
+	if strings.Contains(page.Name, "..") && isBarePageBaseName(page.Name) {
+		content, readErr := readContainedTaskFile(ctx, root, i.cfg.TasksDir, page.Name)
+		if readErr == nil {
+			return string(content), nil
+		}
+		return "", errors.Wrapf(ctx, readErr, "read body of task page %q", page.Name)
+	}
+	return "", errors.Wrapf(ctx, err, "read body of task page %q", page.Name)
+}
+
+// isBarePageBaseName reports whether name is a safe file base name: non-empty,
+// not a relative-path segment, and free of path separators.
+func isBarePageBaseName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`)
+}
+
+// readContainedTaskFile reads one task page file and rejects a symlink that
+// resolves outside the vault, matching the storage layer's containment check.
+func readContainedTaskFile(ctx context.Context, root, tasksDir, name string) ([]byte, error) {
+	path := filepath.Join(root, tasksDir, name+".md")
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	rel, err := filepath.Rel(resolvedRoot, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, errors.Errorf(ctx, "task page %q resolves outside the vault", name)
+	}
+	return os.ReadFile(resolved)
 }
 
 // metricsSessionIDs returns the session id of every recorded metrics session, in
