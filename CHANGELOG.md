@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.77.5
 
 - fix: **the index keeps advancing when the snapshot export fails deterministically.** A commit whose tree carries no page directory makes every build fall back to the live working tree, and `publishIfUnmoved` abandoned each fallback build as soon as HEAD moved (git-ai-sync commits every ~40 s), so the index never advanced and every fresh read answered `503 index_not_fresh`. A live-tree build whose export failed now publishes instead of abandoning, and `RebuildFreshQuery` accepts it. Tests: `pkg/fresh_test.go`, `pkg/snapshot_test.go`.
 
