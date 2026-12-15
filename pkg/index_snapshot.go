@@ -272,7 +272,10 @@ func (i *Index) WarmStart(
 		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "change set since %s: %v", base, err)
 	}
 	total := len(snap.Body.Tasks) + len(snap.Body.Goals) + len(snap.Body.Topics)
-	if total == 0 || float64(len(changed)) > MaxCatchUpRatio*float64(total) {
+	// An empty vault's snapshot has total 0; with no changed pages it is valid
+	// and must not be discarded (0 > 0 is false). Any changed page on an empty
+	// snapshot exceeds the cap and falls back to a full build, as before.
+	if float64(len(changed)) > MaxCatchUpRatio*float64(total) {
 		return 0, errors.Wrapf(
 			ctx,
 			ErrSnapshotRejected,
