@@ -141,6 +141,70 @@ var _ = Describe("Index snapshot", func() {
 		})
 	})
 
+	Context("empty-vault snapshot", func() {
+		It("accepts a snapshot with no rows and no changed pages", func() {
+			emptyVault, err := os.MkdirTemp("", "vault-api-empty")
+			Expect(err).To(BeNil())
+			defer func() { Expect(os.RemoveAll(emptyVault)).To(Succeed()) }()
+			Expect(os.MkdirAll(filepath.Join(emptyVault, "25 Tasks"), 0o700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(emptyVault, "24 Goals"), 0o700)).To(Succeed())
+			Expect(os.WriteFile(
+				filepath.Join(emptyVault, "README.md"), []byte("empty\n"), 0o600,
+			)).To(Succeed())
+			initGitRepo(emptyVault)
+			commitAll(emptyVault, "seed empty vault")
+
+			emptyCfg := vaultapi.Config{
+				VaultPath: emptyVault,
+				VaultName: "empty",
+				TasksDir:  "25 Tasks",
+				GoalsDir:  "24 Goals",
+			}
+			storageConfig := storage.DefaultConfig()
+			storageConfig.TasksDir = "25 Tasks"
+			storageConfig.GoalsDir = "24 Goals"
+			emptyStore := storage.NewPageStorage(storageConfig)
+			snap := &vaultapi.IndexSnapshot{
+				Header: vaultapi.IndexSnapshotHeader{
+					Format:      vaultapi.IndexSnapshotFormat,
+					Build:       build,
+					VaultName:   emptyCfg.VaultName,
+					VaultPath:   emptyCfg.VaultPath,
+					TasksDir:    emptyCfg.TasksDir,
+					GoalsDir:    emptyCfg.GoalsDir,
+					TopicsDir:   emptyCfg.TopicsDir,
+					IndexedHead: vaultapi.ResolveHead(emptyVault),
+					SavedAt:     time.Now(),
+				},
+			}
+			index := vaultapi.NewIndex(emptyCfg, vaultapi.NewNoopMetrics())
+			applied, err := index.WarmStart(ctx, emptyStore, snap, build)
+			Expect(err).To(BeNil())
+			Expect(applied).To(Equal(0))
+			Expect(index.Built()).To(BeTrue())
+		})
+
+		It("rejects an empty snapshot for a vault whose pages exist at that commit", func() {
+			snap := &vaultapi.IndexSnapshot{
+				Header: vaultapi.IndexSnapshotHeader{
+					Format:      vaultapi.IndexSnapshotFormat,
+					Build:       build,
+					VaultName:   cfg.VaultName,
+					VaultPath:   cfg.VaultPath,
+					TasksDir:    cfg.TasksDir,
+					GoalsDir:    cfg.GoalsDir,
+					TopicsDir:   cfg.TopicsDir,
+					IndexedHead: vaultapi.ResolveHead(vaultPath),
+					SavedAt:     time.Now(),
+				},
+			}
+			index := newIndex()
+			_, err := index.WarmStart(ctx, store, snap, build)
+			Expect(err).NotTo(BeNil())
+			Expect(vaultapi.IsSnapshotRejected(err)).To(BeTrue())
+		})
+	})
+
 	Context("fail-closed", func() {
 		// poison adds a row that exists in no vault: if the snapshot were served,
 		// it would show; after the full build every rejection must run, it cannot.
