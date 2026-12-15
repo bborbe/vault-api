@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.77.2
 
 - fix: **a goreleaser release binary keeps its build identity even though its checkout reports `vcs.modified=true`.** v0.77.1's fallback only applied when there was no VCS stamp; the actual release binary carries `vcs.revision` **and** `vcs.modified=true` (goreleaser builds from a dirty tree), so `BuildIdentity()` still returned `""` and every start logged `index snapshots disabled: this binary has no clean VCS stamp`. A release tag (not `""` and not `"dev"`) is now the identity whether the tree is clean or not; a dev build still needs a clean VCS stamp. Tests: `pkg/build_identity_internal_test.go` (release tag with `vcs.modified=true` returns the tag).
 
