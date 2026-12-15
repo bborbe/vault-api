@@ -24,7 +24,12 @@ var _ = Describe("Index task body with an ellipsis in the page name", func() {
 		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
 		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
 		name := "Verify go test .-pkg-... on head"
-		writeFile(tasksDir, name, taskFrontmatter("status: next", "phase: todo"))
+		writeFile(
+			tasksDir,
+			name,
+			taskFrontmatter("status: next", "phase: todo")+
+				"\n# Progress\n\n- [x] one\n- [ ] two\n",
+		)
 		initGitRepo(vaultPath)
 		commitAll(vaultPath, "seed")
 
@@ -43,5 +48,7 @@ var _ = Describe("Index task body with an ellipsis in the page name", func() {
 		Expect(warnings).To(Equal(0))
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Title).To(Equal(name))
+		Expect(items[0].Met).To(Equal("1/2"))
+		Expect(items[0].ProgressHash).NotTo(BeEmpty())
 	})
 })
