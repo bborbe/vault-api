@@ -14,16 +14,16 @@ import (
 // persisted index: a snapshot written by any other build is discarded, because
 // the row types it encodes may have changed shape.
 //
-// The release tag alone is not enough — every untagged build reports
-// version.Version "dev" — so the commit Go stamps into the binary is the core of
-// the identity. A build from a modified tree has no stable identity (two dirty
-// builds of one commit can differ) and returns "", which disables persistence
-// rather than risk a wrong decode.
+// A release tag is the identity on its own: it names a distinct build, and the
+// commit is appended only when the tree is clean. A goreleaser build reports
+// vcs.modified=true (its checkout is dirty during the build), so the dirty flag
+// must not disqualify a release tag.
 //
-// A goreleaser build carries no VCS stamp at all (it builds outside the git
-// checkout), so a binary without vcs.revision falls back to the link-time tag:
-// a release tag is a distinct build, while "dev" is not, so a dev build with no
-// VCS stamp still has no identity.
+// Every untagged build reports version.Version "dev", so a dev build needs a
+// clean VCS stamp: the commit Go stamps into the binary is its identity. A dev
+// build from a modified tree, or with no VCS stamp, has no stable identity (two
+// dirty builds of one commit can differ) and returns "", which disables
+// persistence rather than risk a wrong decode.
 func BuildIdentity() string {
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
@@ -43,13 +43,16 @@ func buildIdentityFrom(tag string, settings []debug.BuildSetting) string {
 			modified = setting.Value == "true"
 		}
 	}
-	if revision == "" {
-		if tag == "" || tag == "dev" {
-			return ""
+	// A release tag is a distinct build on its own. A goreleaser build reports
+	// vcs.modified=true (its checkout is not clean), so the dirty flag must not
+	// disqualify a release: only a dev build needs a clean VCS stamp.
+	if tag != "" && tag != "dev" {
+		if revision != "" && !modified {
+			return tag + "+" + revision
 		}
 		return tag
 	}
-	if modified {
+	if revision == "" || modified {
 		return ""
 	}
 	return tag + "+" + revision

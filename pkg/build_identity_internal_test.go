@@ -39,6 +39,11 @@ var _ = Describe("buildIdentityFrom", func() {
 		Expect(buildIdentityFrom("v0.75.0", nil)).To(Equal("v0.75.0"))
 	})
 
+	It("keeps the release tag when the build tree is dirty", func() {
+		// A goreleaser build reports vcs.modified=true; the tag is still the identity.
+		Expect(buildIdentityFrom("v0.77.1", settings("abc123", "true"))).To(Equal("v0.77.1"))
+	})
+
 	It("has no identity for a dev build without a VCS stamp", func() {
 		Expect(buildIdentityFrom("dev", nil)).To(BeEmpty())
 		Expect(buildIdentityFrom("", nil)).To(BeEmpty())
