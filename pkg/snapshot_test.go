@@ -133,4 +133,12 @@ var _ = Describe("snapshot export", func() {
 			Expect(open[0].Title).To(Equal("Alpha"))
 		},
 	)
+
+	It("names the vault on the export-failure warning token", func() {
+		// The primary's /readiness carries only the primary's export_error, so an
+		// attached vault's failed export is visible only on this line: it names the
+		// vault whose build failed, not the primary.
+		Expect(vaultapi.ExportFailureLine("seibert-personal")).
+			To(Equal("vault=seibert-personal index build reads the live working tree"))
+	})
 })

@@ -141,15 +141,66 @@ func registerClaimRoutes(api *mux.Router, claimDeps ClaimDeps, index *vaultapi.I
 		HandlerFunc(ReadClaimHandler(claimDeps, prScope))
 }
 
+// handleReadiness serves GET /readiness. Without a query parameter it answers
+// the primary vault's readiness — the body every caller that predates
+// per-vault readiness expects. `?vault=<name>` scopes the answer to one named
+// vault this instance serves: the primary when the name matches, otherwise an
+// attached vault, whose own readiness is otherwise only summarised in the
+// primary's `unavailable_vaults` (a name with no reason and no state fields).
 func handleReadiness(index *vaultapi.Index) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		vault, ok := readinessVault(w, r.URL.Query())
+		if !ok {
+			return
+		}
 		readiness := index.Readiness()
+		if vault != "" {
+			named, found := index.ReadinessFor(vault)
+			if !found {
+				writeJSON(w, http.StatusNotFound, map[string]string{
+					"error": "unknown_vault",
+					"vault": vault,
+				})
+				return
+			}
+			readiness = named
+		}
 		status := http.StatusOK
 		if !readiness.Ready {
 			status = http.StatusServiceUnavailable
 		}
 		writeJSON(w, status, readiness)
 	}
+}
+
+// readinessVault reads the optional ?vault= scope for GET /readiness. An absent
+// parameter means the primary vault. An unknown parameter, an empty value or a
+// multi-value spelling is refused rather than ignored: a typo that silently
+// answers for the primary reads exactly like a healthy primary, which is the
+// silent-wrongness this endpoint exists to remove.
+func readinessVault(w http.ResponseWriter, query url.Values) (string, bool) {
+	for name := range query {
+		if name != "vault" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error":  "unknown_filter",
+				"filter": name,
+			})
+			return "", false
+		}
+	}
+	if _, present := query["vault"]; !present {
+		return "", true
+	}
+	vaults := multiValues(query, "vault")
+	if len(vaults) != 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":  "invalid_filter",
+			"filter": "vault",
+			"reason": "vault names exactly one vault; omit the parameter to leave it unset",
+		})
+		return "", false
+	}
+	return vaults[0], true
 }
 
 // taskListFilters is every query parameter GET /api/v1/tasks serves. A parameter
@@ -770,7 +821,9 @@ func registerAPIRoutes(
 	api.Path("/goals/{id}/content").Methods(http.MethodGet).HandlerFunc(handleGetGoalDocument(deps))
 	api.Path("/topics").Methods(http.MethodGet).HandlerFunc(handleListTopics(index))
 	api.Path("/topics/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTopic(index))
-	api.Path("/topics/{id}/content").Methods(http.MethodGet).HandlerFunc(handleGetTopicDocument(deps))
+	api.Path("/topics/{id}/content").
+		Methods(http.MethodGet).
+		HandlerFunc(handleGetTopicDocument(deps))
 	registerEntityWriteRoutes(api, deps)
 	registerDailyNoteRoutes(api, deps)
 	api.Path("/folders").Methods(http.MethodGet).HandlerFunc(handleFolders(PageDeps{Links: links}))
