@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.77.4
 
 - fix: **a task page whose name contains `..` no longer fails the whole build.** vault-cli's index `ReadPage` rejects any name containing `..` even when it is a bare filename (e.g. a title quoting `go test ./pkg/...`); `taskBody` now reads that listed page's file directly instead of failing the build.
 
