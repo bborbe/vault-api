@@ -5,11 +5,9 @@
 package handler
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 
-	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/gorilla/mux"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
@@ -19,9 +17,9 @@ import (
 // record page as a typed DecisionItem.
 //
 // The route addresses the record by its filename stem, never by a vault path.
-// The body is returned byte-identical to the consumer's SplitFrontmatter body —
-// the newline immediately after the closing `---` is part of it, because the
-// consumer hashes that exact text and a trimmed body would hash differently.
+// The body is the page text after the closing frontmatter fence, including the
+// newline that ends the fence line, because the consumer hashes that exact
+// text and a trimmed body would hash differently.
 func handleGetDecision(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if vault := vaultParam(r); vault != "" && !deps.isPrimaryVault(vault) {
@@ -56,48 +54,39 @@ func handleGetDecision(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
-		raw := []byte(string(page.Content))
-		frontmatter, parseErr := storage.ParseFrontmatterMap(r.Context(), raw)
-		if parseErr != nil {
-			// A malformed frontmatter header is not an error for this route, matching
-			// the consumer's SplitFrontmatter: the fields read empty and the body is
-			// whatever the split rule returns.
-			frontmatter = nil
-		}
 		writeJSON(w, http.StatusOK, vaultapi.DecisionItem{
 			Name:          name,
-			RelatedTask:   frontmatterString(frontmatter, "related_task"),
-			AckedRevision: frontmatterString(frontmatter, "acked_revision"),
-			Body:          decisionBody(string(raw)),
+			RelatedTask:   page.GetString("related_task"),
+			AckedRevision: page.GetString("acked_revision"),
+			Body:          decisionBody(string(page.Content)),
 		})
 	}
 }
 
-// frontmatterString reads one frontmatter value as a string, empty when the key
-// is absent or null.
-func frontmatterString(frontmatter map[string]any, key string) string {
-	value, ok := frontmatter[key]
-	if !ok || value == nil {
-		return ""
-	}
-	if s, ok := value.(string); ok {
-		return s
-	}
-	return fmt.Sprint(value)
-}
-
-// decisionBody returns the page text after the closing frontmatter fence, using
-// the consumer's own SplitFrontmatter rule: a page that does not start with
-// `---`, or carries no closing fence, has no frontmatter and the whole text is
-// the body. The returned text includes the newline immediately after the closing
-// `---`, which the consumer's body hash covers.
+// decisionBody returns the page text after the closing frontmatter fence,
+// including the newline that ends the closing fence line — the text the
+// consumer's body hash covers.
+//
+// The fence is matched per line, never by substring search: a frontmatter value
+// containing `---` (a quoted command, a YAML block scalar) or a page whose first
+// line is `----` must not split the page at the wrong place. A page that does
+// not open with a `---` fence line, or carries no closing fence line, has no
+// frontmatter and the whole text is the body.
 func decisionBody(text string) string {
-	if !strings.HasPrefix(text, "---") {
+	lines := strings.SplitAfter(text, "\n")
+	if len(lines) == 0 || fenceLine([]byte(lines[0])) != "---" {
 		return text
 	}
-	parts := strings.SplitN(text, "---", 3)
-	if len(parts) < 3 {
-		return text
+	for i := 1; i < len(lines); i++ {
+		if fenceLine([]byte(lines[i])) != "---" {
+			continue
+		}
+		var body strings.Builder
+		body.WriteString(lines[i][len("---"):])
+		for _, rest := range lines[i+1:] {
+			body.WriteString(rest)
+		}
+		return body.String()
 	}
-	return parts[2]
+	return text
 }

@@ -132,6 +132,34 @@ var _ = Describe("Decision record route", func() {
 		Expect(body["body"]).To(Equal("\nBody\n"))
 	})
 
+	It("splits a frontmatter value containing --- at the fence, not mid-value", func() {
+		// A substring search for the closing fence would split inside the quoted
+		// value and serve the rest of the frontmatter as the body. The fence is
+		// matched per line, so the body starts after the closing fence line.
+		index, root := newVault(map[string]string{
+			"TDR 2026-12-04 - Dash In Value": "---\n" +
+				"related_task: Alpha\n" +
+				"aborted_reason: 'stale --- already shipped'\n" +
+				"acked_revision: abc123\n" +
+				"---\nBody line\n",
+		})
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.NewDateTime(2026, 12, 2, 12, 0, 0, 0, time.UTC))
+		router = handler.NewHandler(
+			ctx, index, newTestStore(), secret, root, "25 Tasks", "private-personal",
+			&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+		)
+
+		recorder := call("TDR 2026-12-04 - Dash In Value")
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+
+		var body map[string]any
+		Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+		Expect(body["related_task"]).To(Equal("Alpha"))
+		Expect(body["acked_revision"]).To(Equal("abc123"))
+		Expect(body["body"]).To(Equal("\nBody line\n"))
+	})
+
 	It("answers 404 for a record that does not exist", func() {
 		index, root := newVault(map[string]string{})
 		clock := libtime.NewCurrentDateTime()

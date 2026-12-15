@@ -51,6 +51,11 @@ const attachedFullRebuildInterval = 10 * time.Minute
 // vault is already served while these run.
 const attachedWarmConcurrency = 2
 
+// decisionsDirDefault is the directory decision record pages live in. vault-cli's
+// config carries no decisions dir, so an attached vault uses the same convention
+// the --decisions-dir flag defaults to.
+const decisionsDirDefault = "40 Decisions"
+
 // rebuildInterval is the minimum gap between full index rebuilds in the git-HEAD
 // refresh loop. A vault that commits continuously would otherwise re-read the whole
 // index on every commit; this bounds the rate at the cost of the tree trailing by at
@@ -281,7 +286,7 @@ func (a *application) attachedVaults(
 			TasksDir:     vault.GetTasksDir(),
 			GoalsDir:     vault.GetGoalsDir(),
 			TopicsDir:    vault.GetTopicsDir(),
-			DecisionsDir: "40 Decisions",
+			DecisionsDir: decisionsDirDefault,
 		}
 		storageConfig := storage.DefaultConfig()
 		storageConfig.TasksDir = cfg.TasksDir
