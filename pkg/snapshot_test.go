@@ -103,4 +103,42 @@ var _ = Describe("snapshot export", func() {
 		Expect(index.Readiness().ExportError).To(BeEmpty())
 		Expect(index.Readiness().ExportHead).To(BeEmpty())
 	})
+
+	It(
+		"publishes the live-tree build when the export fails deterministically and the tree moves",
+		func() {
+			// The commit tree carries no page directory while the live tree does, so the
+			// export fails deterministically and every build reads the live working tree.
+			// Abandoning such a build whenever HEAD moves leaves the index unadvancing —
+			// the 2026-12-11/12 outage — so it publishes the live tree instead.
+			Expect(os.WriteFile(filepath.Join(vaultPath, "ticker.txt"), []byte("seed\n"), 0o600)).
+				To(Succeed())
+			initAndCommit(vaultPath, "seed")
+			writeFile(tasksDir, "Alpha", taskFrontmatter(
+				"status: in_progress",
+				"phase: execution",
+				"task_identifier: 11111111-1111-1111-1111-111111111111",
+			))
+
+			moving := &headMovingStorage{
+				PageStorage: store,
+				vaultPath:   vaultPath,
+				newHead:     "bbbbbbbb",
+			}
+			Expect(index.Build(ctx, moving)).To(Succeed())
+			Expect(index.Built()).To(BeTrue())
+			Expect(index.Readiness().ExportError).NotTo(BeEmpty())
+			open, _, _ := index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+			Expect(open).To(HaveLen(1))
+			Expect(open[0].Title).To(Equal("Alpha"))
+		},
+	)
+
+	It("names the vault on the export-failure warning token", func() {
+		// The primary's /readiness carries only the primary's export_error, so an
+		// attached vault's failed export is visible only on this line: it names the
+		// vault whose build failed, not the primary.
+		Expect(vaultapi.ExportFailureLine("seibert-personal")).
+			To(Equal("vault=seibert-personal index build reads the live working tree"))
+	})
 })

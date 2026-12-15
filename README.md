@@ -17,7 +17,7 @@ Typed read API over an Obsidian vault working tree. It serves typed tasks and go
 | `GET/POST/DELETE /api/v1/tasks/{id}/claim` | Read, acquire or release a task claim |
 | `GET/POST/DELETE /api/v1/repos/{owner}/{repo}/claim` | Read, acquire or release a repository claim |
 | `GET/POST/DELETE /api/v1/repos/{owner}/{repo}/pulls/{number}/claim` | Read, acquire or release a per-pull-request claim |
-| `GET /readiness` | 200 with `vault`, `index_age_seconds`, `tree_age_seconds`, `head`, `warnings`; 503 until the first index build, and again whenever either freshness signal leaves `--stale-after` |
+| `GET /readiness` | 200 with `vault`, `index_age_seconds`, `tree_age_seconds`, `head`, `warnings`; 503 until the first index build, and again whenever either freshness signal leaves `--stale-after`. `?vault=<name>` scopes the answer to one named vault (the primary or an attached vault) |
 | `GET /healthz`, `/metrics`, `/setloglevel/{level}`, `/gc` | Fleet admin endpoints |
 
 List responses carry `items`, `total`, `warnings`, `index_age_seconds` and `vaults`. A file whose frontmatter does not parse, or whose `status`/`phase` is present but not a known value, is excluded from list results and counted in `warnings` — never coerced.
@@ -57,6 +57,8 @@ An attached-vault write needs a writer for that vault's tree, which only `LOCAL_
 The two ages are separate because they fail independently: a rebuild can fail on a live tree, and a tree can freeze under a perfectly healthy loop. The second is what catches a tree nothing advances — a frozen tree and a quiet one both leave the HEAD unmoved, so a pod comparing HEAD to HEAD sees nothing wrong while the tree falls arbitrarily far behind the remote.
 
 `--stale-after` defaults to `5m`, ten times the 30 s `--refresh-interval`; `0` disables the rule, which is what a local run against a tree nothing fetches wants. Because `/readiness` is the `readinessProbe` on every deployment, a pod whose tree stops being fetched leaves its Service endpoints rather than serving stale data — `/healthz` is untouched, so it is never restarted for it.
+
+`?vault=<name>` scopes the answer to one vault this instance serves: the primary when the name matches its own, otherwise the attached vault with that name. The named body is that vault's own readiness (the same fields, 200 or 503 by its own `ready`), which is how an attached vault's failure becomes visible: the unscoped primary body lists a failing attached vault only by name in `unavailable_vaults`, with no reason and no state fields. A name this instance does not serve answers `404 {"error":"unknown_vault","vault":"<name>"}`; an empty, repeated or comma-separated value answers `400 invalid_filter`, and an unknown query parameter answers `400 unknown_filter` — a typo that silently answered for the primary would read exactly like a healthy primary. The `pkg/snapshot.go` export-failure warning line names the failing vault (`vault=<name> index build reads the live working tree: cannot export HEAD …`), so an attached vault's export failure is identifiable in the log too.
 
 The inbound gate and the outbound git-rest credential are separate settings:
 

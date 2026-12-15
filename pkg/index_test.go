@@ -95,16 +95,16 @@ var _ = Describe("Index", func() {
 			"phase: execution",
 			"task_identifier: 11111111-1111-1111-1111-111111111111",
 		))
-		writeHead(vaultPath, "aaaaaaaa")
 		Expect(index.Build(ctx, store)).To(Succeed())
-		Expect(index.Head()).To(Equal("aaaaaaaa"))
+		Expect(index.Head()).To(Equal(""))
 
-		// The tree moves to bbbbbbbb while the next build is reading its pages.
-		// Publishing that build would stamp bbbbbbbb over aaaaaaaa content, and the
-		// HEAD-gated refresh loop would then see head == current and never rebuild.
+		// A repository appears (HEAD moves from none to bbbbbbbb) while the next build
+		// is reading its pages. Publishing that build would stamp bbbbbbbb over content
+		// read with no HEAD at all, and the HEAD-gated refresh loop would then see
+		// head == current and never rebuild.
 		moving := &headMovingStorage{PageStorage: store, vaultPath: vaultPath, newHead: "bbbbbbbb"}
 		Expect(index.Build(ctx, moving)).To(Succeed())
-		Expect(index.Head()).To(Equal("aaaaaaaa"))
+		Expect(index.Head()).To(Equal(""))
 
 		// The head stays behind the tree, so the refresh loop rebuilds and converges.
 		Expect(index.Build(ctx, store)).To(Succeed())
@@ -210,8 +210,11 @@ var _ = Describe("Index", func() {
 			"phase: execution",
 			"task_identifier: 11111111-1111-1111-1111-111111111111",
 		))
-		writeHead(vaultPath, "aaaaaaaa")
 
+		// No repository exists when the build starts, so it reads the live tree with no
+		// HEAD to export, and a repository appearing mid-read leaves it straddling a
+		// commit. A vault that HAS a resolvable HEAD whose export fails publishes the
+		// live tree instead — see the deterministic-export-failure specs.
 		moving := &headMovingStorage{PageStorage: store, vaultPath: vaultPath, newHead: "bbbbbbbb"}
 		Expect(index.Build(ctx, moving)).To(Succeed())
 		Expect(index.Built()).To(BeFalse())
