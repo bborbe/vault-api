@@ -153,8 +153,10 @@ func handleReadiness(index *vaultapi.Index) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		readiness := index.Readiness()
-		if vault != "" {
+		var readiness vaultapi.Readiness
+		if vault == "" {
+			readiness = index.Readiness()
+		} else {
 			named, found := index.ReadinessFor(vault)
 			if !found {
 				writeJSON(w, http.StatusNotFound, map[string]string{
