@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.81.0
 
 - fix: **Decision Record dedup, path choice and write are serialized per handler and fail closed on a store error.** A store read error now answers `500 read_failed` instead of falling through to a write; collision occupancy is read through `deps.store.ReadPage` (the same view the dedup scan reads); a per-handler mutex closes the check-then-write race. Tests: `pkg/handler/decision_records_test.go`.
 
