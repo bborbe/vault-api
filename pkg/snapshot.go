@@ -9,12 +9,16 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
+	"github.com/bborbe/errors"
+	"github.com/bborbe/run"
 	"github.com/golang/glog"
 )
 
@@ -47,19 +51,29 @@ type exportFailure struct {
 	err  error
 }
 
-// buildRootFor returns the directory a build should read, plus a cleanup for it.
+// buildRoot is what a build reads: the root directory, the cleanup that removes
+// it (nil when the build reads the live working tree), and — for an export —
+// the task pages already read into memory from the export stream.
+type buildRoot struct {
+	path      string
+	cleanup   func()
+	taskPages *taskPageSet
+}
+
+// buildRootFor returns the root a build should read, plus its cleanup.
 // When the vault is a git working tree at a resolvable HEAD the pages are
-// exported from that commit into a temporary directory, so the build reads the
-// commit rather than whatever the working tree currently holds; the cleanup
-// removes the export. It falls back to the live working tree — with no cleanup —
+// exported from that commit, so the build reads the commit rather than whatever
+// the working tree currently holds; the task pages stay in memory while the
+// remaining page directories are written to a temporary directory and the
+// cleanup removes it. It falls back to the live working tree — with no cleanup —
 // when the vault has no resolvable HEAD, git is unavailable, or the export keeps
 // failing, which is what keeps a local run against a plain directory working.
 //
-// The third return is the export failure, or nil when an export succeeded. The
+// The second return is the export failure, or nil when an export succeeded. The
 // caller stores it on the index so /readiness can name it.
-func (i *Index) buildRootFor(ctx context.Context, head string) (string, func(), *exportFailure) {
+func (i *Index) buildRootFor(ctx context.Context, head string) (buildRoot, *exportFailure) {
 	if head == "" {
-		return i.cfg.VaultPath, nil, nil
+		return buildRoot{path: i.cfg.VaultPath}, nil
 	}
 	attemptHead := head
 	var failure *exportFailure
@@ -69,7 +83,10 @@ func (i *Index) buildRootFor(ctx context.Context, head string) (string, func(), 
 			// down or has already answered, and a fresh build will follow.
 			select {
 			case <-ctx.Done():
-				return i.cfg.VaultPath, nil, &exportFailure{head: attemptHead, err: ctx.Err()}
+				return buildRoot{path: i.cfg.VaultPath}, &exportFailure{
+					head: attemptHead,
+					err:  ctx.Err(),
+				}
 			case <-time.After(exportRetryBackoff):
 			}
 			// The ref is the likeliest thing to have moved, and re-resolving it is
@@ -79,18 +96,25 @@ func (i *Index) buildRootFor(ctx context.Context, head string) (string, func(), 
 				attemptHead = current
 			}
 		}
-		dir, err := exportCommit(
+		dir, taskPages, err := exportCommit(
+			ctx,
 			i.cfg.VaultPath,
 			attemptHead,
+			i.cfg.TasksDir,
 			i.cfg.TasksDir,
 			i.cfg.GoalsDir,
 			i.cfg.TopicsDir,
 		)
 		if err == nil {
-			return dir, func() {
-				if err := os.RemoveAll(dir); err != nil {
-					glog.Warningf("index build snapshot cleanup failed for %s: %v", dir, err)
-				}
+			cleanupCtx := context.WithoutCancel(ctx)
+			return buildRoot{
+				path:      dir,
+				taskPages: taskPages,
+				cleanup: func() {
+					if err := removeExportTree(cleanupCtx, dir); err != nil {
+						glog.Warningf("index build snapshot cleanup failed for %s: %v", dir, err)
+					}
+				},
 			}, nil
 		}
 		failure = &exportFailure{head: attemptHead, err: err}
@@ -104,7 +128,7 @@ func (i *Index) buildRootFor(ctx context.Context, head string) (string, func(), 
 		failure.head,
 		failure.err,
 	)
-	return i.cfg.VaultPath, nil, failure
+	return buildRoot{path: i.cfg.VaultPath}, failure
 }
 
 // ExportFailureLine is the log token that names the vault whose index build
@@ -117,20 +141,25 @@ func ExportFailureLine(vault string) string {
 }
 
 // exportCommit writes the named paths of the given commit into a new temporary
-// directory and returns it. The export goes through the tar format rather than
-// `git archive | tar -x` so the service needs no tar binary: git is already in
-// the image, and one process is easier to bound and to fail.
-func exportCommit(vaultPath, head string, dirs ...string) (string, error) {
+// directory and returns it, plus the pages of captureDir read into memory. The
+// export goes through the tar format rather than `git archive | tar -x` so the
+// service needs no tar binary: git is already in the image, and one process is
+// easier to bound and to fail.
+func exportCommit(
+	ctx context.Context,
+	vaultPath, head, captureDir string,
+	dirs ...string,
+) (string, *taskPageSet, error) {
 	// git archive refuses the whole call when one pathspec matches nothing, so the
 	// directories that exist in the commit are resolved first. A vault whose task
 	// directory is absent at this commit is a configuration error, not an empty
 	// index, so it is reported rather than exported as nothing.
 	present, err := commitDirs(vaultPath, head, dirs...)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if len(present) == 0 {
-		return "", &exportError{
+		return "", nil, &exportError{
 			err:    os.ErrNotExist,
 			stderr: "none of the page directories exist at " + head,
 		}
@@ -139,17 +168,38 @@ func exportCommit(vaultPath, head string, dirs ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", &exportError{err: err, stderr: strings.TrimSpace(stderr.String())}
+		return "", nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", nil, &exportError{err: err, stderr: strings.TrimSpace(stderr.String())}
 	}
 	dir, err := os.MkdirTemp("", "vault-api-build-")
 	if err != nil {
-		return "", err
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return "", nil, err
 	}
-	if err := untar(bytes.NewReader(out), dir); err != nil {
-		_ = os.RemoveAll(dir)
-		return "", err
+	// The archive streams straight into the extraction: the tar bytes are never
+	// held in memory, and git's archive pass overlaps the file writes instead of
+	// running before them.
+	var taskPages *taskPageSet
+	if captureDir != "" {
+		taskPages = newTaskPageSet(time.Now().UTC())
+	}
+	if err := untar(ctx, stdout, dir, captureDir, taskPages); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = removeExportTree(context.WithoutCancel(ctx), dir)
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return "", nil, &exportError{err: err, stderr: msg}
+		}
+		return "", nil, err
+	}
+	if err := cmd.Wait(); err != nil {
+		_ = removeExportTree(context.WithoutCancel(ctx), dir)
+		return "", nil, &exportError{err: err, stderr: strings.TrimSpace(stderr.String())}
 	}
 	// git does not carry an empty directory, so a configured page directory with no
 	// pages at this commit would be missing from the export. The builders treat a
@@ -160,11 +210,14 @@ func exportCommit(vaultPath, head string, dirs ...string) (string, error) {
 			continue
 		}
 		if err := os.MkdirAll(filepath.Join(dir, pageDir), 0o750); err != nil {
-			_ = os.RemoveAll(dir)
-			return "", err
+			_ = removeExportTree(context.WithoutCancel(ctx), dir)
+			return "", nil, err
 		}
 	}
-	return dir, nil
+	if taskPages != nil {
+		taskPages.finish()
+	}
+	return dir, taskPages, nil
 }
 
 // commitDirs returns the subset of dirs that exist as directories at the given
@@ -194,8 +247,70 @@ func commitDirs(vaultPath, head string, dirs ...string) ([]string, error) {
 	return present, nil
 }
 
+// untarWorkers bounds how many exported files are written at once. The work is
+// I/O-bound — one parent check, open, write and close per page file, over ~16k
+// files for a full vault — so one worker per CPU cuts the sequential pass by an
+// order of magnitude while the number of open files stays bounded.
+func untarWorkers() int {
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	return workers
+}
+
+// untarJob is one regular file entry copied out of the tar stream, ready to be
+// written by a worker.
+type untarJob struct {
+	target string
+	data   []byte
+}
+
 // untar extracts a tar stream into dir, refusing entries that would escape it.
-func untar(r io.Reader, dir string) error {
+// The stream is read on the calling goroutine (tar.Reader is sequential) and
+// each entry's bytes are written by a bounded worker pool, so a full-vault
+// export no longer serializes ~16k open/write/close cycles. Top-level page files
+// under captureDir are kept in memory in taskPages instead of being written to
+// disk: the task directory holds the bulk of a vault's files, and materializing
+// and deleting them was the dominant cold-start cost.
+func untar(ctx context.Context, r io.Reader, dir, captureDir string, taskPages *taskPageSet) error {
+	workers := untarWorkers()
+	jobs := make(chan untarJob, workers*4)
+	funcs := make([]run.Func, 0, workers+1)
+	funcs = append(funcs, func(ctx context.Context) error {
+		defer close(jobs)
+		return readTarEntries(ctx, r, dir, captureDir, taskPages, jobs)
+	})
+	for w := 0; w < workers; w++ {
+		funcs = append(funcs, func(ctx context.Context) error {
+			for {
+				select {
+				case <-ctx.Done():
+					return errors.Wrap(ctx, ctx.Err(), "untar cancelled")
+				case job, ok := <-jobs:
+					if !ok {
+						return nil
+					}
+					if err := writeTarEntry(job); err != nil {
+						return err
+					}
+				}
+			}
+		})
+	}
+	return run.CancelOnFirstErrorWait(ctx, funcs...)
+}
+
+// readTarEntries walks the tar stream, validates every entry's target and
+// hands each regular file to the workers — or to taskPages when it is a
+// top-level page file of captureDir. It owns the jobs channel's close.
+func readTarEntries(
+	ctx context.Context,
+	r io.Reader,
+	dir, captureDir string,
+	taskPages *taskPageSet,
+	jobs chan<- untarJob,
+) error {
 	reader := tar.NewReader(r)
 	for {
 		header, err := reader.Next()
@@ -205,33 +320,186 @@ func untar(r io.Reader, dir string) error {
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(dir, filepath.Clean("/"+header.Name))
-		if !strings.HasPrefix(target, filepath.Clean(dir)+string(os.PathSeparator)) &&
-			target != filepath.Clean(dir) {
-			return &exportError{
-				err:    os.ErrInvalid,
-				stderr: "entry outside the export root: " + header.Name,
-			}
-		}
-		if header.Typeflag != tar.TypeReg {
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		if err := handleTarEntry(ctx, reader, header, dir, captureDir, taskPages, jobs); err != nil {
 			return err
 		}
-		file, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	}
+}
+
+// handleTarEntry validates one tar entry's target and dispatches it: a top-level
+// page file of captureDir goes to memory, a nested or non-markdown file under
+// captureDir is skipped, and every other regular file goes to the workers.
+func handleTarEntry(
+	ctx context.Context,
+	reader *tar.Reader,
+	header *tar.Header,
+	dir, captureDir string,
+	taskPages *taskPageSet,
+	jobs chan<- untarJob,
+) error {
+	rel := filepath.Clean("/" + header.Name)
+	target := filepath.Join(dir, rel)
+	if !withinDir(dir, target) {
+		return &exportError{
+			err:    os.ErrInvalid,
+			stderr: "entry outside the export root: " + header.Name,
+		}
+	}
+	if header.Typeflag != tar.TypeReg {
+		return nil
+	}
+	if name, isCapture, isNested := classifyExportEntry(rel, captureDir); isCapture ||
+		isNested {
+		if !isCapture || taskPages == nil {
+			// Nested files under the captured directory are never listed by
+			// the task build, so they are neither written nor retained.
+			return nil
+		}
+		data, err := readTarPayload(reader, header.Size)
 		if err != nil {
 			return err
 		}
-		// CopyN, not Copy: tar.Reader already bounds the entry to header.Size, so
-		// the two are equivalent here, and the explicit length keeps the copy
-		// bounded from the reader's own metadata.
-		if _, err := io.CopyN(file, reader, header.Size); err != nil {
-			_ = file.Close()
+		taskPages.add(name, data)
+		return nil
+	}
+	// The payload is read into a buffer before a worker opens the file, so a
+	// truncated stream fails the build without leaving a half-written page.
+	data, err := readTarPayload(reader, header.Size)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return errors.Wrap(ctx, ctx.Err(), "untar cancelled")
+	case jobs <- untarJob{target: target, data: data}:
+	}
+	return nil
+}
+
+// withinDir reports whether target is dir itself or a path beneath it.
+func withinDir(dir, target string) bool {
+	cleanDir := filepath.Clean(dir)
+	return target == cleanDir ||
+		strings.HasPrefix(target, cleanDir+string(os.PathSeparator))
+}
+
+// readTarPayload reads one entry's bytes from the tar stream.
+func readTarPayload(reader *tar.Reader, size int64) ([]byte, error) {
+	data := make([]byte, size)
+	if _, err := io.ReadFull(reader, data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// classifyExportEntry reports whether an export entry (its cleaned, leading-slash
+// path) is a top-level markdown page file of captureDir (captured into memory),
+// or a nested file under captureDir (skipped). Both are false when captureDir is
+// empty or the entry belongs to another directory.
+func classifyExportEntry(rel, captureDir string) (name string, isCapture, isNested bool) {
+	if captureDir == "" {
+		return "", false, false
+	}
+	prefix := filepath.Clean("/"+captureDir) + string(os.PathSeparator)
+	if !strings.HasPrefix(rel, prefix) {
+		return "", false, false
+	}
+	rest := strings.TrimPrefix(rel, prefix)
+	if strings.ContainsRune(rest, os.PathSeparator) {
+		return "", false, true
+	}
+	if !strings.HasSuffix(rest, ".md") {
+		return "", false, true
+	}
+	return strings.TrimSuffix(rest, ".md"), true, false
+}
+
+// writeTarEntry writes one extracted file, creating its parent directory if
+// needed.
+func writeTarEntry(job untarJob) error {
+	if err := os.MkdirAll(filepath.Dir(job.target), 0o750); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(job.target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(job.data); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+// removeExportTree removes an export directory the way untar created it: every
+// file in parallel, then the directories deepest first. os.RemoveAll walks and
+// unlinks one entry at a time, which is the second half of the export cost.
+func removeExportTree(ctx context.Context, dir string) error {
+	var files []string
+	var dirs []string
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			dirs = append(dirs, path)
+			return nil
+		}
+		files = append(files, path)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := removeFiles(ctx, files); err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := os.Remove(dirs[i]); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if err := file.Close(); err != nil {
-			return err
+	}
+	return nil
+}
+
+// removeFiles deletes the given files with a bounded worker pool. It uses the
+// same pool size as untar because removal is the same per-file I/O shape.
+func removeFiles(ctx context.Context, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	workers := untarWorkers()
+	if workers > len(files) {
+		workers = len(files)
+	}
+	jobs := make(chan string, len(files))
+	for _, file := range files {
+		jobs <- file
+	}
+	close(jobs)
+	funcs := make([]run.Func, 0, workers)
+	for w := 0; w < workers; w++ {
+		funcs = append(funcs, func(ctx context.Context) error {
+			return removeFileWorker(ctx, jobs)
+		})
+	}
+	return run.CancelOnFirstErrorWait(ctx, funcs...)
+}
+
+// removeFileWorker drains the jobs channel, deleting each file. A file already
+// gone is not an error: cleanup runs after the build and races nothing.
+func removeFileWorker(ctx context.Context, jobs <-chan string) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.Wrap(ctx, ctx.Err(), "remove export cancelled")
+		case file, ok := <-jobs:
+			if !ok {
+				return nil
+			}
+			if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
 	}
 }

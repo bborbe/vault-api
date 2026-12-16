@@ -413,7 +413,10 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 		return err
 	}
 	pages := newBuildPageIndex(store)
-	result, err := i.readPages(ctx, pages, snap.root)
+	result, err := i.readPages(ctx, pages, snap.root, snap.taskPages)
+	// The exported task bodies are held only for the read; dropping the set here
+	// makes the bulk of the export reclaimable as soon as the build finishes.
+	snap.taskPages = nil
 	if err != nil {
 		return err
 	}
@@ -440,6 +443,10 @@ type buildSnapshot struct {
 	before     treeState
 	fromExport bool
 	cleanup    func()
+	// taskPages holds the task pages read from the export stream into memory.
+	// nil when the build reads the live working tree, where the task pages are
+	// read from disk through the page index.
+	taskPages *taskPageSet
 	// exportFailure is set when this build could not export HEAD and is reading
 	// the live working tree instead. It is the reason a build that then gets
 	// abandoned never publishes, so it is carried past the build.
@@ -490,7 +497,11 @@ func (i *Index) snapshotBeforeReads(ctx context.Context) (*buildSnapshot, error)
 		generation: i.currentGeneration(),
 		head:       ResolveHead(i.cfg.VaultPath),
 	}
-	snap.root, snap.cleanup, snap.exportFailure = i.buildRootFor(ctx, snap.head)
+	root, exportFailure := i.buildRootFor(ctx, snap.head)
+	snap.root = root.path
+	snap.cleanup = root.cleanup
+	snap.taskPages = root.taskPages
+	snap.exportFailure = exportFailure
 	snap.fromExport = snap.cleanup != nil
 	// Recorded before the reads so a build that is then abandoned still leaves
 	// the reason on the index: the abandonment is the case where an operator
@@ -537,6 +548,7 @@ func (i *Index) readPages(
 	ctx context.Context,
 	pages pageindex.PageIndex,
 	root string,
+	taskPages *taskPageSet,
 ) (*buildResult, error) {
 	result := &buildResult{}
 	err := run.CancelOnFirstErrorWait(
@@ -547,6 +559,7 @@ func (i *Index) readPages(
 				ctx,
 				pages,
 				root,
+				taskPages,
 			)
 			return err
 		},
@@ -863,7 +876,11 @@ func (i *Index) buildTasks(
 	ctx context.Context,
 	pages pageindex.PageIndex,
 	root string,
+	taskPages *taskPageSet,
 ) ([]TaskItem, map[string]string, int, map[string]int, taskSets, error) {
+	if taskPages != nil {
+		return i.buildTasksFromExport(ctx, root, taskPages)
+	}
 	dir := filepath.Join(root, i.cfg.TasksDir)
 	files, err := listMarkdownFiles(dir)
 	if err != nil {
@@ -934,6 +951,145 @@ func (i *Index) buildTasks(
 	}
 
 	return tasks, invalid, warnings, byID, sets, nil
+}
+
+// exportedTaskOutcome is one exported task page's parse outcome. degraded marks
+// a page served in the degraded shape after its frontmatter failed to parse;
+// ok false is an excluded page that counts toward warnings.
+type exportedTaskOutcome struct {
+	name     string
+	item     TaskItem
+	reason   string
+	ok       bool
+	degraded bool
+}
+
+// buildTasksFromExport builds the task index from the pages captured in memory
+// during the export: one parallel parse per page, no disk read per page. The
+// outcome matches the page-index path: a page whose frontmatter does not parse
+// is served degraded when its status line is readable, an unknown status is
+// excluded with its reason, and degraded rows precede the parsed ones.
+func (i *Index) buildTasksFromExport(
+	ctx context.Context,
+	root string,
+	taskPages *taskPageSet,
+) ([]TaskItem, map[string]string, int, map[string]int, taskSets, error) {
+	names := taskPages.names
+	outcomes := make([]exportedTaskOutcome, len(names))
+	if err := i.parseExportedTasks(ctx, root, taskPages, outcomes); err != nil {
+		return nil, nil, 0, nil, taskSets{}, err
+	}
+
+	tasks := make([]TaskItem, 0, len(names))
+	invalid := make(map[string]string)
+	byID := make(map[string]int, len(names))
+	sets := newTaskSets()
+	warnings := 0
+	for _, outcome := range outcomes {
+		if !outcome.degraded {
+			continue
+		}
+		idx := len(tasks)
+		tasks = append(tasks, outcome.item)
+		registerTask(byID, sets, outcome.item, idx)
+	}
+	for _, outcome := range outcomes {
+		if outcome.degraded {
+			continue
+		}
+		if !outcome.ok {
+			warnings++
+			invalid[slugify(outcome.name)] = outcome.reason
+			invalid[outcome.name] = outcome.reason
+			continue
+		}
+		idx := len(tasks)
+		tasks = append(tasks, outcome.item)
+		registerTask(byID, sets, outcome.item, idx)
+	}
+	return tasks, invalid, warnings, byID, sets, nil
+}
+
+// parseExportedTasks parses every captured task page with a bounded worker pool
+// sized to GOMAXPROCS. Each worker writes only its own index of outcomes, so no
+// lock is needed; the first error cancels the remaining workers.
+func (i *Index) parseExportedTasks(
+	ctx context.Context,
+	root string,
+	taskPages *taskPageSet,
+	outcomes []exportedTaskOutcome,
+) error {
+	if len(taskPages.names) == 0 {
+		return nil
+	}
+	jobs := make(chan int, len(taskPages.names))
+	for idx := range taskPages.names {
+		jobs <- idx
+	}
+	close(jobs)
+	workers := parseWorkers(len(taskPages.names))
+	funcs := make([]run.Func, 0, workers)
+	for w := 0; w < workers; w++ {
+		funcs = append(funcs, func(ctx context.Context) error {
+			for {
+				select {
+				case <-ctx.Done():
+					return errors.Wrap(ctx, ctx.Err(), "parse exported task pages cancelled")
+				case idx, ok := <-jobs:
+					if !ok {
+						return nil
+					}
+					name := taskPages.names[idx]
+					outcomes[idx] = i.parseExportedTaskPage(
+						ctx,
+						root,
+						name,
+						taskPages.bodies[name],
+						taskPages.modified,
+					)
+				}
+			}
+		})
+	}
+	return run.CancelOnFirstErrorWait(ctx, funcs...)
+}
+
+// parseExportedTaskPage parses one in-memory task page into its projection. A
+// page whose frontmatter or Open Questions section does not parse is degraded
+// when its status line is readable — the page-index path excludes it and the
+// files loop degrades it — and is otherwise an excluded warning.
+func (i *Index) parseExportedTaskPage(
+	ctx context.Context,
+	root, name string,
+	content []byte,
+	modified time.Time,
+) exportedTaskOutcome {
+	page, questions, err := parseExportedTaskPageContent(
+		ctx,
+		root,
+		i.cfg.TasksDir,
+		name,
+		content,
+		&modified,
+	)
+	if err != nil {
+		glog.Warningf(
+			"skipping unreadable page %q in %q/%q: %v",
+			name,
+			root,
+			i.cfg.TasksDir,
+			err,
+		)
+		if item, ok := i.degradedTaskItemFromContent(name, root, content, &modified); ok {
+			return exportedTaskOutcome{name: name, item: item, ok: true, degraded: true}
+		}
+		return exportedTaskOutcome{name: name, reason: "unparseable frontmatter"}
+	}
+	item, reason, ok := i.taskItem(page, string(content), questions, root)
+	if !ok {
+		return exportedTaskOutcome{name: name, reason: reason}
+	}
+	return exportedTaskOutcome{name: name, item: item, ok: true}
 }
 
 // parsedTask is one task page's parse outcome, held by listing position so the
@@ -1460,6 +1616,22 @@ func (i *Index) degradedTaskItem(name, root string) (TaskItem, bool) {
 	if err != nil {
 		return TaskItem{}, false
 	}
+	var updatedAt *time.Time
+	if info, statErr := os.Stat(path); statErr == nil {
+		modified := info.ModTime()
+		updatedAt = &modified
+	}
+	return i.degradedTaskItemFromContent(name, root, content, updatedAt)
+}
+
+// degradedTaskItemFromContent builds the degraded row from a page's bytes,
+// which the export path already holds in memory.
+func (i *Index) degradedTaskItemFromContent(
+	name, root string,
+	content []byte,
+	updatedAt *time.Time,
+) (TaskItem, bool) {
+	path := filepath.Join(root, i.cfg.TasksDir, name+".md")
 	fields := scanFrontmatterFields(string(content))
 	rawStatus := fields["status"]
 	if rawStatus == "" {
@@ -1477,11 +1649,6 @@ func (i *Index) degradedTaskItem(name, root string) (TaskItem, bool) {
 		} else {
 			phaseRaw = rawPhase
 		}
-	}
-	var updatedAt *time.Time
-	if info, statErr := os.Stat(path); statErr == nil {
-		modified := info.ModTime()
-		updatedAt = &modified
 	}
 	return TaskItem{
 		ID:             name,
