@@ -2289,6 +2289,107 @@ func (i *Index) GetTopic(id string) (TopicItem, bool) {
 	return TopicItem{}, false
 }
 
+// HasVault reports whether this instance serves a vault with that name: the
+// primary when it matches, otherwise an attached vault. The comparison is
+// case-insensitive, matching every other vault-name lookup.
+func (i *Index) HasVault(vault string) bool {
+	if strings.EqualFold(vault, i.cfg.VaultName) {
+		return true
+	}
+	for _, extra := range i.attachedIndexes() {
+		if strings.EqualFold(extra.cfg.VaultName, vault) {
+			return true
+		}
+	}
+	return false
+}
+
+// GetGoalInVault resolves a goal id inside ONE named vault — the primary when
+// the name matches it, otherwise the attached vault carrying that name — and
+// returns the item with that vault's config so a caller can read the page from
+// its own tree. found is false both for a vault this instance does not serve
+// and for an id that vault does not hold; invalid carries that vault's
+// frontmatter verdict for a page it refused to index.
+func (i *Index) GetGoalInVault(vault, id string) (
+	item GoalItem, cfg Config, invalid string, found bool,
+) {
+	if strings.EqualFold(vault, i.cfg.VaultName) {
+		item, found, invalid = i.GetGoal(id)
+		if !found {
+			return GoalItem{}, Config{}, invalid, false
+		}
+		return item, i.cfg, "", true
+	}
+	for _, extra := range i.attachedIndexes() {
+		if !strings.EqualFold(extra.cfg.VaultName, vault) {
+			continue
+		}
+		item, found, invalid = extra.GetGoal(id)
+		if !found {
+			return GoalItem{}, Config{}, invalid, false
+		}
+		return item, extra.cfg, "", true
+	}
+	return GoalItem{}, Config{}, "", false
+}
+
+// GetTopicInVault resolves a topic id inside ONE named vault on the same terms
+// as GetGoalInVault.
+func (i *Index) GetTopicInVault(vault, id string) (
+	item TopicItem, cfg Config, found bool,
+) {
+	if strings.EqualFold(vault, i.cfg.VaultName) {
+		item, found = i.GetTopic(id)
+		if !found {
+			return TopicItem{}, Config{}, false
+		}
+		return item, i.cfg, true
+	}
+	for _, extra := range i.attachedIndexes() {
+		if !strings.EqualFold(extra.cfg.VaultName, vault) {
+			continue
+		}
+		item, found = extra.GetTopic(id)
+		if !found {
+			return TopicItem{}, Config{}, false
+		}
+		return item, extra.cfg, true
+	}
+	return TopicItem{}, Config{}, false
+}
+
+// GoalVaults returns every vault this instance serves that holds a goal with
+// the given id, the primary first and then each attached vault in attach order.
+// An empty result means no served vault holds the id. It is what an unqualified
+// read answers its 409 candidates from, so the list is never a guess.
+func (i *Index) GoalVaults(id string) []string {
+	vaults := make([]string, 0, 2)
+	if _, found, _ := i.GetGoal(id); found {
+		vaults = append(vaults, i.cfg.VaultName)
+	}
+	for _, extra := range i.attachedIndexes() {
+		if _, found, _ := extra.GetGoal(id); found {
+			vaults = append(vaults, extra.cfg.VaultName)
+		}
+	}
+	return vaults
+}
+
+// TopicVaults returns every vault this instance serves that holds a topic with
+// the given id, on the same terms as GoalVaults.
+func (i *Index) TopicVaults(id string) []string {
+	vaults := make([]string, 0, 2)
+	if _, found := i.GetTopic(id); found {
+		vaults = append(vaults, i.cfg.VaultName)
+	}
+	for _, extra := range i.attachedIndexes() {
+		if _, found := extra.GetTopic(id); found {
+			vaults = append(vaults, extra.cfg.VaultName)
+		}
+	}
+	return vaults
+}
+
 // Readiness reports whether the index is usable and how stale it is.
 //
 // Ready answers a narrower question than "did a build succeed once": it also
