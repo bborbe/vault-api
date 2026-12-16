@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.80.0
 
 - feat: **the `/content` routes are vault-addressed via `?vault=<name>`, and an unqualified colliding id is refused with `409 ambiguous_name` naming the candidate vaults.** `GET /api/v1/goals/{id}/content` and `GET /api/v1/topics/{id}/content` resolve the named vault's own page (primary or attached), so an id held by two vaults serves the requested vault's content instead of whichever vault the index reached first; an unqualified id held by exactly one vault still serves, an unqualified id held by more than one vault answers `409 {"error":"ambiguous_name","vaults":[…]}`, and an unknown `?vault=` answers 404 `unknown_vault`. Tests: `pkg/handler/goal_topic_content_vault_test.go`.
 
