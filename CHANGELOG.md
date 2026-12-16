@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.81.1
 
 - fix: **goal and topic writes with `?vault=<name>` resolve, read and write in that vault instead of answering `501 vault_write_unsupported`.** `loadEntityDocument` (`PATCH /api/v1/{goals,topics}/{id}`, `POST …/{id}/approve`, `DELETE …/{id}/fields/{key}`) now resolves the id through `GetGoalInVault`/`GetTopicInVault` inside the named vault alone, reads that vault's page from its own tree and persists through that vault's writer — the indexing writer of the attached vault announces the row change under that vault's name. An unknown vault answers 404 `unknown_vault`, an id the named vault does not hold answers 404 `not_found` even when the primary holds it, and a vault with no writer answers 503 `vault_write_unavailable`. `GET /api/v1/goals/{id}` and `/topics/{id}` honour `?vault=<name>` on the same terms, so a write can be read back per vault. Tests: `pkg/handler/goal_topic_multi_vault_write_test.go`.
 
