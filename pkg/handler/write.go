@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	lib "github.com/bborbe/agent"
@@ -69,6 +70,10 @@ type writeDeps struct {
 	publisher     publisher.TaskPublisher
 	gatewaySecret string
 	differ        vaultapi.Differ
+	// decisionRecordMu serializes a Decision Record dedup-check, path choice
+	// and write so two concurrent pushes cannot both miss the dedup key or pick
+	// the same collision suffix. One handler owns one mutex.
+	decisionRecordMu *sync.Mutex
 	// dailyDir is the vault-relative directory the daily-note route writes into.
 	// It comes from the index config rather than a parameter of NewHandler for the
 	// same reason goalsDir and topicsDir do: the directory is a property of the

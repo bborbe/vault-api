@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **Decision Record dedup, path choice and write are serialized per handler and fail closed on a store error.** A store read error now answers `500 read_failed` instead of falling through to a write; collision occupancy is read through `deps.store.ReadPage` (the same view the dedup scan reads); a per-handler mutex closes the check-then-write race. Tests: `pkg/handler/decision_records_test.go`.
+
+- feat: **`POST /api/v1/decision-records` creates a Decision Record page under `50 Knowledge Base/` or reuses the page an existing `dedup_key` already points at.** The caller sends `{title, dedup_key, content}`; the server owns the filename (`<date> - <sanitized title>.md`, ` (2)` suffix on collision) and writes the full markdown through git-rest. A non-empty `dedup_key` matching an existing page's frontmatter `dedup_key` (exact value equality, never a substring) answers `200 {"path": …, "created": false}` with no write; a fresh key answers `201 {"path": …, "created": true}`. Empty title or content answers `400`. Tests: `pkg/handler/decision_records_test.go` (fresh create, duplicate reuse with no second write, prefix non-match, unsafe-key reuse, collision suffix, empty title/content). Task: b37b43df-07ec-409c-9da9-7c2a45b7b7fa
+
 ## v0.80.0
 
 - feat: **the `/content` routes are vault-addressed via `?vault=<name>`, and an unqualified colliding id is refused with `409 ambiguous_name` naming the candidate vaults.** `GET /api/v1/goals/{id}/content` and `GET /api/v1/topics/{id}/content` resolve the named vault's own page (primary or attached), so an id held by two vaults serves the requested vault's content instead of whichever vault the index reached first; an unqualified id held by exactly one vault still serves, an unqualified id held by more than one vault answers `409 {"error":"ambiguous_name","vaults":[…]}`, and an unknown `?vault=` answers 404 `unknown_vault`. Tests: `pkg/handler/goal_topic_content_vault_test.go`.

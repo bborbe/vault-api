@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	libhttp "github.com/bborbe/http"
@@ -55,19 +56,20 @@ func NewHandler(
 	changes ...*stream.Hub,
 ) http.Handler {
 	deps := writeDeps{
-		index:         index,
-		store:         store,
-		vaultPath:     vaultPath,
-		tasksDir:      tasksDir,
-		goalsDir:      index.GoalsDir(),
-		topicsDir:     index.TopicsDir(),
-		vault:         vaultName,
-		writer:        writer,
-		clock:         clock,
-		publisher:     taskPublisher,
-		gatewaySecret: gatewaySecret,
-		dailyDir:      index.DailyDir(),
-		decisionsDir:  index.DecisionsDir(),
+		index:            index,
+		store:            store,
+		vaultPath:        vaultPath,
+		tasksDir:         tasksDir,
+		goalsDir:         index.GoalsDir(),
+		topicsDir:        index.TopicsDir(),
+		vault:            vaultName,
+		writer:           writer,
+		clock:            clock,
+		publisher:        taskPublisher,
+		gatewaySecret:    gatewaySecret,
+		dailyDir:         index.DailyDir(),
+		decisionsDir:     index.DecisionsDir(),
+		decisionRecordMu: &sync.Mutex{},
 		// The ref-qualified read needs nothing but the vault path, so it is
 		// constructed here rather than threaded through every caller.
 		differ: vaultapi.NewGitDiffer(vaultPath),
@@ -819,6 +821,12 @@ func registerAPIRoutes(
 	api.Path("/tasks/{id}/approve").Methods(http.MethodPost).HandlerFunc(handleApprove(deps))
 	registerFieldRoutes(api, deps)
 	api.Path("/merge").Methods(http.MethodPost).HandlerFunc(handleMerge(deps))
+	// Decision Record pages are addressed by title and dedup key — the server
+	// owns the `50 Knowledge Base/<date> - <title>.md` path — so a caller never
+	// names a vault file path (Typed Vault REST API Design §14).
+	api.Path("/decision-records").
+		Methods(http.MethodPost).
+		HandlerFunc(handleCreateDecisionRecord(deps))
 	api.Path("/goals").Methods(http.MethodGet).HandlerFunc(handleListGoals(index))
 	api.Path("/goals/{id}").Methods(http.MethodGet).HandlerFunc(handleGetGoal(index))
 	api.Path("/goals/{id}/content").Methods(http.MethodGet).HandlerFunc(handleGetGoalDocument(deps))
