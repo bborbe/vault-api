@@ -8,12 +8,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bborbe/errors"
+	"github.com/bborbe/run"
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	pageindex "github.com/bborbe/vault-cli/pkg/index"
@@ -526,35 +528,46 @@ type buildResult struct {
 // readPages reads the task, goal and topic pages under root into one result. A
 // failed read marks the index unbuilt so Readiness reports it while the previous
 // data keeps serving.
+//
+// The three directories are independent, so they build concurrently: tasks
+// dominate a vault (15,926 of 16,433 pages in private-personal), but goals and
+// topics no longer wait behind it. The first error cancels the other two builds.
+// Each closure writes its own fields of result, so no lock is needed.
 func (i *Index) readPages(
 	ctx context.Context,
 	pages pageindex.PageIndex,
 	root string,
 ) (*buildResult, error) {
 	result := &buildResult{}
-	var err error
-	result.tasks, result.invalidTasks, result.taskWarnings, result.taskByID, result.taskSets, err = i.buildTasks(
+	err := run.CancelOnFirstErrorWait(
 		ctx,
-		pages,
-		root,
-	)
-	if err != nil {
-		i.markUnbuilt()
-		return nil, err
-	}
-	result.goals, result.invalidGoals, result.goalWarnings, result.goalByID, err = i.buildGoals(
-		ctx,
-		pages,
-		root,
-	)
-	if err != nil {
-		i.markUnbuilt()
-		return nil, err
-	}
-	result.topics, result.invalidTopics, result.topicWarnings, result.topicByID, err = i.buildTopics(
-		ctx,
-		pages,
-		root,
+		func(ctx context.Context) error {
+			var err error
+			result.tasks, result.invalidTasks, result.taskWarnings, result.taskByID, result.taskSets, err = i.buildTasks(
+				ctx,
+				pages,
+				root,
+			)
+			return err
+		},
+		func(ctx context.Context) error {
+			var err error
+			result.goals, result.invalidGoals, result.goalWarnings, result.goalByID, err = i.buildGoals(
+				ctx,
+				pages,
+				root,
+			)
+			return err
+		},
+		func(ctx context.Context) error {
+			var err error
+			result.topics, result.invalidTopics, result.topicWarnings, result.topicByID, err = i.buildTopics(
+				ctx,
+				pages,
+				root,
+			)
+			return err
+		},
 	)
 	if err != nil {
 		i.markUnbuilt()
@@ -897,25 +910,98 @@ func (i *Index) buildTasks(
 		invalid[name] = "unparseable frontmatter"
 	}
 
-	for _, entry := range entries {
-		body, err := i.taskBody(ctx, pages, root, entry.Page)
-		if err != nil {
-			return nil, nil, 0, nil, taskSets{}, err
-		}
-		item, reason, ok := i.taskItem(entry.Page, body, entry.OpenQuestions, root)
-		if !ok {
+	// Parsing is CPU-bound (one file read, one frontmatter split and one
+	// projection per task page), so the pages are parsed by a bounded worker
+	// pool sized to GOMAXPROCS. Results land at their own listing position and
+	// are assembled in order afterwards, so the served order is identical to the
+	// sequential build.
+	parsed := make([]parsedTask, len(entries))
+	if err := i.parseTaskEntries(ctx, pages, root, entries, parsed); err != nil {
+		return nil, nil, 0, nil, taskSets{}, err
+	}
+	for idx, entry := range entries {
+		parsedEntry := parsed[idx]
+		if !parsedEntry.ok {
 			warnings++
-			invalid[slugify(entry.Page.Name)] = reason
-			invalid[entry.Page.Name] = reason
+			invalid[slugify(entry.Page.Name)] = parsedEntry.reason
+			invalid[entry.Page.Name] = parsedEntry.reason
 			continue
 		}
 
-		idx := len(tasks)
-		tasks = append(tasks, item)
-		registerTask(byID, sets, item, idx)
+		taskIdx := len(tasks)
+		tasks = append(tasks, parsedEntry.item)
+		registerTask(byID, sets, parsedEntry.item, taskIdx)
 	}
 
 	return tasks, invalid, warnings, byID, sets, nil
+}
+
+// parsedTask is one task page's parse outcome, held by listing position so the
+// parallel parse assembles in the same order a sequential read would.
+type parsedTask struct {
+	item   TaskItem
+	reason string
+	ok     bool
+}
+
+// parseTaskEntries parses every task entry with a bounded worker pool sized to
+// GOMAXPROCS: the work is CPU-bound (file read + frontmatter split + projection
+// per page). Each worker writes only its own index of parsed, so no lock is
+// needed; the first error cancels the remaining workers and fails the build, as
+// the sequential loop did.
+func (i *Index) parseTaskEntries(
+	ctx context.Context,
+	pages pageindex.PageIndex,
+	root string,
+	entries []*pageindex.Entry,
+	parsed []parsedTask,
+) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	jobs := make(chan int, len(entries))
+	for idx := range entries {
+		jobs <- idx
+	}
+	close(jobs)
+	workers := parseWorkers(len(entries))
+	funcs := make([]run.Func, 0, workers)
+	for w := 0; w < workers; w++ {
+		funcs = append(funcs, func(ctx context.Context) error {
+			for {
+				select {
+				case <-ctx.Done():
+					return errors.Wrap(ctx, ctx.Err(), "parse task pages cancelled")
+				case idx, ok := <-jobs:
+					if !ok {
+						return nil
+					}
+					entry := entries[idx]
+					body, err := i.taskBody(ctx, pages, root, entry.Page)
+					if err != nil {
+						return err
+					}
+					item, reason, ok := i.taskItem(entry.Page, body, entry.OpenQuestions, root)
+					parsed[idx] = parsedTask{item: item, reason: reason, ok: ok}
+				}
+			}
+		})
+	}
+	return run.CancelOnFirstErrorWait(ctx, funcs...)
+}
+
+// parseWorkers bounds how many task pages are parsed at once: one per CPU
+// (GOMAXPROCS) because parsing is CPU-bound, capped at the page count so a tiny
+// vault does not spawn idle workers.
+func parseWorkers(pageCount int) int {
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > pageCount {
+		workers = pageCount
+	}
+	return workers
 }
 
 // registerTask records one task's lookup keys and filter sets at position idx.

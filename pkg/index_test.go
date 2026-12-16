@@ -6,9 +6,11 @@ package vaultapi_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/bborbe/vault-cli/pkg/domain"
@@ -87,6 +89,29 @@ var _ = Describe("Index", func() {
 
 		byGoal, _, _ := index.QueryTasks(vaultapi.TaskFilter{Goal: "Some Goal"})
 		Expect(byGoal).To(HaveLen(1))
+	})
+
+	It("parses every task page concurrently and keeps the listing order and warnings", func() {
+		const validPages = 40
+		for n := 0; n < validPages; n++ {
+			writeFile(tasksDir, fmt.Sprintf("Task-%02d", n), taskFrontmatter(
+				"status: in_progress",
+				"phase: execution",
+				fmt.Sprintf("task_identifier: 00000000-0000-0000-0000-%012d", n),
+			))
+		}
+		writeFile(tasksDir, "Task-10-bad", taskFrontmatter(
+			"status: unknown_status",
+			"phase: execution",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(warnings).To(Equal(1))
+		Expect(items).To(HaveLen(validPages))
+		for n := 0; n < validPages; n++ {
+			Expect(items[n].Title).To(Equal(fmt.Sprintf("Task-%02d", n)))
+		}
 	})
 
 	It("abandons a build whose reads straddle a commit instead of stamping the newer head", func() {
@@ -1083,16 +1108,21 @@ var _ = Describe("FetchAge", func() {
 })
 
 type testMetrics struct {
+	mu        sync.Mutex
 	reads     map[string]int64
 	openTasks map[vaultapi.OpenTaskKey]int
 	setCalls  int
 }
 
 func (m *testMetrics) AddFileReads(kind string, count int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.reads[kind] += count
 }
 
 func (m *testMetrics) SetOpenTasks(counts map[vaultapi.OpenTaskKey]int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.setCalls++
 	m.openTasks = counts
 }
@@ -1183,7 +1213,7 @@ type headMovingStorage struct {
 	storage.PageStorage
 	vaultPath string
 	newHead   string
-	moved     bool
+	moved     sync.Once
 }
 
 func (s *headMovingStorage) ReadPage(
@@ -1192,10 +1222,9 @@ func (s *headMovingStorage) ReadPage(
 	pagesDir string,
 	name string,
 ) (*domain.Page, error) {
-	if !s.moved {
-		s.moved = true
+	s.moved.Do(func() {
 		writeHead(s.vaultPath, s.newHead)
-	}
+	})
 	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
 }
 
@@ -1205,15 +1234,13 @@ type contentWritingStorage struct {
 	storage.PageStorage
 	path    string
 	content string
-	written bool
+	written sync.Once
 }
 
 func (s *contentWritingStorage) touch() {
-	if s.written {
-		return
-	}
-	s.written = true
-	Expect(os.WriteFile(s.path, []byte(s.content), 0o600)).To(Succeed())
+	s.written.Do(func() {
+		Expect(os.WriteFile(s.path, []byte(s.content), 0o600)).To(Succeed())
+	})
 }
 
 func (s *contentWritingStorage) ListPages(
