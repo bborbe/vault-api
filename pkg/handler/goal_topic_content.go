@@ -42,16 +42,35 @@ type TopicDocument struct {
 }
 
 // handleGetGoalDocument serves GET /api/v1/goals/{id}/content.
+//
+// The route is vault-addressed: `?vault=<name>` serves that vault's page. An
+// unqualified id held by exactly one served vault still serves, while an id
+// held by more than one vault is refused with a 409 naming the candidates
+// rather than silently resolved to whichever vault the index reached first.
 func handleGetGoalDocument(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := mux.Vars(r)["id"]
-		item, found, invalid := deps.index.GetGoal(id)
+		vault := vaultParam(r)
+		if vault != "" && !deps.index.HasVault(vault) {
+			writeUnknownVault(w, vault)
+			return
+		}
+		target, ok := contentVault(w, vault, deps.index.GoalVaults(id))
+		if !ok {
+			return
+		}
+		if target == "" {
+			_, _, invalid := deps.index.GetGoal(id)
+			writeMissingPage(w, invalid, id)
+			return
+		}
+		item, cfg, invalid, found := deps.index.GetGoalInVault(target, id)
 		if !found {
 			writeMissingPage(w, invalid, id)
 			return
 		}
 		frontmatter, body, ok := readPageDocument(
-			r.Context(), w, deps, deps.goalsDir, item.Path,
+			r.Context(), w, deps, cfg.VaultPath, cfg.GoalsDir, item.Path,
 		)
 		if !ok {
 			return
@@ -60,17 +79,31 @@ func handleGetGoalDocument(deps writeDeps) http.HandlerFunc {
 	}
 }
 
-// handleGetTopicDocument serves GET /api/v1/topics/{id}/content.
+// handleGetTopicDocument serves GET /api/v1/topics/{id}/content on the same
+// vault-addressed terms as handleGetGoalDocument.
 func handleGetTopicDocument(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := mux.Vars(r)["id"]
-		item, found := deps.index.GetTopic(id)
+		vault := vaultParam(r)
+		if vault != "" && !deps.index.HasVault(vault) {
+			writeUnknownVault(w, vault)
+			return
+		}
+		target, ok := contentVault(w, vault, deps.index.TopicVaults(id))
+		if !ok {
+			return
+		}
+		if target == "" {
+			writeMissingPage(w, "", id)
+			return
+		}
+		item, cfg, found := deps.index.GetTopicInVault(target, id)
 		if !found {
 			writeMissingPage(w, "", id)
 			return
 		}
 		frontmatter, body, ok := readPageDocument(
-			r.Context(), w, deps, deps.topicsDir, item.Path,
+			r.Context(), w, deps, cfg.VaultPath, cfg.TopicsDir, item.Path,
 		)
 		if !ok {
 			return
@@ -81,6 +114,43 @@ func handleGetTopicDocument(deps writeDeps) http.HandlerFunc {
 			Members:     declaredMembers(body),
 		})
 	}
+}
+
+// contentVault picks the vault a /content read addresses and answers the
+// request itself when the choice cannot be made.
+//
+// A named vault is served as given (the caller has already checked it is one
+// this instance serves). An unqualified read resolves to the single vault that
+// holds the id, so an existing caller whose id is unique keeps working
+// unchanged; an id held by more than one vault is refused with a 409 naming
+// every candidate rather than a silent pick. An empty target with ok true means
+// no served vault holds the id, and the caller answers not_found.
+func contentVault(w http.ResponseWriter, vault string, candidates []string) (string, bool) {
+	if vault != "" {
+		return vault, true
+	}
+	switch len(candidates) {
+	case 0:
+		return "", true
+	case 1:
+		return candidates[0], true
+	default:
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  "ambiguous_name",
+			"vaults": candidates,
+		})
+		return "", false
+	}
+}
+
+// writeUnknownVault answers a ?vault= name this instance does not serve. It is
+// refused rather than falling back to the primary: a typo that silently serves
+// the primary reads exactly like the vault the caller meant.
+func writeUnknownVault(w http.ResponseWriter, vault string) {
+	writeJSON(w, http.StatusNotFound, map[string]string{
+		"error": "unknown_vault",
+		"vault": vault,
+	})
 }
 
 // writeMissingPage answers a goal or topic that the index does not hold. An
@@ -106,14 +176,17 @@ func writeMissingPage(w http.ResponseWriter, invalid string, id string) {
 // The read goes through the page storage rather than the filesystem, so it
 // increments vault_api_file_reads_total{kind="page_read"} like every other
 // document read — that counter is what a verification run discriminates on.
+// vaultPath is the tree the page lives in: the primary's for an unqualified
+// primary read, an attached vault's for a vault-qualified one.
 func readPageDocument(
 	ctx context.Context,
 	w http.ResponseWriter,
 	deps writeDeps,
+	vaultPath string,
 	dir string,
 	path string,
 ) (map[string]any, string, bool) {
-	page, err := deps.store.ReadPage(ctx, deps.vaultPath, dir, pageBaseName(path))
+	page, err := deps.store.ReadPage(ctx, vaultPath, dir, pageBaseName(path))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error":  "read_failed",

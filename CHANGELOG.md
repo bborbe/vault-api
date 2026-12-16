@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **the `/content` routes are vault-addressed via `?vault=<name>`, and an unqualified colliding id is refused with `409 ambiguous_name` naming the candidate vaults.** `GET /api/v1/goals/{id}/content` and `GET /api/v1/topics/{id}/content` resolve the named vault's own page (primary or attached), so an id held by two vaults serves the requested vault's content instead of whichever vault the index reached first; an unqualified id held by exactly one vault still serves, an unqualified id held by more than one vault answers `409 {"error":"ambiguous_name","vaults":[…]}`, and an unknown `?vault=` answers 404 `unknown_vault`. Tests: `pkg/handler/goal_topic_content_vault_test.go`.
+
 ## v0.79.1
 
 - perf: **a cold index build reads the exported task pages from memory instead of writing ~16k files to disk and reading them back through the page index.** Measured on a frozen vault at `de62ae03` (16,118 tasks, 275 MB): the sequential untar of the export took 6.4–9.3 s and its cleanup 2.1–3.4 s, and vault-cli's page-index cold build (`ListEntries`) another 1.8–3.0 s. The export now streams `git archive` straight into a tar reader: top-level task pages are parsed from the stream in a bounded worker pool (`GOMAXPROCS`, the same pattern as the parallel parse) and never touch the disk, while goals, topics and nested files are still extracted to the temporary directory by a bounded worker pool (`removeExportTree` removes them the same way). `snapshotBeforeReads` fell to 0.93–1.25 s and cleanup to 0.06–0.07 s (was 7.7–10.6 s + 2.1–3.4 s); task parsing took 0.33–0.42 s and no `ListEntries` runs for tasks. Served output is unchanged: 16,118 tasks, warnings 1, same id-set sha256 and identical goals/topics responses. Peak RSS 532–543 MiB (baseline 1065 MiB, since the tar is no longer held in memory). Tests: `pkg/task_pages_test.go` (exported pages served without page-storage reads, degraded/excluded unparseable pages, nested files ignored), `pkg/task_pages_internal_test.go` (entry classification, listing order).
