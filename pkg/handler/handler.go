@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	libhttp "github.com/bborbe/http"
@@ -55,19 +56,20 @@ func NewHandler(
 	changes ...*stream.Hub,
 ) http.Handler {
 	deps := writeDeps{
-		index:         index,
-		store:         store,
-		vaultPath:     vaultPath,
-		tasksDir:      tasksDir,
-		goalsDir:      index.GoalsDir(),
-		topicsDir:     index.TopicsDir(),
-		vault:         vaultName,
-		writer:        writer,
-		clock:         clock,
-		publisher:     taskPublisher,
-		gatewaySecret: gatewaySecret,
-		dailyDir:      index.DailyDir(),
-		decisionsDir:  index.DecisionsDir(),
+		index:            index,
+		store:            store,
+		vaultPath:        vaultPath,
+		tasksDir:         tasksDir,
+		goalsDir:         index.GoalsDir(),
+		topicsDir:        index.TopicsDir(),
+		vault:            vaultName,
+		writer:           writer,
+		clock:            clock,
+		publisher:        taskPublisher,
+		gatewaySecret:    gatewaySecret,
+		dailyDir:         index.DailyDir(),
+		decisionsDir:     index.DecisionsDir(),
+		decisionRecordMu: &sync.Mutex{},
 		// The ref-qualified read needs nothing but the vault path, so it is
 		// constructed here rather than threaded through every caller.
 		differ: vaultapi.NewGitDiffer(vaultPath),

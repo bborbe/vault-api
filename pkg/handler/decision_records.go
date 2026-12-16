@@ -8,10 +8,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	vaultapi "github.com/bborbe/vault-api/pkg"
 )
 
 // knowledgeBaseDir is the vault directory Decision Record pages live in.
@@ -55,6 +56,12 @@ type decisionRecordCreateResponse struct {
 // the operator's `vault-cli decision ack` to the wrong page. The filename is
 // `<date> - <sanitized title>.md` with a numeric suffix on collision — the shape
 // the existing Decision Record pages carry.
+//
+// ⚠️ The dedup lookup, the collision choice and the write run under
+// deps.decisionRecordMu, and every read goes through deps.store — the same
+// vault view the index reads. A store error fails the request closed rather
+// than falling through to a write: a lookup that could not answer must never
+// produce a duplicate page.
 func handleCreateDecisionRecord(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -75,14 +82,33 @@ func handleCreateDecisionRecord(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
-		if existing, ok := findDecisionRecordByDedupKey(ctx, deps, request.DedupKey); ok {
+
+		deps.decisionRecordMu.Lock()
+		defer deps.decisionRecordMu.Unlock()
+
+		existing, found, err := findDecisionRecordByDedupKey(ctx, deps, request.DedupKey)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"error":  "read_failed",
+				"reason": err.Error(),
+			})
+			return
+		}
+		if found {
 			writeJSON(w, http.StatusOK, decisionRecordCreateResponse{
 				Path:    knowledgeBaseDir + "/" + existing + ".md",
 				Created: false,
 			})
 			return
 		}
-		path := chooseDecisionRecordPath(deps, title)
+		path, err := chooseDecisionRecordPath(ctx, deps, title)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"error":  "read_failed",
+				"reason": err.Error(),
+			})
+			return
+		}
 		if err := deps.writer.WriteFile(ctx, path, []byte(request.Content)); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{
 				"error":  "git_rest_failed",
@@ -100,46 +126,52 @@ func handleCreateDecisionRecord(deps writeDeps) http.HandlerFunc {
 
 // findDecisionRecordByDedupKey scans the knowledge base for a page whose
 // frontmatter carries this exact dedup key, returning the page's filename stem.
+// A store error is returned, never swallowed: the caller fails the request
+// closed rather than risk a duplicate page.
 func findDecisionRecordByDedupKey(
 	ctx context.Context,
 	deps writeDeps,
 	dedupKey string,
-) (string, bool) {
+) (string, bool, error) {
 	key := strings.TrimSpace(dedupKey)
 	if key == "" {
-		return "", false
+		return "", false, nil
 	}
 	pages, err := deps.store.ListPages(ctx, deps.vaultPath, knowledgeBaseDir)
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
 	for _, page := range pages {
 		if page.GetString("dedup_key") == key {
-			return page.Name, true
+			return page.Name, true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
 }
 
 // chooseDecisionRecordPath picks the vault-relative path for a new Decision
-// Record, suffixing ` (2)`, ` (3)` … while the name is taken.
-func chooseDecisionRecordPath(deps writeDeps, title string) string {
+// Record, suffixing ` (2)`, ` (3)` … while the name is taken. Occupancy is
+// read through deps.store, the same view the dedup lookup reads.
+func chooseDecisionRecordPath(
+	ctx context.Context,
+	deps writeDeps,
+	title string,
+) (string, error) {
 	date := deps.clock.Now().Time().Format("2006-01-02")
 	base := date + " - " + sanitizeDecisionRecordFilename(title)
-	path := filepath.ToSlash(filepath.Join(knowledgeBaseDir, base+".md"))
-	for suffix := 2; decisionRecordFileExists(deps.vaultPath, path); suffix++ {
-		path = filepath.ToSlash(
-			filepath.Join(knowledgeBaseDir, fmt.Sprintf("%s (%d).md", base, suffix)),
-		)
+	for suffix := 1; ; suffix++ {
+		stem := base
+		if suffix > 1 {
+			stem = fmt.Sprintf("%s (%d)", base, suffix)
+		}
+		_, err := deps.store.ReadPage(ctx, deps.vaultPath, knowledgeBaseDir, stem)
+		if err != nil {
+			if vaultapi.IsNotFound(err) {
+				return filepath.ToSlash(filepath.Join(knowledgeBaseDir, stem+".md")), nil
+			}
+			return "", err
+		}
 	}
-	return path
-}
-
-// decisionRecordFileExists reports whether the vault-relative path names an
-// existing file.
-func decisionRecordFileExists(vaultPath, relative string) bool {
-	info, err := os.Stat(filepath.Join(vaultPath, filepath.FromSlash(relative)))
-	return err == nil && !info.IsDir()
 }
 
 // decisionRecordFilenameUnsafe matches every character a filename should not

@@ -158,7 +158,7 @@ var _ = Describe("Decision Record endpoint", func() {
 	})
 
 	It("suffixes the filename when the chosen path is already taken", func() {
-		seedDecision("2026-10-23 - Migrate the probe VM.md", "---\n---\n")
+		seedDecision("2026-10-23 - Migrate the probe VM.md", "---\nstatus: proposed\n---\n\nbody\n")
 
 		recorder := post(
 			`{"title":"Migrate the probe VM","dedup_key":"fresh","content":"---\ndedup_key: fresh\n---\n"}`,
