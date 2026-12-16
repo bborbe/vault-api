@@ -67,6 +67,7 @@ func NewHandler(
 		publisher:     taskPublisher,
 		gatewaySecret: gatewaySecret,
 		dailyDir:      index.DailyDir(),
+		decisionsDir:  index.DecisionsDir(),
 		// The ref-qualified read needs nothing but the vault path, so it is
 		// constructed here rather than threaded through every caller.
 		differ: vaultapi.NewGitDiffer(vaultPath),
@@ -826,6 +827,7 @@ func registerAPIRoutes(
 	api.Path("/topics/{id}/content").
 		Methods(http.MethodGet).
 		HandlerFunc(handleGetTopicDocument(deps))
+	api.Path("/decisions/{name}").Methods(http.MethodGet).HandlerFunc(handleGetDecision(deps))
 	registerEntityWriteRoutes(api, deps)
 	registerDailyNoteRoutes(api, deps)
 	api.Path("/folders").Methods(http.MethodGet).HandlerFunc(handleFolders(PageDeps{Links: links}))

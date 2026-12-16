@@ -202,6 +202,37 @@ type TaskItem struct {
 	// terms as CreatedDate. Its first ten characters are the window date
 	// claude-supervisor's UnclaimableWindowDate truncates to.
 	JobStartedAt *string `json:"job_started_at,omitempty"`
+	// TaskIdentifier is the page's `task_identifier:` as written — the join key a
+	// decision record's `related_task:` names. ID carries the same value when the
+	// page records one and falls back to the filename slug when it does not, so
+	// this field is the raw frontmatter reading: empty on a page that never
+	// recorded an identifier, never the slug.
+	TaskIdentifier string `json:"task_identifier"`
+	// RequiredDecision is the page's `required_decision:` — the name of the
+	// decision record that alone can mark this task accepted, empty when the page
+	// names none.
+	RequiredDecision string `json:"required_decision"`
+	// WideReachDecision is the page's `wide_reach_decision:` — the mark that makes
+	// a task wait without a record, carried verbatim (the consumer reads
+	// `pending`).
+	WideReachDecision string `json:"wide_reach_decision"`
+}
+
+// DecisionItem is the typed projection of one `40 Decisions` record page. It is
+// served by GET /api/v1/decisions/{name}.
+type DecisionItem struct {
+	// Name is the record's filename stem, the identifier the route addresses.
+	Name string `json:"name"`
+	// RelatedTask is the page's `related_task:` — the task the record decides on.
+	RelatedTask string `json:"related_task"`
+	// AckedRevision is the page's `acked_revision:` — the revision of the record
+	// the operator acked. The consumer compares it against a hash of Body.
+	AckedRevision string `json:"acked_revision"`
+	// Body is the page text after the closing frontmatter fence, byte-identical
+	// to the consumer's SplitFrontmatter body — including the newline immediately
+	// after the closing `---`. When the page carries no frontmatter block the
+	// whole text is the body, matching SplitFrontmatter.
+	Body string `json:"body"`
 }
 
 // IsTerminalStatus reports whether a task status ends the task's life. The vault

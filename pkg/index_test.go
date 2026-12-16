@@ -466,6 +466,7 @@ var _ = Describe("Index", func() {
 			{
 				ID:                     "11111111-1111-1111-1111-111111111111",
 				TaskIdentifierPrevious: "00000000-0000-0000-0000-000000000000",
+				TaskIdentifier:         "11111111-1111-1111-1111-111111111111",
 				Title:                  "Alpha",
 				Path:                   "25 Tasks/Alpha.md",
 				Status:                 "in_progress",
