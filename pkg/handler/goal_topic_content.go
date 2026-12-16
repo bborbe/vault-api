@@ -11,9 +11,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gorilla/mux"
-
 	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/gorilla/mux"
 )
 
 // GoalDocument is one goal page read in full: the parsed frontmatter block and

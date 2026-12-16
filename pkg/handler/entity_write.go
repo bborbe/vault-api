@@ -14,6 +14,7 @@ import (
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/gorilla/mux"
 
+	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/rules"
 )
 
@@ -55,6 +56,11 @@ type entityDocument struct {
 	// changed because a removal is not a value: PatchFrontmatter renders a nil
 	// value as `key: null`, which leaves the key present.
 	cleared map[string]bool
+	// vault and writer record where the page lives, so a write to an attached
+	// vault lands in that vault's own tree through its own writer (and its
+	// indexing wrapper announces the change under that vault's name).
+	vault  string
+	writer gitrest.Client
 }
 
 // set records a frontmatter change; only changed keys are written back.
@@ -78,12 +84,12 @@ func (d *entityDocument) clear(key string) {
 // loadEntityDocument resolves a goal/topic id to its page, reads it and parses
 // its frontmatter. It writes the failure response and reports whether to go on.
 //
-// Goal and topic writes serve the primary vault only: the id resolves through the
-// primary index and the page is read from the primary tree. A write that names
-// another vault is refused rather than silently landing here — the caller asked
-// for one vault, and answering with another vault's page (or 404ing because the
-// primary happens to hold no such id) would be the wrong-vault write that task
-// writes no longer make.
+// vault names the vault the caller is writing to: empty means the primary vault,
+// the only one this instance wrote to before multi-vault writes existed. A named
+// vault is resolved inside that vault alone, never by falling back to the
+// primary: an id the named vault does not hold is a 404 even when the primary
+// holds the same id, because a write must not land in a vault the caller did not
+// name.
 func loadEntityDocument(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -92,35 +98,56 @@ func loadEntityDocument(
 	id string,
 	vault string,
 ) (entityDocument, bool) {
-	if !deps.isPrimaryVault(vault) {
-		writeJSON(w, http.StatusNotImplemented, map[string]string{
-			"error":  "vault_write_unsupported",
-			"reason": "goal and topic writes serve the primary vault only",
-			"vault":  vault,
-		})
-		return entityDocument{}, false
-	}
-	var path, title, dir, invalid string
-	found := false
-	switch kind {
-	case kindGoal:
-		item, ok, inv := deps.index.GetGoal(id)
-		found, path, title, dir, invalid = ok, item.Path, item.Title, deps.goalsDir, inv
-	case kindTopic:
-		item, ok := deps.index.GetTopic(id)
-		found, path, title, dir = ok, item.Path, item.Title, deps.topicsDir
+	var (
+		path, title, dir, invalid string
+		vaultPath, vaultName      string
+		writer                    gitrest.Client
+		found                     bool
+	)
+	if deps.isPrimaryVault(vault) {
+		vaultPath, vaultName, writer = deps.vaultPath, deps.vault, deps.writer
+		switch kind {
+		case kindGoal:
+			item, ok, inv := deps.index.GetGoal(id)
+			found, path, title, dir, invalid = ok, item.Path, item.Title, deps.goalsDir, inv
+		case kindTopic:
+			item, ok := deps.index.GetTopic(id)
+			found, path, title, dir = ok, item.Path, item.Title, deps.topicsDir
+		}
+	} else {
+		if !deps.index.HasVault(vault) {
+			writeUnknownVault(w, vault)
+			return entityDocument{}, false
+		}
+		switch kind {
+		case kindGoal:
+			item, cfg, inv, ok := deps.index.GetGoalInVault(vault, id)
+			found, path, title, dir, invalid = ok, item.Path, item.Title, cfg.GoalsDir, inv
+			vaultPath, vaultName = cfg.VaultPath, cfg.VaultName
+		case kindTopic:
+			item, cfg, ok := deps.index.GetTopicInVault(vault, id)
+			found, path, title, dir = ok, item.Path, item.Title, cfg.TopicsDir
+			vaultPath, vaultName = cfg.VaultPath, cfg.VaultName
+		}
 	}
 	if !found {
-		if invalid != "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-				"error": "invalid_frontmatter", "reason": invalid, "path": id,
+		writeMissingPage(w, invalid, id)
+		return entityDocument{}, false
+	}
+	if writer == nil {
+		var ok bool
+		writer, ok = deps.writerFor(vault)
+		if !ok {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error":  "vault_write_unavailable",
+				"reason": "this instance has no writer for the named vault",
+				"vault":  vault,
+				"path":   path,
 			})
 			return entityDocument{}, false
 		}
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
-		return entityDocument{}, false
 	}
-	page, err := deps.store.ReadPage(ctx, deps.vaultPath, dir, title)
+	page, err := deps.store.ReadPage(ctx, vaultPath, dir, title)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error": "read_failed", "reason": err.Error(), "path": path,
@@ -140,12 +167,26 @@ func loadEntityDocument(
 		raw:         raw,
 		frontmatter: frontmatter,
 		changed:     map[string]any{},
+		vault:       vaultName,
+		writer:      writer,
 	}, true
 }
 
 // persist renders the changed keys into the original bytes and hands the file to
-// git-rest. It answers its own failures.
-func (d *entityDocument) persist(ctx context.Context, w http.ResponseWriter, deps writeDeps) bool {
+// git-rest through the writer of the vault the document was loaded from, so a
+// page held by an attached vault is committed to that vault's tree and its
+// indexing wrapper announces the change under that vault's name. It answers its
+// own failures.
+func (d *entityDocument) persist(ctx context.Context, w http.ResponseWriter) bool {
+	if d.writer == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error":  "vault_write_unavailable",
+			"reason": "this document was loaded for reading and has no writer",
+			"vault":  d.vault,
+			"path":   d.path,
+		})
+		return false
+	}
 	rendered, err := storage.PatchFrontmatter(ctx, d.changed, string(d.raw))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
@@ -163,7 +204,7 @@ func (d *entityDocument) persist(ctx context.Context, w http.ResponseWriter, dep
 		}
 		rendered = string(renderedBytes)
 	}
-	if err := deps.writer.WriteFile(ctx, d.path, []byte(rendered)); err != nil {
+	if err := d.writer.WriteFile(ctx, d.path, []byte(rendered)); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{
 			"error": "git_rest_failed", "reason": err.Error(), "path": d.path,
 		})
@@ -197,7 +238,7 @@ func handlePatchEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
 		for key, value := range request {
 			document.set(key, value)
 		}
-		if !document.persist(ctx, w, deps) {
+		if !document.persist(ctx, w) {
 			return
 		}
 		writeJSON(w, http.StatusOK, document.frontmatter)
@@ -329,7 +370,7 @@ func handleApproveEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
 		document.set("approved_by", request.ApprovedBy)
 		document.set("approved_at", now)
 		document.set("phase", "planning")
-		if !document.persist(ctx, w, deps) {
+		if !document.persist(ctx, w) {
 			return
 		}
 		writeJSON(w, http.StatusOK, document.frontmatter)
@@ -362,7 +403,7 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 			return
 		}
 		clearKeyAndFlagProvenance(document.clear, key)
-		if !document.persist(ctx, w, deps) {
+		if !document.persist(ctx, w) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)

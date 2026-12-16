@@ -562,10 +562,27 @@ func handleListGoals(index *vaultapi.Index) http.HandlerFunc {
 	}
 }
 
-func handleGetGoal(index *vaultapi.Index) http.HandlerFunc {
+// handleGetGoal resolves one goal by identifier or filename slug. A `?vault=`
+// name is served from that vault alone: a vault this instance does not serve is
+// a 404 unknown_vault, and an id the named vault does not hold is a 404 even
+// when the primary holds the same id. An unnamed read stays on the primary.
+func handleGetGoal(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := mux.Vars(r)["id"]
-		item, found, invalid := index.GetGoal(id)
+		if vault := vaultParam(r); vault != "" && !deps.isPrimaryVault(vault) {
+			if !deps.index.HasVault(vault) {
+				writeUnknownVault(w, vault)
+				return
+			}
+			item, _, invalid, found := deps.index.GetGoalInVault(vault, id)
+			if !found {
+				writeMissingPage(w, invalid, id)
+				return
+			}
+			writeJSON(w, http.StatusOK, item)
+			return
+		}
+		item, found, invalid := deps.index.GetGoal(id)
 		if found {
 			writeJSON(w, http.StatusOK, item)
 			return
@@ -639,12 +656,27 @@ func writeGoalTopicList[T any](
 	})
 }
 
-// handleGetTopic resolves one topic by identifier or filename slug. It exists so
-// a consumer needs no page read to resolve a topic's flag or recorded manager
-// session — the same two fields /goals/{id} now serves.
-func handleGetTopic(index *vaultapi.Index) http.HandlerFunc {
+// handleGetTopic resolves one topic by identifier or filename slug, on the same
+// vault-addressed terms as handleGetGoal. It exists so a consumer needs no page
+// read to resolve a topic's flag or recorded manager session — the same two
+// fields /goals/{id} serves.
+func handleGetTopic(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		item, found := index.GetTopic(mux.Vars(r)["id"])
+		id := mux.Vars(r)["id"]
+		if vault := vaultParam(r); vault != "" && !deps.isPrimaryVault(vault) {
+			if !deps.index.HasVault(vault) {
+				writeUnknownVault(w, vault)
+				return
+			}
+			item, _, found := deps.index.GetTopicInVault(vault, id)
+			if !found {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+				return
+			}
+			writeJSON(w, http.StatusOK, item)
+			return
+		}
+		item, found := deps.index.GetTopic(id)
 		if !found {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 			return
@@ -828,10 +860,10 @@ func registerAPIRoutes(
 		Methods(http.MethodPost).
 		HandlerFunc(handleCreateDecisionRecord(deps))
 	api.Path("/goals").Methods(http.MethodGet).HandlerFunc(handleListGoals(index))
-	api.Path("/goals/{id}").Methods(http.MethodGet).HandlerFunc(handleGetGoal(index))
+	api.Path("/goals/{id}").Methods(http.MethodGet).HandlerFunc(handleGetGoal(deps))
 	api.Path("/goals/{id}/content").Methods(http.MethodGet).HandlerFunc(handleGetGoalDocument(deps))
 	api.Path("/topics").Methods(http.MethodGet).HandlerFunc(handleListTopics(index))
-	api.Path("/topics/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTopic(index))
+	api.Path("/topics/{id}").Methods(http.MethodGet).HandlerFunc(handleGetTopic(deps))
 	api.Path("/topics/{id}/content").
 		Methods(http.MethodGet).
 		HandlerFunc(handleGetTopicDocument(deps))
