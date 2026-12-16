@@ -401,18 +401,18 @@ var _ = Describe("Multi-vault task writes", func() {
 		Expect(primaryWriter.calls).To(BeEmpty())
 	})
 
-	It("refuses a goal write naming a non-primary vault", func() {
-		// Goal and topic writes resolve through the primary index and read the
-		// primary tree, so a named non-primary vault is refused rather than
-		// answered with the primary's page.
+	It("serves a goal write naming a non-primary vault instead of refusing it with 501", func() {
+		// Goal and topic writes now resolve inside the named vault, so the old
+		// primary-only 501 is gone; an id the named vault does not hold is a 404.
 		recorder := call(
 			http.MethodPatch,
 			"/api/v1/goals/"+url.PathEscape("Some Goal"),
 			"private-trading",
 			`{"flag":true}`,
 		)
-		Expect(recorder.Code).To(Equal(http.StatusNotImplemented), recorder.Body.String())
-		Expect(recorder.Body.String()).To(ContainSubstring("vault_write_unsupported"))
+		Expect(recorder.Code).To(Equal(http.StatusNotFound), recorder.Body.String())
+		Expect(recorder.Body.String()).ToNot(ContainSubstring("vault_write_unsupported"))
+		Expect(recorder.Body.String()).To(ContainSubstring("not_found"))
 		Expect(primaryWriter.calls).To(BeEmpty())
 	})
 
