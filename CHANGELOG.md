@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`TaskItem` carries `goal_loop`, `target` and `shipping` as typed fields.** `goal_loop` (bool), `target` (string pointer) and `shipping` (bool) are projected from the same parsed task page as the other board fields, so a consumer reads the open-decision fields off the list projection instead of the record endpoint's untyped frontmatter map. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 69fe6916-5314-49a6-b023-9c7fb065a5c3
+
 ## v0.82.2
 
 - fix: **an empty vault whose page directories hold only `.gitkeep` placeholders loads its persisted index snapshot instead of discarding it and full-building every start.** `validateEmptySnapshot` counted every `git ls-tree` path under the page dirs as a page, while the index lists only `.md` pages, so `seibert-data` (two `.gitkeep` files, 0 `.md` pages) rejected its valid empty snapshot with `empty snapshot for a vault with pages`. The check now counts only `.md` paths. Tests: `pkg/index_snapshot_test.go`. Task: ece12df3-b8d8-4b67-8513-a8a5922e5688

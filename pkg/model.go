@@ -150,6 +150,14 @@ type TaskItem struct {
 	// Launcher is the page's `launcher:` — the launcher family the row opens
 	// under. Served on the same terms as Cwd.
 	Launcher *string `json:"launcher,omitempty"`
+	// GoalLoop is the page's `goal_loop:` — the open decision refuses a row that
+	// carries it, so the field is served typed instead of read out of the record
+	// endpoint's untyped frontmatter map.
+	GoalLoop bool `json:"goal_loop"`
+	// Target is the page's `target:` — the spawn target the open decision reads.
+	Target *string `json:"target,omitempty"`
+	// Shipping is the page's `shipping:` — the open decision's shipping flag.
+	Shipping bool `json:"shipping"`
 	// MetricsSessions is the `session_id` of every entry in the page's
 	// `metrics_sessions` list, in page order, always non-nil so a page recording
 	// none serialises as [] rather than null. A row can record several sessions,
