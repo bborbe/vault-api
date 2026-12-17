@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.82.0
 
 - feat: **goal and topic list items carry `topics` and `metrics_sessions` as typed fields.** `GoalItem` gains `topics` (the page's frontmatter `topics:` list, raw with wikilink brackets like `goals`) and `metrics_sessions` (the session ids in `metrics_sessions`, always `[]` when none), and `TopicItem` gains `metrics_sessions` on the same terms — so attention-controller's goal-topic resolver and headless-manager census read them from the projection instead of parsing frontmatter themselves. Tests: `pkg/index_test.go`.
 
