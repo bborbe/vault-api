@@ -1812,22 +1812,29 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 	if themes == nil {
 		themes = []string{}
 	}
+	goal := domain.NewGoal(page.RawMap(), page.FileMetadata, page.Content)
+	topics := goal.Topics()
+	if topics == nil {
+		topics = []string{}
+	}
 	id := page.GetString("goal_identifier")
 	if id == "" {
 		id = slugify(page.Name)
 	}
 	return GoalItem{
-		ID:       id,
-		Title:    page.Name,
-		Path:     relPath(root, page.FilePath),
-		Status:   page.GetString("status"),
-		Phase:    page.GetString("phase"),
-		Themes:   themes,
-		Assignee: page.Assignee(),
-		Priority: int(page.Priority()),
-		Vault:    i.cfg.VaultName,
-		Flag:     page.Flag(),
-		Running:  page.GetBool("running"),
+		ID:              id,
+		Title:           page.Name,
+		Path:            relPath(root, page.FilePath),
+		Status:          page.GetString("status"),
+		Phase:           page.GetString("phase"),
+		Themes:          themes,
+		Topics:          topics,
+		MetricsSessions: metricsSessionIDs(goal.MetricsSessions()),
+		Assignee:        page.Assignee(),
+		Priority:        int(page.Priority()),
+		Vault:           i.cfg.VaultName,
+		Flag:            page.Flag(),
+		Running:         page.GetBool("running"),
 		// Presence, not value: `page.Get` returns nil for an absent key, so an
 		// explicit `running: false` and a page with no `running` key stay
 		// distinguishable. GetBool collapses both to false.
@@ -1866,18 +1873,20 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 	if themes == nil {
 		themes = []string{}
 	}
+	topic := domain.NewTopic(page.RawMap(), page.FileMetadata, page.Content)
 	return TopicItem{
-		ID:       id,
-		Title:    page.Name,
-		Path:     relPath(root, page.FilePath),
-		Status:   page.GetString("status"),
-		Phase:    page.GetString("phase"),
-		Goals:    goals,
-		Themes:   themes,
-		Assignee: page.Assignee(),
-		Priority: int(page.Priority()),
-		Vault:    i.cfg.VaultName,
-		Flag:     page.Flag(),
+		ID:              id,
+		Title:           page.Name,
+		Path:            relPath(root, page.FilePath),
+		Status:          page.GetString("status"),
+		Phase:           page.GetString("phase"),
+		Goals:           goals,
+		Themes:          themes,
+		MetricsSessions: metricsSessionIDs(topic.MetricsSessions()),
+		Assignee:        page.Assignee(),
+		Priority:        int(page.Priority()),
+		Vault:           i.cfg.VaultName,
+		Flag:            page.Flag(),
 		// RunningSet is presence, not value — see goalItem for why GetBool cannot
 		// answer it.
 		Running:    page.GetBool("running"),
