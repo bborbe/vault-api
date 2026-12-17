@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.82.2
 
 - fix: **an empty vault whose page directories hold only `.gitkeep` placeholders loads its persisted index snapshot instead of discarding it and full-building every start.** `validateEmptySnapshot` counted every `git ls-tree` path under the page dirs as a page, while the index lists only `.md` pages, so `seibert-data` (two `.gitkeep` files, 0 `.md` pages) rejected its valid empty snapshot with `empty snapshot for a vault with pages`. The check now counts only `.md` paths. Tests: `pkg/index_snapshot_test.go`. Task: ece12df3-b8d8-4b67-8513-a8a5922e5688
 
