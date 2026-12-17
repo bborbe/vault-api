@@ -1477,6 +1477,9 @@ func (i *Index) taskItem(
 		Cwd:             optionalString(task.GetString("cwd")),
 		ManagedBy:       optionalString(task.GetString("managed_by")),
 		Launcher:        optionalString(task.GetString("launcher")),
+		GoalLoop:        task.GetBool("goal_loop"),
+		Target:          optionalString(task.GetString("target")),
+		Shipping:        task.GetBool("shipping"),
 		MetricsSessions: metricsSessionIDs(task.MetricsSessions()),
 		// The sweep gate's three fields. ProgressHash and Met are body-derived and
 		// are computed here from the page's own body — the alternative is one record

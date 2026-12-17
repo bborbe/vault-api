@@ -763,6 +763,39 @@ var _ = Describe("Index", func() {
 		Expect(task.MetricsSessions).To(BeEmpty())
 	})
 
+	It("carries a task's goal_loop, target and shipping fields", func() {
+		writeFile(
+			tasksDir,
+			"Open Page Task",
+			"---\nstatus: in_progress\nphase: execution\n"+
+				"goal_loop: true\ntarget: local\nshipping: true\n"+
+				"---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		task, found, _ := index.GetTask("open-page-task")
+		Expect(found).To(BeTrue())
+		Expect(task.GoalLoop).To(BeTrue())
+		Expect(task.Target).NotTo(BeNil())
+		Expect(*task.Target).To(Equal("local"))
+		Expect(task.Shipping).To(BeTrue())
+	})
+
+	It("leaves a task's goal_loop, target and shipping empty when the page declares none", func() {
+		writeFile(
+			tasksDir,
+			"Plain Open Page Task",
+			"---\nstatus: in_progress\nphase: execution\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		task, found, _ := index.GetTask("plain-open-page-task")
+		Expect(found).To(BeTrue())
+		Expect(task.GoalLoop).To(BeFalse())
+		Expect(task.Target).To(BeNil())
+		Expect(task.Shipping).To(BeFalse())
+	})
+
 	It("leaves a goal's stopped marker false when the page declares none", func() {
 		writeFile(
 			goalsDir,
