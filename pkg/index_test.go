@@ -796,6 +796,30 @@ var _ = Describe("Index", func() {
 		Expect(task.Shipping).To(BeFalse())
 	})
 
+	It("reports a task's running key presence so an explicit false stays distinguishable", func() {
+		writeFile(
+			tasksDir,
+			"Stood Down Task",
+			"---\nstatus: in_progress\nphase: execution\nrunning: false\n---\n\nBody\n",
+		)
+		writeFile(
+			tasksDir,
+			"Unset Running Task",
+			"---\nstatus: in_progress\nphase: execution\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		stopped, found, _ := index.GetTask("stood-down-task")
+		Expect(found).To(BeTrue())
+		Expect(stopped.Running).To(BeFalse())
+		Expect(stopped.RunningSet).To(BeTrue())
+
+		unset, found, _ := index.GetTask("unset-running-task")
+		Expect(found).To(BeTrue())
+		Expect(unset.Running).To(BeFalse())
+		Expect(unset.RunningSet).To(BeFalse())
+	})
+
 	It("leaves a goal's stopped marker false when the page declares none", func() {
 		writeFile(
 			goalsDir,

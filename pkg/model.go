@@ -35,8 +35,14 @@ type TaskItem struct {
 	// Running is the page's frontmatter `running:`, "a session should be alive on
 	// this page". Served so the fleet tick can read the positive signal from the
 	// index instead of re-parsing each task page.
-	Running bool   `json:"running"`
-	Vault   string `json:"vault"`
+	Running bool `json:"running"`
+	// RunningSet reports whether the page carries a `running` key at all, on the
+	// same terms as GoalItem's field: an explicit `running: false` is a deliberate
+	// stand-down, while a page with no `running` key is not. Served so a task
+	// reader can tell the two apart without the record endpoint's untyped
+	// frontmatter map.
+	RunningSet bool   `json:"running_set"`
+	Vault      string `json:"vault"`
 	// CurrentJob is the task's raw frontmatter current_job — the id of the job
 	// that claimed it, empty when none has. The gauge reports its presence as
 	// job_state; the id itself is served because a reader chasing a stuck record
