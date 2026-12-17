@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.82.1
 
 - test: **`GET /readiness` carries a pinned latency bound of 500 ms, asserted below the resume guard's 5 s `DefaultVaultAPITimeout`.** `pkg/handler/readiness_latency_test.go` times the endpoint through the real router (median of 5 warm runs) and fails when a handler sleeping past the bound is measured over it; the bound sits ~20x above the healthy 2–25 ms readings so the multi-second degradation fails `make test`. Task: 091f8b19-d20d-41c6-bdd8-7d3ccbcbf67d
 
