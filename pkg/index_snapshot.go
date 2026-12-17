@@ -302,7 +302,9 @@ func (i *Index) WarmStart(
 
 // validateEmptySnapshot rejects an empty snapshot when the vault has pages at
 // its indexed commit. An empty body is only trustworthy for a vault that
-// genuinely has no pages there; anything else is a corrupt snapshot.
+// genuinely has no pages there; anything else is a corrupt snapshot. Only .md
+// files are pages — the index lists no other file — so a placeholder such as
+// .gitkeep in a page directory must not turn an empty vault into a rejection.
 func (i *Index) validateEmptySnapshot(ctx context.Context, base string) error {
 	scoped := make([]string, 0, 3)
 	for _, dir := range []string{i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir} {
@@ -314,17 +316,19 @@ func (i *Index) validateEmptySnapshot(ctx context.Context, base string) error {
 		return nil
 	}
 	args := append([]string{"ls-tree", "-r", "--name-only", "-z", base, "--"}, scoped...)
-	pages, err := gitOutput(ctx, i.cfg.VaultPath, args...)
+	output, err := gitOutput(ctx, i.cfg.VaultPath, args...)
 	if err != nil {
 		return errors.Wrapf(ctx, ErrSnapshotRejected, "empty snapshot page check: %v", err)
 	}
-	if pages != "" {
-		return errors.Wrapf(
-			ctx,
-			ErrSnapshotRejected,
-			"empty snapshot for a vault with pages at %s",
-			base,
-		)
+	for _, path := range strings.Split(output, "\x00") {
+		if strings.HasSuffix(path, ".md") {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"empty snapshot for a vault with pages at %s",
+				base,
+			)
+		}
 	}
 	return nil
 }

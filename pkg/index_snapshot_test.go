@@ -184,6 +184,51 @@ var _ = Describe("Index snapshot", func() {
 			Expect(index.Built()).To(BeTrue())
 		})
 
+		It("accepts an empty snapshot when the page dirs hold only .gitkeep placeholders", func() {
+			placeholderVault, err := os.MkdirTemp("", "vault-api-empty-gitkeep")
+			Expect(err).To(BeNil())
+			defer func() { Expect(os.RemoveAll(placeholderVault)).To(Succeed()) }()
+			Expect(os.MkdirAll(filepath.Join(placeholderVault, "25 Tasks"), 0o700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(placeholderVault, "24 Goals"), 0o700)).To(Succeed())
+			Expect(os.WriteFile(
+				filepath.Join(placeholderVault, "25 Tasks", ".gitkeep"), nil, 0o600,
+			)).To(Succeed())
+			Expect(os.WriteFile(
+				filepath.Join(placeholderVault, "24 Goals", ".gitkeep"), nil, 0o600,
+			)).To(Succeed())
+			initGitRepo(placeholderVault)
+			commitAll(placeholderVault, "seed placeholder vault")
+
+			placeholderCfg := vaultapi.Config{
+				VaultPath: placeholderVault,
+				VaultName: "placeholder",
+				TasksDir:  "25 Tasks",
+				GoalsDir:  "24 Goals",
+			}
+			storageConfig := storage.DefaultConfig()
+			storageConfig.TasksDir = "25 Tasks"
+			storageConfig.GoalsDir = "24 Goals"
+			placeholderStore := storage.NewPageStorage(storageConfig)
+			snap := &vaultapi.IndexSnapshot{
+				Header: vaultapi.IndexSnapshotHeader{
+					Format:      vaultapi.IndexSnapshotFormat,
+					Build:       build,
+					VaultName:   placeholderCfg.VaultName,
+					VaultPath:   placeholderCfg.VaultPath,
+					TasksDir:    placeholderCfg.TasksDir,
+					GoalsDir:    placeholderCfg.GoalsDir,
+					TopicsDir:   placeholderCfg.TopicsDir,
+					IndexedHead: vaultapi.ResolveHead(placeholderVault),
+					SavedAt:     time.Now(),
+				},
+			}
+			index := vaultapi.NewIndex(placeholderCfg, vaultapi.NewNoopMetrics())
+			applied, err := index.WarmStart(ctx, placeholderStore, snap, build)
+			Expect(err).To(BeNil())
+			Expect(applied).To(Equal(0))
+			Expect(index.Built()).To(BeTrue())
+		})
+
 		It("rejects an empty snapshot for a vault whose pages exist at that commit", func() {
 			snap := &vaultapi.IndexSnapshot{
 				Header: vaultapi.IndexSnapshotHeader{
