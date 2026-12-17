@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- test: **`GET /readiness` carries a pinned latency bound of 500 ms, asserted below the resume guard's 5 s `DefaultVaultAPITimeout`.** `pkg/handler/readiness_latency_test.go` times the endpoint through the real router (median of 5 warm runs) and fails when a handler sleeping past the bound is measured over it; the bound sits ~20x above the healthy 2–25 ms readings so the multi-second degradation fails `make test`. Task: 091f8b19-d20d-41c6-bdd8-7d3ccbcbf67d
+
 ## v0.82.0
 
 - feat: **goal and topic list items carry `topics` and `metrics_sessions` as typed fields.** `GoalItem` gains `topics` (the page's frontmatter `topics:` list, raw with wikilink brackets like `goals`) and `metrics_sessions` (the session ids in `metrics_sessions`, always `[]` when none), and `TopicItem` gains `metrics_sessions` on the same terms — so attention-controller's goal-topic resolver and headless-manager census read them from the projection instead of parsing frontmatter themselves. Tests: `pkg/index_test.go`.
