@@ -560,20 +560,24 @@ var _ = Describe("Index", func() {
 		Expect(goalWarnings).To(Equal(1))
 		Expect(goals).To(Equal([]vaultapi.GoalItem{
 			{
-				ID:       "g-1",
-				Title:    "A Goal",
-				Path:     "24 Goals/A Goal.md",
-				Status:   "next",
-				Themes:   []string{"[[T]]"},
-				Assignee: "bborbe",
-				Vault:    "test",
+				ID:              "g-1",
+				Title:           "A Goal",
+				Path:            "24 Goals/A Goal.md",
+				Status:          "next",
+				Themes:          []string{"[[T]]"},
+				Topics:          []string{},
+				MetricsSessions: []string{},
+				Assignee:        "bborbe",
+				Vault:           "test",
 			},
 			{
-				ID:     "plain-goal",
-				Title:  "Plain Goal",
-				Path:   "24 Goals/Plain Goal.md",
-				Themes: []string{},
-				Vault:  "test",
+				ID:              "plain-goal",
+				Title:           "Plain Goal",
+				Path:            "24 Goals/Plain Goal.md",
+				Themes:          []string{},
+				Topics:          []string{},
+				MetricsSessions: []string{},
+				Vault:           "test",
 			},
 		}))
 		_, _, invalid = index.GetGoal("Bad Goal")
@@ -609,6 +613,46 @@ var _ = Describe("Index", func() {
 		goal, found, _ := index.GetGoal("A Goal")
 		Expect(found).To(BeTrue())
 		Expect(goal.ID).To(Equal("a-goal"))
+	})
+
+	It("carries a goal's topics and metrics_sessions and a topic's metrics_sessions", func() {
+		topicsDir := filepath.Join(vaultPath, "23 Topics")
+		Expect(os.MkdirAll(topicsDir, 0o700)).To(Succeed())
+		writeFile(
+			goalsDir,
+			"Topic Goal",
+			"---\npage_type: goal\nstatus: in_progress\ntopics:\n    - '[[Some Topic]]'\n    - '[[Other Topic]]'\nmetrics_sessions:\n    - session_id: g-one\n      started_at: x\n    - session_id: g-two\n      started_at: y\n---\n\nBody\n",
+		)
+		writeFile(
+			topicsDir,
+			"A Topic",
+			"---\npage_type: topic\nstatus: in_progress\nmetrics_sessions:\n    - session_id: t-one\n      started_at: x\n---\n\nBody\n",
+		)
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		topicStore := vaultapi.NewCountingPageStorage(
+			storage.NewPageStorage(storageConfig),
+			metrics,
+		)
+		topicIndex := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, metrics)
+		Expect(topicIndex.Build(ctx, topicStore)).To(Succeed())
+
+		goal, found, _ := topicIndex.GetGoal("Topic Goal")
+		Expect(found).To(BeTrue())
+		Expect(goal.Topics).To(Equal([]string{"[[Some Topic]]", "[[Other Topic]]"}))
+		Expect(goal.MetricsSessions).To(Equal([]string{"g-one", "g-two"}))
+
+		topics, _, _ := topicIndex.QueryTopics()
+		Expect(topics).To(HaveLen(1))
+		Expect(topics[0].MetricsSessions).To(Equal([]string{"t-one"}))
 	})
 
 	It("carries a goal's stopped marker and stop_date", func() {

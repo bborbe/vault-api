@@ -257,9 +257,20 @@ type GoalItem struct {
 	// displayPhase maps `in_progress` onto the `execution` column client-side.
 	// It is served because the board groups goals and topics into phase columns
 	// exactly as it groups tasks: without it every card lands in the "—" column.
-	Phase    string   `json:"phase"`
-	Themes   []string `json:"themes"`
-	Assignee string   `json:"assignee,omitempty"`
+	Phase  string   `json:"phase"`
+	Themes []string `json:"themes"`
+	// Topics is the page's frontmatter `topics:` list, carried raw as written — a
+	// `[[wikilink]]` entry keeps its brackets, like TaskItem.Goals. Served because
+	// a consumer resolving the goal's topic read this key from the page text
+	// itself, the client-side parse the typed projection exists to remove.
+	Topics []string `json:"topics"`
+	// MetricsSessions is the `session_id` of every entry in the page's
+	// `metrics_sessions` list, in page order, always non-nil so a page recording
+	// none serialises as [] rather than null. On the same terms as
+	// TaskItem.MetricsSessions: a consumer joining a session to the goal it
+	// worked otherwise has to parse the page's frontmatter itself.
+	MetricsSessions []string `json:"metrics_sessions"`
+	Assignee        string   `json:"assignee,omitempty"`
 	// Priority is the page's frontmatter priority as an integer, 0 when absent,
 	// always emitted like TaskItem.Priority so the board can order goal cards.
 	Priority int    `json:"priority"`
@@ -333,10 +344,13 @@ type TopicItem struct {
 	Path   string `json:"path"`
 	Status string `json:"status"`
 	// Phase is the topic's own `phase:` on the same terms as GoalItem.Phase.
-	Phase    string   `json:"phase"`
-	Goals    []string `json:"goals"`
-	Themes   []string `json:"themes"`
-	Assignee string   `json:"assignee,omitempty"`
+	Phase  string   `json:"phase"`
+	Goals  []string `json:"goals"`
+	Themes []string `json:"themes"`
+	// MetricsSessions is the topic's `metrics_sessions` session ids, on the same
+	// terms as GoalItem.MetricsSessions.
+	MetricsSessions []string `json:"metrics_sessions"`
+	Assignee        string   `json:"assignee,omitempty"`
 	// Priority is the topic's own `priority:` on the same terms as GoalItem.Priority.
 	Priority int    `json:"priority"`
 	Vault    string `json:"vault"`

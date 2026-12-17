@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **goal and topic list items carry `topics` and `metrics_sessions` as typed fields.** `GoalItem` gains `topics` (the page's frontmatter `topics:` list, raw with wikilink brackets like `goals`) and `metrics_sessions` (the session ids in `metrics_sessions`, always `[]` when none), and `TopicItem` gains `metrics_sessions` on the same terms — so attention-controller's goal-topic resolver and headless-manager census read them from the projection instead of parsing frontmatter themselves. Tests: `pkg/index_test.go`.
+
 ## v0.81.1
 
 - fix: **goal and topic writes with `?vault=<name>` resolve, read and write in that vault instead of answering `501 vault_write_unsupported`.** `loadEntityDocument` (`PATCH /api/v1/{goals,topics}/{id}`, `POST …/{id}/approve`, `DELETE …/{id}/fields/{key}`) now resolves the id through `GetGoalInVault`/`GetTopicInVault` inside the named vault alone, reads that vault's page from its own tree and persists through that vault's writer — the indexing writer of the attached vault announces the row change under that vault's name. An unknown vault answers 404 `unknown_vault`, an id the named vault does not hold answers 404 `not_found` even when the primary holds it, and a vault with no writer answers 503 `vault_write_unavailable`. `GET /api/v1/goals/{id}` and `/topics/{id}` honour `?vault=<name>` on the same terms, so a write can be read back per vault. Tests: `pkg/handler/goal_topic_multi_vault_write_test.go`.
