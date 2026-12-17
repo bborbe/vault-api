@@ -1446,7 +1446,11 @@ func (i *Index) taskItem(
 		Flag:                   task.Flag(),
 		// GetBool, not the typed Running() accessor: this repo pins a released
 		// vault-cli, and the promoted FrontmatterMap reader already exists there.
-		Running:       task.GetBool("running"),
+		Running: task.GetBool("running"),
+		// Presence, not value — same as goalItem/topicItem: Get returns nil for
+		// an absent key, so an explicit `running: false` and a page with no
+		// `running` key stay distinguishable.
+		RunningSet:    task.Get("running") != nil,
 		Vault:         i.cfg.VaultName,
 		UpdatedAt:     page.ModifiedDate,
 		CompletedDate: dateString(task.CompletedDate()),

@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`TaskItem` carries `running_set`, the presence of the page's `running` key.** `RunningSet` is projected as `task.Get("running") != nil` — the same presence rule GoalItem and TopicItem already use — so a task reader can tell an explicit `running: false` stand-down from a page that never carried the key, without the record endpoint's untyped frontmatter map. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 69fe6916-5314-49a6-b023-9c7fb065a5c3
+
 ## v0.83.0
 
 - feat: **`TaskItem` carries `goal_loop`, `target` and `shipping` as typed fields.** `goal_loop` (bool), `target` (string pointer) and `shipping` (bool) are projected from the same parsed task page as the other board fields, so a consumer reads the open-decision fields off the list projection instead of the record endpoint's untyped frontmatter map. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 69fe6916-5314-49a6-b023-9c7fb065a5c3
