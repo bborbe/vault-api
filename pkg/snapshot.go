@@ -197,7 +197,7 @@ func exportCommit(
 		}
 		return "", nil, err
 	}
-	if err := cmd.Wait(); err != nil {
+	if err := waitArchive(cmd, stdout); err != nil {
 		_ = removeExportTree(context.WithoutCancel(ctx), dir)
 		return "", nil, &exportError{err: err, stderr: strings.TrimSpace(stderr.String())}
 	}
@@ -218,6 +218,24 @@ func exportCommit(
 		taskPages.finish()
 	}
 	return dir, taskPages, nil
+}
+
+// waitArchive waits for the git archive process once the tar reader has stopped
+// at the end-of-archive marker. The marker is not the end of the process's
+// output: git still writes the trailer padding after it, and the tar reader has
+// already stopped reading. Waiting without draining deadlocks as soon as that
+// padding fills the pipe — git blocks in write(), Wait blocks for git to exit.
+// Measured 2026-12-18 on the 37k-page openclaw vault: the pod sat in cmd.Wait()
+// with git in pipe_write and never opened its boot gate. The bytes after the
+// marker are only padding, so draining the rest of the stream lets git finish
+// and exit normally.
+func waitArchive(cmd *exec.Cmd, stdout io.Reader) error {
+	if _, err := io.Copy(io.Discard, stdout); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return err
+	}
+	return cmd.Wait()
 }
 
 // commitDirs returns the subset of dirs that exist as directories at the given

@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the index build no longer deadlocks waiting for `git archive` on a large vault.** The tar reader stops at the end-of-archive marker while git still writes the trailer padding; `cmd.Wait()` then blocked for a git stuck in `write()` on a full pipe, and the boot gate never opened (observed 2026-12-18 on the 37k-page openclaw vault: pod `0/1`, main in `cmd.Wait()`, git in `pipe_write`). `waitArchive` drains the remaining stream before waiting. Test: `pkg/snapshot_internal_test.go`. Task: 83a311eb-7455-4d7a-9d22-9d693441e9c9
+
 ## v0.86.2
 
 - chore: bump `github.com/bborbe/agent` v0.152.1 → v0.154.0, which adds `IncrementFrontmatterCommand.JobName` and admits `trigger_count_job` in the task-PATCH allowlist; `controllerEmittedFrontmatterKeys` records the new key's producer (the controller's increment-frontmatter executor). Task: 83a311eb-7455-4d7a-9d22-9d693441e9c9
