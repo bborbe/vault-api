@@ -328,7 +328,7 @@ func (i *Index) RefreshChanged(
 	i.refreshFailed = len(failedSet)
 	i.mu.Unlock()
 	i.markRefreshed(head)
-	i.rememberFingerprint(fingerprint)
+	i.RememberFingerprint(fingerprint)
 
 	glog.Infof(
 		"refresh: %d changed, %d parsed, took=%s, source=diff",

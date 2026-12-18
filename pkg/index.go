@@ -3005,13 +3005,19 @@ func (i *Index) Idle() bool {
 	return PageFingerprint(i.cfg) == fp
 }
 
-// rememberFingerprint records the fingerprint a changed-set refresh started
-// from, so the next tick can tell an unchanged tree from a changed one without
-// spawning git. It is the fingerprint captured BEFORE the refresh applied its
-// pages: a write that lands while the refresh reads therefore leaves a mismatch
-// on the next tick and is applied there, instead of being silently folded into
-// the recorded value.
-func (i *Index) rememberFingerprint(fp Fingerprint) {
+// RememberFingerprint records the fingerprint the index content now corresponds
+// to, so the next tick's Idle check can tell an unchanged tree from a changed
+// one without spawning git. It must be the fingerprint captured BEFORE the tick
+// read the pages: a write that lands while the tick applies therefore leaves a
+// mismatch on the next tick and is applied there, instead of being silently
+// folded into the recorded value.
+//
+// Both refresh paths call it: RefreshChanged after applying its diff, and the
+// attached loop's incremental tick after applying its page changes — the latter
+// does not go through RefreshChanged (that runs only on the 10-minute backstop),
+// so without this call the attached idle skip would stay false until the
+// backstop and never fire.
+func (i *Index) RememberFingerprint(fp Fingerprint) {
 	i.mu.Lock()
 	i.appliedFingerprint = fp
 	i.appliedFingerprintSet = true

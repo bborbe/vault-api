@@ -567,6 +567,10 @@ func (a *application) attachedTick(
 	lastFull *time.Time,
 	lastWalk *time.Time,
 ) vaultapi.PageState {
+	// Captured before the scan reads anything: a write that lands while this tick
+	// applies its pages then leaves the next tick's fingerprint different from the
+	// recorded one, so it is applied there instead of being skipped.
+	fingerprint := vaultapi.PageFingerprint(extra.cfg)
 	next, walked, err := a.scanAttachedPages(ctx, extra, state, *lastWalk)
 	if err != nil {
 		// A permission denial is not a transient read failure: the tree stays
@@ -599,6 +603,7 @@ func (a *application) attachedTick(
 		// First successful scan after a failed startup scan: rebuild rather than
 		// diff against nothing and publish a row per page.
 		a.rebuildAttached(ctx, extra, unavailable)
+		extra.index.RememberFingerprint(fingerprint)
 		*lastFull = time.Now()
 		return next
 	}
@@ -608,6 +613,7 @@ func (a *application) attachedTick(
 		// succeeds, exactly as the HEAD-gated loop did, rather than serving a
 		// partial vault for up to the backstop interval.
 		a.rebuildAttached(ctx, extra, unavailable)
+		extra.index.RememberFingerprint(fingerprint)
 		*lastFull = time.Now()
 		return next
 	}
@@ -626,10 +632,16 @@ func (a *application) attachedTick(
 		if _, _, err := extra.index.RefreshChanged(ctx, extra.store); err != nil &&
 			!stderrors.Is(err, vaultapi.ErrPartialRefresh) {
 			a.rebuildAttached(ctx, extra, unavailable)
+			extra.index.RememberFingerprint(fingerprint)
 		}
 		*lastFull = time.Now()
 		return next
 	}
+	// The incremental path does not go through RefreshChanged (that runs only on
+	// the backstop), so record the fingerprint here: without it Idle() would stay
+	// false until the 10-minute backstop and the attached idle skip would never
+	// fire after the first page change.
+	extra.index.RememberFingerprint(fingerprint)
 	extra.index.Verify()
 	return next
 }

@@ -729,4 +729,32 @@ var _ = Describe("skipIdleTick", func() {
 			app.skipIdleTick(ctx, extra, vaultapi.ResolveHead(root), &unavail, &lastFull),
 		).To(BeFalse())
 	})
+
+	// The attached loop applies a page change incrementally (ApplyPageChange),
+	// which does not go through RefreshChanged — that runs only on the 10-minute
+	// backstop. Without recording the fingerprint on the incremental path, Idle()
+	// would stay false until the backstop and the skip would never fire again.
+	It("skips again after an incremental attached tick applied a change", func() {
+		writePage("next")
+		git("add", "-A")
+		git("commit", "-q", "-m", "base")
+		Expect(extra.index.Build(ctx, extra.store)).To(Succeed())
+		_, _, err := extra.index.RefreshChanged(ctx, extra.store)
+		Expect(err).NotTo(HaveOccurred())
+		state, err := vaultapi.ScanPageState(extra.cfg)
+		Expect(err).NotTo(HaveOccurred())
+
+		writePage("completed")
+		lastWalk := time.Time{}
+		next := app.attachedTick(ctx, extra, state, &unavail, &lastFull, &lastWalk)
+		Expect(next).NotTo(BeNil())
+		Expect(extra.index.Idle()).To(BeTrue())
+
+		git("add", "-A")
+		git("commit", "-q", "-m", "page edit")
+
+		Expect(
+			app.skipIdleTick(ctx, extra, vaultapi.ResolveHead(root), &unavail, &lastFull),
+		).To(BeTrue())
+	})
 })
