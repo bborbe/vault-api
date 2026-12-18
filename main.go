@@ -482,11 +482,12 @@ func (a *application) skipIdleTick(
 	unavailable *bool,
 	lastFull *time.Time,
 ) bool {
-	// The comparison is against the head the INDEX reached, not a value this loop
-	// remembered. A tick that moved HEAD but whose scan failed leaves the indexed
-	// head behind, so the next tick still walks — where a loop-local "last head"
-	// would have advanced past the failure and masked it until the backstop.
-	if head == "" || head != extra.index.IndexedHead() || !vaultapi.TreeIdle(ctx, extra.cfg) {
+	// The skip is keyed on the working tree's own fingerprint, not on HEAD: on a
+	// git-ai-sync vault a commit moves HEAD every few seconds while the tree it
+	// committed is already indexed, so `IndexedHead() == HEAD` is false on most
+	// ticks and the skip almost never fires. Idle() compares the page directories'
+	// fingerprint against the one the last refresh applied.
+	if head == "" || !extra.index.Idle() || !vaultapi.TreeIdle(ctx, extra.cfg) {
 		return false
 	}
 	// The walk is not the only thing a tick owes. A page whose changed-set apply
@@ -501,8 +502,17 @@ func (a *application) skipIdleTick(
 		*lastFull = time.Now()
 		return true
 	}
+	logIdleSkip(head, extra.index.IndexedHead())
 	extra.index.Verify()
 	return true
+}
+
+// logIdleSkip records a refresh tick that skipped its diff because the working
+// tree's fingerprint was unchanged since the last refresh. The two heads make the
+// skip's independence from HEAD observable: on a git-ai-sync vault a commit that
+// lands between refreshes leaves head != indexed_head on the skip line.
+func logIdleSkip(head, indexedHead string) {
+	glog.Infof("skip: idle head=%s indexed_head=%s", head, indexedHead)
 }
 
 // attachedTick applies one poll's page diff to the attached index and returns
@@ -1032,6 +1042,7 @@ func (a *application) refresh(
 					ctx,
 					index,
 					store,
+					current,
 					&lastRebuild,
 					&lastDiff,
 					a.ChangedSetMinInterval.Duration(),
@@ -1080,6 +1091,7 @@ func rebuildOrVerify(
 	ctx context.Context,
 	index *vaultapi.Index,
 	store storage.PageStorage,
+	head string,
 	lastRebuild *time.Time,
 	lastDiff *time.Time,
 	minDiffInterval time.Duration,
@@ -1099,6 +1111,17 @@ func rebuildOrVerify(
 	// skipped — the outage the verify exists to prevent.
 	if minDiffInterval > 0 && time.Since(*lastDiff) < minDiffInterval {
 		index.Verify()
+		return
+	}
+	// The working tree's own fingerprint gates the diff: when it matches the one
+	// the last refresh applied, nothing has been written since — a git-ai-sync
+	// commit that only moves HEAD re-lists pages the index already holds — so the
+	// diff is skipped. The cadence clock still advances so the fingerprint walk
+	// runs at the diff's interval rather than on every poll tick.
+	if index.Idle() && !index.PendingRefresh() {
+		logIdleSkip(head, index.IndexedHead())
+		index.Verify()
+		*lastDiff = time.Now()
 		return
 	}
 	*lastDiff = time.Now()

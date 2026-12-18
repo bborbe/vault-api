@@ -185,6 +185,13 @@ type Index struct {
 	// dropped out of the diff is re-read as a ghost next tick.
 	// Guarded by mu, because PendingRefresh reads it from the periodic loop.
 	refreshFailed int
+	// appliedFingerprint is the page-directory fingerprint the last successful
+	// changed-set refresh started from, and appliedFingerprintSet records that one
+	// has been recorded. A tick whose current fingerprint equals it has nothing to
+	// read even when HEAD has moved: a git-ai-sync commit re-lists pages the index
+	// already holds, so a HEAD move alone must not force a diff. Guarded by mu.
+	appliedFingerprint    Fingerprint
+	appliedFingerprintSet bool
 	// generation counts every commit to the index — a Build swap and an UpsertTask
 	// alike. A Build reads the tree outside the lock, so it captures this before
 	// reading and refuses its own swap if a write committed in between; without it
@@ -2975,6 +2982,40 @@ func (i *Index) IndexedHead() string {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.indexedHead
+}
+
+// Idle reports whether the working tree's page directories carry the fingerprint
+// the last changed-set refresh applied, so a refresh tick can skip its diff even
+// when HEAD has moved since. It is false until a refresh has recorded a
+// fingerprint — a warm start from a snapshot, or a build with no refresh yet,
+// must still run one diff.
+//
+// The fingerprint is what makes the skip independent of HEAD: on a git-ai-sync
+// vault a commit moves HEAD every few seconds while the tree it committed is
+// already indexed, so a HEAD comparison (`IndexedHead() == HEAD`) is false on
+// most ticks and never skips. Comparing the page directories instead asks the
+// question that matters — has anything been written since the last refresh.
+func (i *Index) Idle() bool {
+	i.mu.RLock()
+	fp, ok := i.appliedFingerprint, i.appliedFingerprintSet
+	i.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return PageFingerprint(i.cfg) == fp
+}
+
+// rememberFingerprint records the fingerprint a changed-set refresh started
+// from, so the next tick can tell an unchanged tree from a changed one without
+// spawning git. It is the fingerprint captured BEFORE the refresh applied its
+// pages: a write that lands while the refresh reads therefore leaves a mismatch
+// on the next tick and is applied there, instead of being silently folded into
+// the recorded value.
+func (i *Index) rememberFingerprint(fp Fingerprint) {
+	i.mu.Lock()
+	i.appliedFingerprint = fp
+	i.appliedFingerprintSet = true
+	i.mu.Unlock()
 }
 
 // markRefreshed records that the changed-set refresh brought the index up to the

@@ -483,3 +483,96 @@ var _ = Describe("attachedWarmAndRefresh", func() {
 		Eventually(done, 5*time.Second).Should(Receive())
 	})
 })
+
+// The attached skip used to require `IndexedHead() == HEAD`, which is false on
+// most ticks of a git-ai-sync vault because a commit moves HEAD every few
+// seconds while the tree it committed is already indexed. It is now keyed on the
+// working tree's fingerprint: a HEAD-only commit skips, a page edit does not.
+var _ = Describe("skipIdleTick", func() {
+	var (
+		ctx      context.Context
+		root     string
+		extra    attachedVault
+		app      *application
+		lastFull time.Time
+		unavail  bool
+	)
+
+	git := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		cmd.Env = append(
+			os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+	}
+
+	writePage := func(status string) {
+		Expect(os.WriteFile(
+			filepath.Join(root, "T", "A Task.md"),
+			[]byte("---\ntitle: A Task\nstatus: "+status+"\nphase: execution\n---\n"),
+			0o600,
+		)).To(Succeed())
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		root, err = os.MkdirTemp("", "vault-api-skip")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(root) })
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		git("init", "-q")
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		extra = attachedVault{
+			index: index,
+			store: storage.NewPageStorage(storageConfig),
+			cfg:   cfg,
+		}
+		app = &application{RefreshInterval: libtime.Duration(time.Hour)}
+		lastFull = time.Now()
+		unavail = false
+	})
+
+	It("skips when HEAD moved but the working tree is unchanged", func() {
+		writePage("next")
+		git("add", "-A")
+		git("commit", "-q", "-m", "base")
+		Expect(extra.index.Build(ctx, extra.store)).To(Succeed())
+		_, _, err := extra.index.RefreshChanged(ctx, extra.store)
+		Expect(err).NotTo(HaveOccurred())
+		indexedBefore := extra.index.IndexedHead()
+
+		git("commit", "-q", "--allow-empty", "-m", "head move")
+		head := vaultapi.ResolveHead(root)
+		Expect(head).NotTo(Equal(indexedBefore))
+
+		Expect(app.skipIdleTick(ctx, extra, head, &unavail, &lastFull)).To(BeTrue())
+		Expect(extra.index.IndexedHead()).To(Equal(indexedBefore))
+	})
+
+	It("does not skip when a page changed after the refresh", func() {
+		writePage("next")
+		git("add", "-A")
+		git("commit", "-q", "-m", "base")
+		Expect(extra.index.Build(ctx, extra.store)).To(Succeed())
+		_, _, err := extra.index.RefreshChanged(ctx, extra.store)
+		Expect(err).NotTo(HaveOccurred())
+
+		writePage("completed")
+
+		Expect(
+			app.skipIdleTick(ctx, extra, vaultapi.ResolveHead(root), &unavail, &lastFull),
+		).To(BeFalse())
+	})
+})
