@@ -913,7 +913,8 @@ var _ = Describe("Index", func() {
 			"---\nstatus: next\nphase: planning\n"+
 				"topics:\n  - '[[Some Topic]]'\n  - '[[Other Topic]]'\n"+
 				"reapproved_at: \"2026-12-18T08:00:00+01:00\"\n"+
-				"manager_at_approval: some-goal--goal\n---\n\nBody\n",
+				"manager_at_approval: some-goal--goal\n"+
+				"repo: ~/Documents/workspaces/some-repo\n---\n\nBody\n",
 		)
 		writeFile(
 			tasksDir,
@@ -927,6 +928,7 @@ var _ = Describe("Index", func() {
 		Expect(task.Topics).To(Equal([]string{"[[Some Topic]]", "[[Other Topic]]"}))
 		Expect(task.ReapprovedAt).To(Equal("2026-12-18T08:00:00+01:00"))
 		Expect(task.ManagerAtApproval).To(Equal("some-goal--goal"))
+		Expect(task.Repo).To(Equal("~/Documents/workspaces/some-repo"))
 
 		plain, found, _ := index.GetTask("plain-task")
 		Expect(found).To(BeTrue())
@@ -934,6 +936,7 @@ var _ = Describe("Index", func() {
 		Expect(plain.Topics).To(BeEmpty())
 		Expect(plain.ReapprovedAt).To(BeEmpty())
 		Expect(plain.ManagerAtApproval).To(BeEmpty())
+		Expect(plain.Repo).To(BeEmpty())
 	})
 
 	It("carries a goal's and a topic's manager_launcher", func() {

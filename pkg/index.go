@@ -1455,18 +1455,19 @@ func (i *Index) taskItem(
 		// the same parsed page so the readers that gate on them (flagged-blockers'
 		// ActionFor, the close path's uncarded gate) no longer read the record
 		// endpoint's untyped frontmatter map.
-		ApprovedAt:    task.GetString("approved_at"),
-		ApprovedBy:    task.GetString("approved_by"),
-		CardID:        task.GetString("card_id"),
+		ApprovedAt: task.GetString("approved_at"),
+		ApprovedBy: task.GetString("approved_by"),
+		CardID:     task.GetString("card_id"),
 		// The task's topics list (raw, non-nil) and two more approval-record
 		// scalars, projected from the same parsed page so the inbox, decision-park
 		// and approved-not-started readers read them typed.
 		Topics:            nonNilStrings(task.GetStringSlice("topics")),
 		ReapprovedAt:      task.GetString("reapproved_at"),
 		ManagerAtApproval: task.GetString("manager_at_approval"),
+		Repo:              task.GetString("repo"),
 		Vault:             i.cfg.VaultName,
-		UpdatedAt:     page.ModifiedDate,
-		CompletedDate: dateString(task.CompletedDate()),
+		UpdatedAt:         page.ModifiedDate,
+		CompletedDate:     dateString(task.CompletedDate()),
 		// Raw frontmatter, uncoerced: the gauge maps an empty value onto its
 		// sentinel (JobNone / PRStateUnknown), so the two readings stay distinct
 		// here and one mapping site owns the coercion.

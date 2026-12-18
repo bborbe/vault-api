@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`TaskItem` carries `repo`.** Projected from the same parsed page as the other row fields, so claude-supervisor's worker keep-alive reads the task's `repo:` checkout path off the typed projection instead of parsing the page frontmatter. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 69fe6916-5314-49a6-b023-9c7fb065a5c3
+
 ## v0.86.2
 
 - chore: bump `github.com/bborbe/agent` v0.152.1 → v0.154.0, which adds `IncrementFrontmatterCommand.JobName` and admits `trigger_count_job` in the task-PATCH allowlist; `controllerEmittedFrontmatterKeys` records the new key's producer (the controller's increment-frontmatter executor). Task: 83a311eb-7455-4d7a-9d22-9d693441e9c9
