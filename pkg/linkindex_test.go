@@ -281,6 +281,75 @@ var _ = Describe("LinkIndex", func() {
 		})
 	})
 
+	Describe("incremental refresh", func() {
+		BeforeEach(func() {
+			write("24 Goals/Target Goal.md", "---\npage_type: goal\n---\n\nNo links here.\n")
+			write("25 Tasks/Linker.md", "---\npage_type: task\n---\n\nSee [[Target Goal]].\n")
+			gitInit(vaultPath)
+			gitCommitAll(vaultPath, "base")
+		})
+
+		It("applies working-tree edits, untracked pages and deletions", func() {
+			Expect(index.Refresh(ctx)).To(Succeed())
+			Expect(backlinkPaths("24 Goals/Target Goal.md")).
+				To(Equal([]string{"25 Tasks/Linker.md"}))
+
+			write("25 Tasks/Untracked Linker.md", "See [[Target Goal]].\n")
+			Expect(index.Refresh(ctx)).To(Succeed())
+			Expect(backlinkPaths("24 Goals/Target Goal.md")).To(ConsistOf(
+				"25 Tasks/Linker.md",
+				"25 Tasks/Untracked Linker.md",
+			))
+
+			// An untracked page deleted before anything committed it is a ghost:
+			// neither git diff nor ls-files names it, so the seen set must.
+			Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks", "Untracked Linker.md"))).
+				To(Succeed())
+			Expect(index.Refresh(ctx)).To(Succeed())
+			Expect(backlinkPaths("24 Goals/Target Goal.md")).
+				To(Equal([]string{"25 Tasks/Linker.md"}))
+
+			write("25 Tasks/Linker.md", "No link any more.\n")
+			Expect(index.Refresh(ctx)).To(Succeed())
+			Expect(backlinkPaths("24 Goals/Target Goal.md")).To(BeEmpty())
+		})
+
+		It("applies a committed rename as the old path gone and the new path added", func() {
+			Expect(index.Refresh(ctx)).To(Succeed())
+			Expect(os.Rename(
+				filepath.Join(vaultPath, "25 Tasks", "Linker.md"),
+				filepath.Join(vaultPath, "25 Tasks", "Renamed Linker.md"),
+			)).To(Succeed())
+			gitCommitAll(vaultPath, "rename")
+
+			Expect(index.Refresh(ctx)).To(Succeed())
+			Expect(backlinkPaths("24 Goals/Target Goal.md")).
+				To(Equal([]string{"25 Tasks/Renamed Linker.md"}))
+		})
+
+		It("ignores hidden directories and non-markdown files", func() {
+			Expect(index.Refresh(ctx)).To(Succeed())
+			write(".obsidian/Hidden.md", "See [[Target Goal]].\n")
+			write("25 Tasks/notes.txt", "See [[Target Goal]].\n")
+
+			Expect(index.Refresh(ctx)).To(Succeed())
+			Expect(backlinkPaths("24 Goals/Target Goal.md")).
+				To(Equal([]string{"25 Tasks/Linker.md"}))
+		})
+
+		It("falls back to the full walk when git cannot be used", func() {
+			Expect(index.Refresh(ctx)).To(Succeed())
+			Expect(os.Rename(
+				filepath.Join(vaultPath, ".git"),
+				filepath.Join(vaultPath, ".git-off"),
+			)).To(Succeed())
+			write("25 Tasks/Linker.md", "No link any more.\n")
+
+			Expect(index.Refresh(ctx)).To(Succeed())
+			Expect(backlinkPaths("24 Goals/Target Goal.md")).To(BeEmpty())
+		})
+	})
+
 	Describe("LinkRegistry", func() {
 		It("resolves a vault by name, case-insensitively, defaulting to the primary", func() {
 			registry := vaultapi.NewLinkRegistry(vaultapi.NewLinkIndex(vaultapi.Config{
