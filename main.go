@@ -45,6 +45,13 @@ const publisherRetryInterval = 30 * time.Second
 // cost the incremental path exists to avoid.
 const attachedFullRebuildInterval = 10 * time.Minute
 
+// attachedPageStateBackstopInterval bounds how often an attached vault's page
+// state is rebuilt by walking every page directory. Between walks the tick uses
+// the git changed set to stat only the pages that moved, which is what removes
+// the per-page Lstat cost that dominated the process's CPU when git-ai-sync
+// moves HEAD every ~12s and sessions keep the working tree dirty.
+const attachedPageStateBackstopInterval = 60 * time.Second
+
 // attachedWarmConcurrency bounds how many attached vaults load their snapshot
 // and catch up at the same time after the boot gate opens. Loading every
 // snapshot at once on a 12-vault instance spikes CPU and memory; the primary
@@ -435,6 +442,7 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 		state := extra.state
 		lastFull := time.Now()
 		lastScan := time.Now()
+		lastWalk := time.Now()
 		// The walk is skipped outright when the vault cannot have changed: the
 		// index already sits at HEAD and the working tree is clean under the page
 		// dirs. On a multi-vault instance that is most vaults most of the time —
@@ -461,7 +469,7 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 					continue
 				}
 				lastScan = time.Now()
-				state = a.attachedTick(ctx, extra, state, &unavailable, &lastFull)
+				state = a.attachedTick(ctx, extra, state, &unavailable, &lastFull, &lastWalk)
 			}
 		}
 	}
@@ -505,6 +513,39 @@ func (a *application) skipIdleTick(
 	return true
 }
 
+// scanAttachedPages returns the page state for one tick. When a previous state
+// exists and the full-walk backstop is not due, it updates only the pages git
+// reports changed since the index's base commit, stat-ing just those instead of
+// walking every page directory. It falls back to the full ScanPageState walk when
+// there is no previous state, the backstop is due, or the changed set cannot be
+// computed (non-git vault, no indexed head, git error). It reports whether the
+// full walk ran.
+func (a *application) scanAttachedPages(
+	ctx context.Context,
+	extra attachedVault,
+	state vaultapi.PageState,
+	lastWalk time.Time,
+) (vaultapi.PageState, bool, error) {
+	if state != nil && time.Since(lastWalk) < attachedPageStateBackstopInterval {
+		if head := extra.index.IndexedHead(); head != "" {
+			next, err := vaultapi.ScanPageStateChanged(ctx, extra.cfg, head, state)
+			if err == nil {
+				return next, false, nil
+			}
+			glog.V(2).Infof(
+				"attached watch: changed-set scan of %q failed, walking: %v",
+				extra.cfg.VaultName,
+				err,
+			)
+		}
+	}
+	next, err := vaultapi.ScanPageState(extra.cfg)
+	if err != nil {
+		return nil, false, err
+	}
+	return next, true, nil
+}
+
 // attachedTick applies one poll's page diff to the attached index and returns
 // the state to diff against next tick. It falls back to a full rebuild when a
 // change could not be applied incrementally or the backstop interval is due.
@@ -514,8 +555,9 @@ func (a *application) attachedTick(
 	state vaultapi.PageState,
 	unavailable *bool,
 	lastFull *time.Time,
+	lastWalk *time.Time,
 ) vaultapi.PageState {
-	next, err := vaultapi.ScanPageState(extra.cfg)
+	next, walked, err := a.scanAttachedPages(ctx, extra, state, *lastWalk)
 	if err != nil {
 		// A permission denial is not a transient read failure: the tree stays
 		// unreachable for as long as the grant is missing, so the index will never
@@ -536,6 +578,9 @@ func (a *application) attachedTick(
 			err,
 		)
 		return state
+	}
+	if walked {
+		*lastWalk = time.Now()
 	}
 	if extra.index.SetScanUnavailable(false) {
 		glog.V(1).Infof("vault=%s rows_source=available", extra.cfg.VaultName)

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bborbe/errors"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/golang/glog"
 )
@@ -62,12 +63,7 @@ const treeIdleTimeout = 5 * time.Second
 //   - any git error, so an unreadable repository falls back to the walk rather
 //     than silently freezing the vault's rows.
 func TreeIdle(ctx context.Context, cfg Config) bool {
-	dirs := make([]string, 0, 3)
-	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
-		if dir != "" {
-			dirs = append(dirs, dir)
-		}
-	}
+	dirs := pageDirs(cfg)
 	if len(dirs) == 0 {
 		return false
 	}
@@ -115,6 +111,58 @@ func ScanPageState(cfg Config) (PageState, error) {
 		}
 	}
 	return state, nil
+}
+
+// ScanPageStateChanged returns a copy of prev updated for the pages that differ
+// between indexedHead and the live working tree under the configured page
+// directories. It stats only those pages — a page that exists gets its current
+// size and modification time, a page that is gone is removed — instead of walking
+// every page directory. It is the git-diff-driven counterpart of ScanPageState
+// and returns an error (including ErrNoIndexedHead when indexedHead is empty, or
+// a git failure) when the changed set cannot be computed, so the caller falls
+// back to the full ScanPageState walk.
+func ScanPageStateChanged(
+	ctx context.Context,
+	cfg Config,
+	indexedHead string,
+	prev PageState,
+) (PageState, error) {
+	pages, err := ChangedSet(ctx, cfg.VaultPath, indexedHead, pageDirs(cfg))
+	if err != nil {
+		return nil, err
+	}
+	next := make(PageState, len(prev)+len(pages))
+	for path, state := range prev {
+		next[path] = state
+	}
+	for _, page := range pages {
+		rel := filepath.Join(page.dir, page.name+".md")
+		info, statErr := os.Lstat(filepath.Join(cfg.VaultPath, rel))
+		if statErr != nil {
+			if stderrors.Is(statErr, fs.ErrNotExist) {
+				delete(next, rel)
+				continue
+			}
+			return nil, errors.Wrapf(ctx, statErr, "stat changed page %q", rel)
+		}
+		if info.IsDir() {
+			delete(next, rel)
+			continue
+		}
+		next[rel] = PageFileState{Size: info.Size(), ModTime: info.ModTime()}
+	}
+	return next, nil
+}
+
+// pageDirs returns the configured non-empty page directories in scan order.
+func pageDirs(cfg Config) []string {
+	dirs := make([]string, 0, 3)
+	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
+		if dir != "" {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
 }
 
 // scanPageDir records every markdown page in one directory into state. A missing

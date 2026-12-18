@@ -15,10 +15,17 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bborbe/errors"
 	"github.com/golang/glog"
 )
+
+// linkFullWalkInterval bounds how often the link index walks the whole vault.
+// Between walks Refresh applies git's changed set instead, stat-ing only the
+// files that moved. The walk stays as a backstop for what the changed set cannot
+// see (an ignored file, a page edited and reverted between refreshes).
+const linkFullWalkInterval = 10 * time.Minute
 
 // LinkIndex answers whole-vault page reads and backlinks without walking the
 // vault on the request path.
@@ -44,6 +51,13 @@ type LinkIndex struct {
 	files   map[string]fileLinks
 	inbound map[string][]string
 	built   bool
+
+	// head is the commit the current files map was diffed from; lastWalk is when
+	// the whole tree was last walked; seen is the set of paths the last
+	// incremental refresh applied. All three are guarded by buildMu.
+	head     string
+	lastWalk time.Time
+	seen     map[string]struct{}
 }
 
 // linkSnapshot is the index's published state. The maps are replaced on each
@@ -106,7 +120,7 @@ func (i *LinkIndex) Refresh(ctx context.Context) error {
 // refreshLocked is one build. The caller holds buildMu, which is what makes
 // Ensure's second Built() check authoritative.
 func (i *LinkIndex) refreshLocked(ctx context.Context) error {
-	files, err := i.readTree(ctx, i.snapshot().files)
+	files, err := i.refreshFiles(ctx, i.snapshot().files)
 	if err != nil {
 		return err
 	}
@@ -119,6 +133,165 @@ func (i *LinkIndex) refreshLocked(ctx context.Context) error {
 	i.built = true
 	i.mu.Unlock()
 	return nil
+}
+
+// refreshFiles returns the next per-file link entries. It uses git's changed
+// set over the whole vault when the vault is a git working tree and the full
+// walk is not due; otherwise, or when git fails, it walks the whole tree. The
+// first build always walks: there is no previous state to update.
+func (i *LinkIndex) refreshFiles(
+	ctx context.Context,
+	previous map[string]fileLinks,
+) (map[string]fileLinks, error) {
+	if previous == nil || i.head == "" || time.Since(i.lastWalk) >= linkFullWalkInterval {
+		return i.fullWalk(ctx, previous)
+	}
+	head := ResolveHead(i.cfg.VaultPath)
+	if head == "" {
+		return i.fullWalk(ctx, previous)
+	}
+	files, err := i.updateChanged(ctx, previous, i.head)
+	if err != nil {
+		glog.V(2).Infof(
+			"link index: changed-set refresh of %q failed, walking: %v",
+			i.cfg.VaultName,
+			err,
+		)
+		return i.fullWalk(ctx, previous)
+	}
+	i.head = head
+	return files, nil
+}
+
+// fullWalk walks the whole vault and resets the incremental base. The head is
+// captured before the walk so a commit landing mid-walk is re-listed by the next
+// diff instead of being missed. The seen set is seeded with the working-tree
+// changes already present, so a page edited and then reverted or deleted before
+// the next refresh is re-checked as a ghost instead of lingering.
+func (i *LinkIndex) fullWalk(
+	ctx context.Context,
+	previous map[string]fileLinks,
+) (map[string]fileLinks, error) {
+	head := ResolveHead(i.cfg.VaultPath)
+	files, err := i.readTree(ctx, previous)
+	if err != nil {
+		return nil, err
+	}
+	i.head = head
+	i.lastWalk = time.Now()
+	i.seen = nil
+	if head != "" {
+		if changed, changedErr := changedLinkPaths(ctx, i.cfg.VaultPath, head); changedErr == nil {
+			i.seen = linkPathSet(changed)
+		}
+	}
+	return files, nil
+}
+
+// updateChanged applies the files git reports changed since base to a copy of
+// previous. A path that vanished is dropped, a path whose size and modification
+// time still match its previous entry is reused, and anything else is re-read.
+// The previous tick's seen set is applied once more as ghosts, so a page edited
+// in the working tree and then reverted (or an untracked page deleted before it
+// was committed) leaves the index instead of lingering until the next walk.
+func (i *LinkIndex) updateChanged(
+	ctx context.Context,
+	previous map[string]fileLinks,
+	base string,
+) (map[string]fileLinks, error) {
+	changed, err := changedLinkPaths(ctx, i.cfg.VaultPath, base)
+	if err != nil {
+		return nil, err
+	}
+	current := linkPathSet(changed)
+	work := make([]string, 0, len(changed)+len(i.seen))
+	work = append(work, changed...)
+	for rel := range i.seen {
+		if _, ok := current[rel]; ok {
+			continue
+		}
+		work = append(work, rel)
+	}
+	sort.Strings(work)
+
+	files := make(map[string]fileLinks, len(previous)+len(work))
+	for rel, entry := range previous {
+		files[rel] = entry
+	}
+	root, err := os.OpenRoot(i.cfg.VaultPath)
+	if err != nil {
+		return nil, errors.Wrap(ctx, err, "open vault root for the link index")
+	}
+	defer func() { _ = root.Close() }()
+
+	failed := make(map[string]struct{})
+	for _, rel := range work {
+		if !applyChangedLink(root, rel, files, previous) {
+			failed[rel] = struct{}{}
+		}
+	}
+	nextSeen := make(map[string]struct{}, len(current)+len(failed))
+	for rel := range current {
+		nextSeen[rel] = struct{}{}
+	}
+	for rel := range failed {
+		nextSeen[rel] = struct{}{}
+	}
+	i.seen = nextSeen
+	return files, nil
+}
+
+// applyChangedLink updates files for one changed or ghost path. It returns false
+// when the path could not be applied (a read failure) so the caller retries it
+// on the next refresh instead of dropping the page permanently.
+func applyChangedLink(
+	root *os.Root,
+	rel string,
+	files map[string]fileLinks,
+	previous map[string]fileLinks,
+) bool {
+	info, err := root.Lstat(rel)
+	if err != nil {
+		if stderrors.Is(err, fs.ErrNotExist) {
+			delete(files, rel)
+			return true
+		}
+		glog.V(2).Infof("link index: stat page %s: %v", rel, err)
+		return false
+	}
+	if info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+		delete(files, rel)
+		return true
+	}
+	if known, ok := previous[rel]; ok &&
+		known.size == info.Size() && known.modTime == info.ModTime().UnixNano() {
+		files[rel] = known
+		return true
+	}
+	raw, readErr := root.ReadFile(rel)
+	if readErr != nil {
+		delete(files, rel)
+		if stderrors.Is(readErr, fs.ErrNotExist) {
+			return true
+		}
+		glog.V(2).Infof("link index: skip page %s: %v", rel, readErr)
+		return false
+	}
+	files[rel] = fileLinks{
+		size:    info.Size(),
+		modTime: info.ModTime().UnixNano(),
+		targets: LinkTargets(string(raw)),
+	}
+	return true
+}
+
+// linkPathSet turns a list of vault-relative paths into a set.
+func linkPathSet(paths []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(paths))
+	for _, rel := range paths {
+		set[rel] = struct{}{}
+	}
+	return set
 }
 
 // readTree returns one entry per markdown file in the vault, reusing the

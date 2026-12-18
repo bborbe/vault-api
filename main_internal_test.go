@@ -405,12 +405,14 @@ var _ = Describe("attachedTick", func() {
 		app := &application{}
 		unavailable := false
 		lastFull := time.Now()
+		lastWalk := time.Now()
 		app.attachedTick(
 			context.Background(),
 			attachedVault{index: index, store: store, cfg: cfg, state: state},
 			state,
 			&unavailable,
 			&lastFull,
+			&lastWalk,
 		)
 
 		Expect(primary.Readiness().UnavailableVaults).To(ConsistOf("denied"))
@@ -429,6 +431,158 @@ var _ = Describe("attachedTick", func() {
 
 		Expect(index.SetScanUnavailable(false)).To(BeTrue())
 		Expect(primary.Readiness().UnavailableVaults).To(BeEmpty())
+	})
+})
+
+var _ = Describe("attachedTick incremental scan", func() {
+	var (
+		ctx   context.Context
+		root  string
+		cfg   vaultapi.Config
+		index *vaultapi.Index
+		store storage.PageStorage
+		state vaultapi.PageState
+		app   *application
+	)
+
+	writeTask := func(name, status string) {
+		Expect(os.WriteFile(
+			filepath.Join(root, "T", name+".md"),
+			[]byte("---\ntitle: "+name+"\nstatus: "+status+"\nphase: todo\n---\n\nBody\n"),
+			0o600,
+		)).To(Succeed())
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		root, err = os.MkdirTemp("", "vault-api-attached-incremental")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(root) })
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		writeTask("One", "next")
+		git := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+			)
+			out, err := cmd.CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), string(out))
+		}
+		git("init", "-q")
+		git("add", "-A")
+		git("commit", "-qm", "base")
+
+		cfg = vaultapi.Config{
+			VaultPath: root, VaultName: "v",
+			TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		store = storage.NewPageStorage(storageConfig)
+		index = vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		state, err = vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.IndexedHead()).NotTo(BeEmpty())
+		app = &application{}
+	})
+
+	It("applies working-tree edits, new pages and deletes without a full walk", func() {
+		writeTask("One", "completed")
+		writeTask("Two", "next")
+		Expect(index.SetScanUnavailable(true)).To(BeTrue())
+		unavailable := false
+		lastFull := time.Now()
+		lastWalk := time.Now()
+		savedWalk := lastWalk
+
+		next := app.attachedTick(
+			ctx,
+			attachedVault{index: index, store: store, cfg: cfg, state: state},
+			state,
+			&unavailable,
+			&lastFull,
+			&lastWalk,
+		)
+		// The full walk was not due, so the changed-set path ran and left the
+		// walk timestamp untouched.
+		Expect(lastWalk).To(BeTemporally("==", savedWalk))
+		Expect(index.ScanUnavailable()).To(BeFalse())
+		Expect(next).To(HaveKey("T/Two.md"))
+
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(2))
+		for _, item := range items {
+			if item.Title == "One" {
+				Expect(item.Status).To(Equal("completed"))
+			}
+		}
+
+		Expect(os.Remove(filepath.Join(root, "T", "One.md"))).To(Succeed())
+		next = app.attachedTick(
+			ctx,
+			attachedVault{index: index, store: store, cfg: cfg, state: next},
+			next,
+			&unavailable,
+			&lastFull,
+			&lastWalk,
+		)
+		Expect(lastWalk).To(BeTemporally("==", savedWalk))
+		Expect(next).NotTo(HaveKey("T/One.md"))
+		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Title).To(Equal("Two"))
+	})
+
+	It("walks the page dirs when the backstop interval is due", func() {
+		writeTask("One", "completed")
+		unavailable := false
+		lastFull := time.Now()
+		lastWalk := time.Now().Add(-2 * attachedPageStateBackstopInterval)
+		savedWalk := lastWalk
+
+		next := app.attachedTick(
+			ctx,
+			attachedVault{index: index, store: store, cfg: cfg, state: state},
+			state,
+			&unavailable,
+			&lastFull,
+			&lastWalk,
+		)
+		Expect(lastWalk).To(BeTemporally(">", savedWalk))
+		Expect(next).To(HaveKey("T/One.md"))
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("completed"))
+	})
+
+	It("falls back to the full walk when git fails", func() {
+		Expect(os.Rename(
+			filepath.Join(root, ".git"),
+			filepath.Join(root, ".git-off"),
+		)).To(Succeed())
+		writeTask("One", "completed")
+		unavailable := false
+		lastFull := time.Now()
+		lastWalk := time.Now()
+		savedWalk := lastWalk
+
+		app.attachedTick(
+			ctx,
+			attachedVault{index: index, store: store, cfg: cfg, state: state},
+			state,
+			&unavailable,
+			&lastFull,
+			&lastWalk,
+		)
+		Expect(lastWalk).To(BeTemporally(">", savedWalk))
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("completed"))
 	})
 })
 

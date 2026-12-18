@@ -86,6 +86,66 @@ func ChangedSet(
 	return changedPages(scoped, changed, untracked), nil
 }
 
+// changedLinkPaths returns the vault-relative markdown paths that differ between
+// base and the live working tree over the WHOLE vault (not only the page dirs):
+// committed since the base, staged, unstaged and untracked. It applies the same
+// filter the link index walk does — markdown files only, and never a file under
+// a hidden directory.
+func changedLinkPaths(ctx context.Context, vaultPath, base string) ([]string, error) {
+	if base == "" {
+		return nil, ErrNoIndexedHead
+	}
+	diffArgs := []string{"diff", "--name-only", "--no-renames", "-z", base}
+	changed, err := gitOutput(ctx, vaultPath, diffArgs...)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "git diff %s", base)
+	}
+	untracked, err := gitOutput(
+		ctx,
+		vaultPath,
+		"ls-files", "--others", "--exclude-standard", "-z",
+	)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "git ls-files --others")
+	}
+	return linkPaths(changed, untracked), nil
+}
+
+// linkPaths filters NUL-separated git output down to the vault-relative markdown
+// paths the link index reads, sorted and deduplicated.
+func linkPaths(outputs ...string) []string {
+	seen := make(map[string]struct{})
+	for _, out := range outputs {
+		for _, rel := range strings.Split(out, "\x00") {
+			if isLinkPagePath(rel) {
+				seen[rel] = struct{}{}
+			}
+		}
+	}
+	paths := make([]string, 0, len(seen))
+	for rel := range seen {
+		paths = append(paths, rel)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// isLinkPagePath reports whether a vault-relative path is a markdown page the
+// link index walk would visit: a .md file outside every hidden directory.
+func isLinkPagePath(rel string) bool {
+	if rel == "" || strings.HasPrefix(rel, "/") || !strings.HasSuffix(rel, ".md") {
+		return false
+	}
+	segments := strings.Split(rel, "/")
+	for _, segment := range segments[:len(segments)-1] {
+		if segment == "" || segment == "." || segment == ".." || strings.HasPrefix(segment, ".") {
+			return false
+		}
+	}
+	last := segments[len(segments)-1]
+	return last != "" && last != "." && last != ".."
+}
+
 // changedPages maps NUL-separated vault-relative paths onto the page directories
 // they belong to, dropping anything outside those directories and anything that
 // is not a markdown page. The result is sorted and deduplicated, because a path
