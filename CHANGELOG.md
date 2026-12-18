@@ -2,9 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
-## v0.87.0
+## Unreleased
 
 - fix: **the index build no longer deadlocks waiting for `git archive` on a large vault.** The tar reader stops at the end-of-archive marker while git still writes the trailer padding; `cmd.Wait()` then blocked for a git stuck in `write()` on a full pipe, and the boot gate never opened (observed 2026-12-18 on the 37k-page openclaw vault: pod `0/1`, main in `cmd.Wait()`, git in `pipe_write`). `waitArchive` drains the remaining stream before waiting. Test: `pkg/snapshot_internal_test.go`. Task: 83a311eb-7455-4d7a-9d22-9d693441e9c9
+
+## v0.87.0
+
 - feat: **`TaskItem` carries `repo`.** Projected from the same parsed page as the other row fields, so claude-supervisor's worker keep-alive reads the task's `repo:` checkout path off the typed projection instead of parsing the page frontmatter. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 69fe6916-5314-49a6-b023-9c7fb065a5c3
 
 ## v0.86.2
