@@ -65,7 +65,12 @@ type TaskItem struct {
 	// reader's recorded manager at approval time.
 	ReapprovedAt      string `json:"reapproved_at,omitempty"`
 	ManagerAtApproval string `json:"manager_at_approval,omitempty"`
-	Vault             string `json:"vault"`
+	// Repo is the task's `repo:` checkout path, carried verbatim (empty when
+	// absent). The worker keep-alive reads HEAD from that checkout to detect
+	// commit progress, so it reads the path off the typed projection instead of
+	// parsing the page frontmatter.
+	Repo  string `json:"repo,omitempty"`
+	Vault string `json:"vault"`
 	// CurrentJob is the task's raw frontmatter current_job — the id of the job
 	// that claimed it, empty when none has. The gauge reports its presence as
 	// job_state; the id itself is served because a reader chasing a stuck record
