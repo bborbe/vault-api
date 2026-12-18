@@ -1670,7 +1670,7 @@ func (i *Index) degradedTaskItemFromContent(
 	}
 	phase := ""
 	phaseRaw := ""
-	rawPhase, phasePresent := fields["phase"]
+	rawPhase := fields["phase"]
 	if rawPhase != "" {
 		if normalized, valid := domain.NormalizeTaskPhase(rawPhase); valid {
 			phase = string(normalized)
@@ -1685,7 +1685,7 @@ func (i *Index) degradedTaskItemFromContent(
 		Status:         string(status),
 		Phase:          phase,
 		PhaseRaw:       phaseRaw,
-		PhaseSet:       phasePresent,
+		PhaseSet:       frontmatterPhaseSet(content),
 		Goals:          []string{},
 		Topics:         []string{},
 		Vault:          i.cfg.VaultName,
@@ -1695,6 +1695,33 @@ func (i *Index) degradedTaskItemFromContent(
 		Degraded:       true,
 		DegradedReason: "unparseable frontmatter",
 	}, true
+}
+
+// frontmatterPhaseSet reports whether a degraded page's `phase:` line carries a
+// value, matching the parsed path's `task.Get("phase") != nil`: a bare `phase:`
+// or an explicit null parses to nil and reads as absent, while a quoted empty
+// string (`phase: ""`) is a value and reads as set.
+func frontmatterPhaseSet(content []byte) bool {
+	lines := strings.Split(string(content), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return false
+	}
+	for _, line := range lines[1:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" {
+			break
+		}
+		if line != trimmed || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		key, value, found := strings.Cut(trimmed, ":")
+		if !found || strings.TrimSpace(key) != "phase" {
+			continue
+		}
+		trimmedValue := strings.TrimSpace(value)
+		return trimmedValue != "" && trimmedValue != "null" && trimmedValue != "~"
+	}
+	return false
 }
 
 // scanFrontmatterFields reads the top-level `key: value` pairs of a page's
@@ -1943,6 +1970,7 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		QuietCheckExempt: page.GetString("quiet_check_exempt"),
 		CardID:           page.GetString("card_id"),
 		ManagerLauncher:  page.GetString("manager_launcher"),
+		PageType:         page.GetString("page_type"),
 	}
 }
 

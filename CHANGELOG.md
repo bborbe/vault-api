@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## Unreleased
 
 - feat: **`TaskItem`, `GoalItem` and `TopicItem` carry `phase_set`, and `TaskItem`/`GoalItem`/`TopicItem` carry `blocked_by_scalar`.** Presence of the page's `phase:` key, projected like `running_set`: `Phase` alone cannot tell a page with `phase: ""` (an explicitly blank phase, classified as unknown) from a page that never wrote the key (classified as absent), since both project an empty `Phase`. claude-supervisor's propose-managers scan reads it to keep the blank-vs-absent classification. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 467ac6ef-c1b5-4ebf-9959-eed5e616c9ef `blocked_by_scalar` reports a non-empty scalar `blocked_by` (the legacy malformed shape the list projection drops), so claude-supervisor's open-queue keeps treating a declared scalar blocker as blocking. Change set adds `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`. Also serves `defer_date_raw` (the written `defer_date` scalar in the form a defer-date parser expects) and `defer_date_invalid` (a non-empty unparseable `defer_date`) on `TaskItem`, so claude-supervisor's open-queue keeps its invalid-defer classification. `TaskItem.ManagedBy` now projects the first entry of a one-item `managed_by` list instead of Go's slice formatting (`managed_by: '[[X]]'` and its list form agree).
+
+- feat: **`TopicItem` carries `page_type`.** Projected from the same parsed page as the other row fields, so claude-supervisor's manager-predispatch subject resolution reads the topic's `page_type:` off the typed projection instead of parsing the page frontmatter. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 0cef19c7-5ad7-4bce-9c8f-13dad5e0b003
+
+## v0.87.1
+
 - fix: **the index build no longer deadlocks waiting for `git archive` on a large vault.** The tar reader stops at the end-of-archive marker while git still writes the trailer padding; `cmd.Wait()` then blocked for a git stuck in `write()` on a full pipe, and the boot gate never opened (observed 2026-12-18 on the 37k-page openclaw vault: pod `0/1`, main in `cmd.Wait()`, git in `pipe_write`). `waitArchive` drains the remaining stream before waiting. Test: `pkg/snapshot_internal_test.go`. Task: 83a311eb-7455-4d7a-9d22-9d693441e9c9
 
 ## v0.87.0

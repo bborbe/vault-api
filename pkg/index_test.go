@@ -613,6 +613,7 @@ var _ = Describe("Index", func() {
 		// carries the key: phase_set must be true, not inferred from the value.
 		writeFile(tasksDir, "DegradedBlank", "---\nstatus: next\nphase: \"\"\nfoo: [\n---\n\nBody\n")
 		writeFile(tasksDir, "DegradedNoPhase", "---\nstatus: next\nfoo: [\n---\n\nBody\n")
+		writeFile(tasksDir, "DegradedBarePhase", "---\nstatus: next\nphase:\nfoo: [\n---\n\nBody\n")
 		writeFile(goalsDir, "Goal With Phase", "---\npage_type: goal\nstatus: next\nphase: planning\n---\n\nBody\n")
 		writeFile(goalsDir, "Goal No Phase", "---\npage_type: goal\nstatus: next\n---\n\nBody\n")
 		Expect(index.Build(ctx, store)).To(Succeed())
@@ -626,6 +627,11 @@ var _ = Describe("Index", func() {
 		degradedNoPhase, found, _ := index.GetTask("DegradedNoPhase")
 		Expect(found).To(BeTrue())
 		Expect(degradedNoPhase.PhaseSet).To(BeFalse())
+
+		degradedBare, found, _ := index.GetTask("DegradedBarePhase")
+		Expect(found).To(BeTrue())
+		Expect(degradedBare.PhaseSet).To(BeFalse(),
+			"a bare phase: is a YAML null and reads absent on both the parsed and degraded paths")
 
 		goalWith, found, _ := index.GetGoal("Goal With Phase")
 		Expect(found).To(BeTrue())
@@ -1129,6 +1135,45 @@ var _ = Describe("Index", func() {
 		topics, _, _ := topicIndex.QueryTopics()
 		Expect(topics).To(HaveLen(1))
 		Expect(topics[0].ManagerLauncher).To(Equal("manager-y"))
+	})
+
+	It("carries a topic's page_type and leaves a page declaring none empty", func() {
+		topicsDir := filepath.Join(vaultPath, "23 Topics")
+		Expect(os.MkdirAll(topicsDir, 0o700)).To(Succeed())
+		writeFile(
+			topicsDir,
+			"Typed Topic",
+			"---\npage_type: topic\nstatus: in_progress\n---\n\nBody\n",
+		)
+		writeFile(
+			topicsDir,
+			"Plain Topic",
+			"---\nstatus: in_progress\n---\n\nBody\n",
+		)
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		topicStore := vaultapi.NewCountingPageStorage(
+			storage.NewPageStorage(storageConfig),
+			metrics,
+		)
+		topicIndex := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, metrics)
+		Expect(topicIndex.Build(ctx, topicStore)).To(Succeed())
+
+		topics, _, _ := topicIndex.QueryTopics()
+		byTitle := map[string]vaultapi.TopicItem{}
+		for _, topic := range topics {
+			byTitle[topic.Title] = topic
+		}
+		Expect(byTitle["Typed Topic"].PageType).To(Equal("topic"))
+		Expect(byTitle["Plain Topic"].PageType).To(BeEmpty())
 	})
 
 	It("leaves a goal's stopped marker false when the page declares none", func() {
