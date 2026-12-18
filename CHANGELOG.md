@@ -4,6 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- feat: **`TaskItem`, `GoalItem` and `TopicItem` carry `phase_set`.** Presence of the page's `phase:` key, projected like `running_set`: `Phase` alone cannot tell a page with `phase: ""` (an explicitly blank phase, classified as unknown) from a page that never wrote the key (classified as absent), since both project an empty `Phase`. claude-supervisor's propose-managers scan reads it to keep the blank-vs-absent classification. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 467ac6ef-c1b5-4ebf-9959-eed5e616c9ef
 - fix: **the index build no longer deadlocks waiting for `git archive` on a large vault.** The tar reader stops at the end-of-archive marker while git still writes the trailer padding; `cmd.Wait()` then blocked for a git stuck in `write()` on a full pipe, and the boot gate never opened (observed 2026-12-18 on the 37k-page openclaw vault: pod `0/1`, main in `cmd.Wait()`, git in `pipe_write`). `waitArchive` drains the remaining stream before waiting. Test: `pkg/snapshot_internal_test.go`. Task: 83a311eb-7455-4d7a-9d22-9d693441e9c9
 
 ## v0.87.0
