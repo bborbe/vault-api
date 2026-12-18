@@ -1450,7 +1450,14 @@ func (i *Index) taskItem(
 		// Presence, not value — same as goalItem/topicItem: Get returns nil for
 		// an absent key, so an explicit `running: false` and a page with no
 		// `running` key stay distinguishable.
-		RunningSet:    task.Get("running") != nil,
+		RunningSet: task.Get("running") != nil,
+		// The approval record and the recorded attention card id, projected from
+		// the same parsed page so the readers that gate on them (flagged-blockers'
+		// ActionFor, the close path's uncarded gate) no longer read the record
+		// endpoint's untyped frontmatter map.
+		ApprovedAt:    task.GetString("approved_at"),
+		ApprovedBy:    task.GetString("approved_by"),
+		CardID:        task.GetString("card_id"),
 		Vault:         i.cfg.VaultName,
 		UpdatedAt:     page.ModifiedDate,
 		CompletedDate: dateString(task.CompletedDate()),
@@ -1857,6 +1864,11 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		Stopped:    page.GetBool("stopped"),
 		StopDate:   page.GetTime("stop_date"),
 		FlagSetAt:  page.GetTime("flag_set_at"),
+		// The quiet-check exemption reason and the recorded attention card id,
+		// projected from the same parsed page so managerquiet and the close path's
+		// uncarded gate read them typed instead of from a frontmatter map.
+		QuietCheckExempt: page.GetString("quiet_check_exempt"),
+		CardID:           page.GetString("card_id"),
 	}
 }
 
@@ -1906,6 +1918,9 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		BlockedBy:  page.BlockedBy(),
 		FlagSetBy:  page.GetString("flag_set_by"),
 		Jira:       optionalString(page.GetString("jira")),
+		// Same two fields GoalItem carries, for the same reason.
+		QuietCheckExempt: page.GetString("quiet_check_exempt"),
+		CardID:           page.GetString("card_id"),
 	}
 }
 

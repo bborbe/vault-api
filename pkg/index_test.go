@@ -820,6 +820,89 @@ var _ = Describe("Index", func() {
 		Expect(unset.RunningSet).To(BeFalse())
 	})
 
+	It("carries a task's approval record and card_id", func() {
+		writeFile(
+			tasksDir,
+			"Approved Card Task",
+			"---\nstatus: next\nphase: planning\napproved_by: operator\n"+
+				"approved_at: \"2026-12-17T09:55:00+01:00\"\n"+
+				"card_id: 0123456789abcdef0123456789abcdef\n---\n\nBody\n",
+		)
+		writeFile(
+			tasksDir,
+			"Unapproved Card Task",
+			"---\nstatus: next\nphase: todo\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		approved, found, _ := index.GetTask("approved-card-task")
+		Expect(found).To(BeTrue())
+		Expect(approved.ApprovedBy).To(Equal("operator"))
+		Expect(approved.ApprovedAt).To(Equal("2026-12-17T09:55:00+01:00"))
+		Expect(approved.CardID).To(Equal("0123456789abcdef0123456789abcdef"))
+
+		unapproved, found, _ := index.GetTask("unapproved-card-task")
+		Expect(found).To(BeTrue())
+		Expect(unapproved.ApprovedBy).To(BeEmpty())
+		Expect(unapproved.ApprovedAt).To(BeEmpty())
+		Expect(unapproved.CardID).To(BeEmpty())
+	})
+
+	It("carries a goal's and a topic's quiet_check_exempt and card_id", func() {
+		topicsDir := filepath.Join(vaultPath, "23 Topics")
+		Expect(os.MkdirAll(topicsDir, 0o700)).To(Succeed())
+		writeFile(
+			goalsDir,
+			"Exempt Goal",
+			"---\npage_type: goal\nstatus: in_progress\n"+
+				"quiet_check_exempt: wake-counted\n"+
+				"card_id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n---\n\nBody\n",
+		)
+		writeFile(
+			topicsDir,
+			"Exempt Topic",
+			"---\npage_type: topic\nstatus: in_progress\n"+
+				"quiet_check_exempt: \"wake-counted\"\n"+
+				"card_id: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n---\n\nBody\n",
+		)
+		writeFile(
+			goalsDir,
+			"Plain Goal",
+			"---\npage_type: goal\nstatus: in_progress\n---\n\nBody\n",
+		)
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		topicStore := vaultapi.NewCountingPageStorage(
+			storage.NewPageStorage(storageConfig),
+			metrics,
+		)
+		topicIndex := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, metrics)
+		Expect(topicIndex.Build(ctx, topicStore)).To(Succeed())
+
+		goal, found, _ := topicIndex.GetGoal("Exempt Goal")
+		Expect(found).To(BeTrue())
+		Expect(goal.QuietCheckExempt).To(Equal("wake-counted"))
+		Expect(goal.CardID).To(Equal("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+
+		plain, found, _ := topicIndex.GetGoal("Plain Goal")
+		Expect(found).To(BeTrue())
+		Expect(plain.QuietCheckExempt).To(BeEmpty())
+		Expect(plain.CardID).To(BeEmpty())
+
+		topics, _, _ := topicIndex.QueryTopics()
+		Expect(topics).To(HaveLen(1))
+		Expect(topics[0].QuietCheckExempt).To(Equal("wake-counted"))
+		Expect(topics[0].CardID).To(Equal("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+	})
+
 	It("leaves a goal's stopped marker false when the page declares none", func() {
 		writeFile(
 			goalsDir,

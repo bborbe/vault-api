@@ -41,8 +41,19 @@ type TaskItem struct {
 	// stand-down, while a page with no `running` key is not. Served so a task
 	// reader can tell the two apart without the record endpoint's untyped
 	// frontmatter map.
-	RunningSet bool   `json:"running_set"`
-	Vault      string `json:"vault"`
+	RunningSet bool `json:"running_set"`
+	// ApprovedAt and ApprovedBy are the page's approval record, carried verbatim
+	// (empty when the page was never approved). Served so a reader that gates on
+	// approval — flagged-blockers' ActionFor, proposemanagers' approved scan —
+	// reads the typed projection instead of the record endpoint's untyped
+	// frontmatter map.
+	ApprovedAt string `json:"approved_at,omitempty"`
+	ApprovedBy string `json:"approved_by,omitempty"`
+	// CardID is the page's `card_id` — the attention card id recorded on the
+	// page — empty when none. Served so the close path's uncarded-gate check
+	// reads it off the projection instead of the page frontmatter map.
+	CardID string `json:"card_id,omitempty"`
+	Vault  string `json:"vault"`
 	// CurrentJob is the task's raw frontmatter current_job — the id of the job
 	// that claimed it, empty when none has. The gauge reports its presence as
 	// job_state; the id itself is served because a reader chasing a stuck record
@@ -348,6 +359,14 @@ type GoalItem struct {
 	// Served so a caller can apply the re-flag ordering against StopDate itself
 	// rather than reading the page.
 	FlagSetAt *time.Time `json:"flag_set_at,omitempty"`
+	// QuietCheckExempt is the page's `quiet_check_exempt` reason — present when
+	// the subject is exempt from the quiet stand-down check, empty when the page
+	// carries no marker. Served so managerquiet reads the reason off the
+	// projection instead of the record endpoint's untyped frontmatter map.
+	QuietCheckExempt string `json:"quiet_check_exempt,omitempty"`
+	// CardID is the page's `card_id` — the attention card id recorded on the
+	// page — empty when none. Served on the same terms as TaskItem.CardID.
+	CardID string `json:"card_id,omitempty"`
 }
 
 // TopicItem is the typed projection of one topic page. It is served by
@@ -392,6 +411,11 @@ type TopicItem struct {
 	// served anyway, because a consumer's card slot is already wired to it and
 	// absence would read as "this build has no such field".
 	Jira *string `json:"jira"`
+	// QuietCheckExempt is the topic's `quiet_check_exempt` reason, on the same
+	// terms as GoalItem.QuietCheckExempt.
+	QuietCheckExempt string `json:"quiet_check_exempt,omitempty"`
+	// CardID is the topic's `card_id`, on the same terms as GoalItem.CardID.
+	CardID string `json:"card_id,omitempty"`
 }
 
 // ExcludedPage is one page the index dropped from a list set, with the reason it
