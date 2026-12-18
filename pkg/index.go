@@ -6,9 +6,11 @@ package vaultapi
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1437,6 +1439,7 @@ func (i *Index) taskItem(
 		Status:                 string(status),
 		Phase:                  phase,
 		PhaseRaw:               phaseRaw,
+		PhaseSet:               task.Get("phase") != nil,
 		TaskType:               task.GetString("task_type"),
 		ShortID:                task.GetString("short_id"),
 		Stage:                  task.GetString("stage"),
@@ -1471,12 +1474,15 @@ func (i *Index) taskItem(
 		// Raw frontmatter, uncoerced: the gauge maps an empty value onto its
 		// sentinel (JobNone / PRStateUnknown), so the two readings stay distinct
 		// here and one mapping site owns the coercion.
-		CurrentJob: task.GetString("current_job"),
-		PRState:    task.GetString("pr_state"),
-		DeferDate:  deferDate(task),
+		CurrentJob:       task.GetString("current_job"),
+		PRState:          task.GetString("pr_state"),
+		DeferDate:        deferDate(task),
+		DeferDateRaw:     rawDeferDate(task),
+		DeferDateInvalid: deferDateInvalid(task),
 		// The board's fields. Every one is projected from frontmatter the page
 		// already parsed, so carrying them costs no additional read.
 		BlockedBy:       nonNilStrings(task.BlockedBy()),
+		BlockedByScalar: domain.BlockedByIsScalar(task.Get("blocked_by")),
 		Priority:        int(task.Priority()),
 		DueDate:         dateString(task.DueDate()),
 		PlannedDate:     dateString(task.PlannedDate()),
@@ -1493,7 +1499,7 @@ func (i *Index) taskItem(
 		// endpoint's untyped frontmatter map. Projected from the same parsed page
 		// as everything above, so carrying them costs no additional read.
 		Cwd:             optionalString(task.GetString("cwd")),
-		ManagedBy:       optionalString(task.GetString("managed_by")),
+		ManagedBy:       managedByValue(task),
 		Launcher:        optionalString(task.GetString("launcher")),
 		GoalLoop:        task.GetBool("goal_loop"),
 		Target:          optionalString(task.GetString("target")),
@@ -1664,7 +1670,8 @@ func (i *Index) degradedTaskItemFromContent(
 	}
 	phase := ""
 	phaseRaw := ""
-	if rawPhase := fields["phase"]; rawPhase != "" {
+	rawPhase := fields["phase"]
+	if rawPhase != "" {
 		if normalized, valid := domain.NormalizeTaskPhase(rawPhase); valid {
 			phase = string(normalized)
 		} else {
@@ -1678,6 +1685,7 @@ func (i *Index) degradedTaskItemFromContent(
 		Status:         string(status),
 		Phase:          phase,
 		PhaseRaw:       phaseRaw,
+		PhaseSet:       frontmatterPhaseSet(content),
 		Goals:          []string{},
 		Topics:         []string{},
 		Vault:          i.cfg.VaultName,
@@ -1687,6 +1695,33 @@ func (i *Index) degradedTaskItemFromContent(
 		Degraded:       true,
 		DegradedReason: "unparseable frontmatter",
 	}, true
+}
+
+// frontmatterPhaseSet reports whether a degraded page's `phase:` line carries a
+// value, matching the parsed path's `task.Get("phase") != nil`: a bare `phase:`
+// or an explicit null parses to nil and reads as absent, while a quoted empty
+// string (`phase: ""`) is a value and reads as set.
+func frontmatterPhaseSet(content []byte) bool {
+	lines := strings.Split(string(content), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return false
+	}
+	for _, line := range lines[1:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "---" {
+			break
+		}
+		if line != trimmed || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		key, value, found := strings.Cut(trimmed, ":")
+		if !found || strings.TrimSpace(key) != "phase" {
+			continue
+		}
+		trimmedValue := strings.TrimSpace(value)
+		return trimmedValue != "" && trimmedValue != "null" && trimmedValue != "~"
+	}
+	return false
 }
 
 // scanFrontmatterFields reads the top-level `key: value` pairs of a page's
@@ -1849,6 +1884,7 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		Path:            relPath(root, page.FilePath),
 		Status:          page.GetString("status"),
 		Phase:           page.GetString("phase"),
+		PhaseSet:        page.Get("phase") != nil,
 		Themes:          themes,
 		Topics:          topics,
 		MetricsSessions: metricsSessionIDs(goal.MetricsSessions()),
@@ -1860,18 +1896,19 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		// Presence, not value: `page.Get` returns nil for an absent key, so an
 		// explicit `running: false` and a page with no `running` key stay
 		// distinguishable. GetBool collapses both to false.
-		RunningSet: page.Get("running") != nil,
-		SessionID:  page.ClaudeSessionID(),
-		Role:       page.GetString("role"),
-		Mode:       page.GetString("mode"),
-		DeferDate:  page.GetString("defer_date"),
-		Completed:  page.GetString("completed"),
-		BlockedBy:  page.BlockedBy(),
-		FlagSetBy:  page.GetString("flag_set_by"),
-		Jira:       optionalString(page.GetString("jira")),
-		Stopped:    page.GetBool("stopped"),
-		StopDate:   page.GetTime("stop_date"),
-		FlagSetAt:  page.GetTime("flag_set_at"),
+		RunningSet:      page.Get("running") != nil,
+		SessionID:       page.ClaudeSessionID(),
+		Role:            page.GetString("role"),
+		Mode:            page.GetString("mode"),
+		DeferDate:       page.GetString("defer_date"),
+		Completed:       page.GetString("completed"),
+		BlockedBy:       page.BlockedBy(),
+		BlockedByScalar: domain.BlockedByIsScalar(page.Get("blocked_by")),
+		FlagSetBy:       page.GetString("flag_set_by"),
+		Jira:            optionalString(page.GetString("jira")),
+		Stopped:         page.GetBool("stopped"),
+		StopDate:        page.GetTime("stop_date"),
+		FlagSetAt:       page.GetTime("flag_set_at"),
 		// The quiet-check exemption reason and the recorded attention card id,
 		// projected from the same parsed page so managerquiet and the close path's
 		// uncarded gate read them typed instead of from a frontmatter map.
@@ -1908,6 +1945,7 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		Path:            relPath(root, page.FilePath),
 		Status:          page.GetString("status"),
 		Phase:           page.GetString("phase"),
+		PhaseSet:        page.Get("phase") != nil,
 		Goals:           goals,
 		Themes:          themes,
 		MetricsSessions: metricsSessionIDs(topic.MetricsSessions()),
@@ -1917,16 +1955,17 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		Flag:            page.Flag(),
 		// RunningSet is presence, not value — see goalItem for why GetBool cannot
 		// answer it.
-		Running:    page.GetBool("running"),
-		RunningSet: page.Get("running") != nil,
-		SessionID:  page.ClaudeSessionID(),
-		Role:       page.GetString("role"),
-		Mode:       page.GetString("mode"),
-		DeferDate:  page.GetString("defer_date"),
-		Completed:  page.GetString("completed"),
-		BlockedBy:  page.BlockedBy(),
-		FlagSetBy:  page.GetString("flag_set_by"),
-		Jira:       optionalString(page.GetString("jira")),
+		Running:         page.GetBool("running"),
+		RunningSet:      page.Get("running") != nil,
+		SessionID:       page.ClaudeSessionID(),
+		Role:            page.GetString("role"),
+		Mode:            page.GetString("mode"),
+		DeferDate:       page.GetString("defer_date"),
+		Completed:       page.GetString("completed"),
+		BlockedBy:       page.BlockedBy(),
+		BlockedByScalar: domain.BlockedByIsScalar(page.Get("blocked_by")),
+		FlagSetBy:       page.GetString("flag_set_by"),
+		Jira:            optionalString(page.GetString("jira")),
 		// Same fields GoalItem carries, for the same reason.
 		QuietCheckExempt: page.GetString("quiet_check_exempt"),
 		CardID:           page.GetString("card_id"),
@@ -2291,6 +2330,77 @@ func dueAt(item TaskItem, now time.Time) bool {
 
 // deferDate projects a task's defer_date to a *time.Time. An absent field is nil,
 // which the due filter reads as "not postponed" rather than "unknown".
+// managedByValue projects the page's `managed_by` to the single subject string
+// the row carries. The field is written both as a scalar (`managed_by: '[[X]]'`)
+// and as a one-item list (`managed_by:\n    - '[[X]]'`); GetString on the list
+// shape yields Go's `%v` formatting of the slice, so the first list entry is
+// taken instead.
+func managedByValue(task *domain.Task) *string {
+	switch typed := task.Get("managed_by").(type) {
+	case nil:
+		return nil
+	case string:
+		return optionalString(typed)
+	case []any:
+		if len(typed) == 0 {
+			return nil
+		}
+		return optionalString(fmt.Sprintf("%v", typed[0]))
+	case []string:
+		if len(typed) == 0 {
+			return nil
+		}
+		return optionalString(typed[0])
+	default:
+		return optionalString(fmt.Sprintf("%v", typed))
+	}
+}
+
+// rawDeferDate returns the page's `defer_date` as the string a defer-date
+// parser expects (see TaskItem.DeferDateRaw). Empty when the key is absent.
+func rawDeferDate(task *domain.Task) string {
+	if !slices.Contains(task.Keys(), "defer_date") {
+		return ""
+	}
+	switch typed := task.Get("defer_date").(type) {
+	case nil:
+		// YAML parses both an explicit `null` and a bare `defer_date:` to nil;
+		// the parsed map cannot tell them apart, so both read as "no defer".
+		return ""
+	case string:
+		return typed
+	case time.Time:
+		return renderDeferInstant(typed)
+	case libtime.DateOrDateTime:
+		return renderDeferInstant(typed.Time())
+	default:
+		return fmt.Sprintf("%v", typed)
+	}
+}
+
+// renderDeferInstant renders a parsed defer instant as date-only when it is a
+// midnight value and RFC3339 otherwise.
+func renderDeferInstant(t time.Time) string {
+	if t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0 {
+		return t.Format("2006-01-02")
+	}
+	return t.Format(time.RFC3339)
+}
+
+// deferDateInvalid reports a non-empty `defer_date` the index could not parse.
+func deferDateInvalid(task *domain.Task) bool {
+	if !slices.Contains(task.Keys(), "defer_date") {
+		return false
+	}
+	if task.Get("defer_date") == nil {
+		return false
+	}
+	if raw, ok := task.Get("defer_date").(string); ok && strings.TrimSpace(raw) == "" {
+		return false
+	}
+	return task.DeferDate() == nil
+}
+
 func deferDate(task *domain.Task) *time.Time {
 	d := task.DeferDate()
 	if d == nil {

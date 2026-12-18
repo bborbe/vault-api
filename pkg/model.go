@@ -88,6 +88,19 @@ type TaskItem struct {
 	// absent. It is served because the `due` filter reads it and a caller checking
 	// the boundary needs the value the filter saw.
 	DeferDate *time.Time `json:"defer_date,omitempty"`
+	// DeferDateRaw is the page's `defer_date` in the string form a defer-date
+	// parser expects: the written scalar verbatim when YAML left it a string, and
+	// a date-only (YYYY-MM-DD) or RFC3339 rendering of the parsed instant when
+	// YAML parsed it to a time. Empty when the key is absent or its value is a
+	// YAML null (a bare key and an explicit `null` both parse to nil and both read
+	// as "no defer"). A consumer with its own grammar (date-only means local
+	// midnight) reads this rather than the parsed instant.
+	DeferDateRaw string `json:"defer_date_raw,omitempty"`
+	// DeferDateInvalid reports that the page carries a non-empty `defer_date` this
+	// index could not parse — a value a consumer must treat as deferred rather
+	// than absent. DeferDate is nil in that case, so the two answers would
+	// otherwise collapse.
+	DeferDateInvalid bool `json:"defer_date_invalid,omitempty"`
 	// CompletedDate is the task's frontmatter completed_date, rendered the way
 	// vault-cli's own JSON renders a date: YYYY-MM-DD for a date-only value,
 	// RFC3339 for one carrying a time, nil when the field is absent or
@@ -110,6 +123,11 @@ type TaskItem struct {
 	// the list itself, not a precomputed boolean, because it also names the
 	// blockers on the card.
 	BlockedBy []string `json:"blocked_by"`
+	// BlockedByScalar reports that the page's `blocked_by` value is a non-empty
+	// SCALAR (the legacy malformed shape, e.g. `blocked_by: '[[X]]'`), which
+	// BlockedBy projects as an empty list. A consumer that treats a declared
+	// blocker as blocking needs the presence this flag carries.
+	BlockedByScalar bool `json:"blocked_by_scalar"`
 	// Priority is the frontmatter priority as an integer, 0 when absent. It is
 	// always emitted so a caller ordering the board never has to infer "missing"
 	// from an absent key.
@@ -161,6 +179,12 @@ type TaskItem struct {
 	// every page whose phase normalised, so a reader can tell "no phase" from "a
 	// phase this index could not normalise".
 	PhaseRaw string `json:"phase_raw,omitempty"`
+	// PhaseSet reports whether the page carries a `phase` key at all. Phase alone
+	// cannot tell a page with `phase: ""` (an explicitly blank phase, which a
+	// consumer classifies as unknown) from a page that never wrote the key (which
+	// it classifies as absent) — both project an empty Phase. Served on the same
+	// terms as RunningSet: presence, not value.
+	PhaseSet bool `json:"phase_set"`
 	// Degraded marks a row served from a page whose frontmatter did not parse.
 	// Only `status` and `phase` are recovered (by a line scan, not a YAML
 	// parser), so every other field is empty and the reader must not treat an
@@ -299,8 +323,11 @@ type GoalItem struct {
 	// displayPhase maps `in_progress` onto the `execution` column client-side.
 	// It is served because the board groups goals and topics into phase columns
 	// exactly as it groups tasks: without it every card lands in the "—" column.
-	Phase  string   `json:"phase"`
-	Themes []string `json:"themes"`
+	Phase string `json:"phase"`
+	// PhaseSet reports whether the page carries a `phase` key at all, on the same
+	// terms as TaskItem.PhaseSet.
+	PhaseSet bool     `json:"phase_set"`
+	Themes   []string `json:"themes"`
 	// Topics is the page's frontmatter `topics:` list, carried raw as written — a
 	// `[[wikilink]]` entry keeps its brackets, like TaskItem.Goals. Served because
 	// a consumer resolving the goal's topic read this key from the page text
@@ -353,6 +380,9 @@ type GoalItem struct {
 	// today from one completed months ago.
 	Completed string   `json:"completed,omitempty"`
 	BlockedBy []string `json:"blocked_by,omitempty"`
+	// BlockedByScalar reports a non-empty scalar `blocked_by` on the same terms
+	// as TaskItem.BlockedByScalar.
+	BlockedByScalar bool `json:"blocked_by_scalar,omitempty"`
 	// FlagSetBy is the page's `flag_set_by`, empty when absent. Empty is a real
 	// value here — it means the page carries no provenance, which a consumer may
 	// treat as a refusal — so it is not omitted.
@@ -398,9 +428,12 @@ type TopicItem struct {
 	Path   string `json:"path"`
 	Status string `json:"status"`
 	// Phase is the topic's own `phase:` on the same terms as GoalItem.Phase.
-	Phase  string   `json:"phase"`
-	Goals  []string `json:"goals"`
-	Themes []string `json:"themes"`
+	Phase string `json:"phase"`
+	// PhaseSet reports whether the page carries a `phase` key at all, on the same
+	// terms as TaskItem.PhaseSet.
+	PhaseSet bool     `json:"phase_set"`
+	Goals    []string `json:"goals"`
+	Themes   []string `json:"themes"`
 	// MetricsSessions is the topic's `metrics_sessions` session ids, on the same
 	// terms as GoalItem.MetricsSessions.
 	MetricsSessions []string `json:"metrics_sessions"`
@@ -426,7 +459,10 @@ type TopicItem struct {
 	// GoalItem.Completed.
 	Completed string   `json:"completed,omitempty"`
 	BlockedBy []string `json:"blocked_by,omitempty"`
-	FlagSetBy string   `json:"flag_set_by"`
+	// BlockedByScalar reports a non-empty scalar `blocked_by` on the same terms
+	// as TaskItem.BlockedByScalar.
+	BlockedByScalar bool   `json:"blocked_by_scalar,omitempty"`
+	FlagSetBy       string `json:"flag_set_by"`
 	// Jira is the topic's own `jira:` value, on the same terms as GoalItem.Jira.
 	// No topic page declares one today, so it reads null everywhere — the key is
 	// served anyway, because a consumer's card slot is already wired to it and
