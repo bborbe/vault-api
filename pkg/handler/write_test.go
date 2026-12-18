@@ -628,8 +628,50 @@ var _ = Describe("Write endpoints", func() {
 			Entry("aborted", "aborted"),
 		)
 
-		It("refuses a task that already carries an approval record", func() {
-			seed("status: todo\nphase: todo\napproved_by: someone\n" +
+		It("handleApprove advances a phase-less already-approved task", func() {
+			seed("status: in_progress\n" +
+				"approved_by: someone\napproved_at: 2026-11-06T16:55:28Z\n" +
+				"task_identifier: " + taskIdentifier + "\n")
+
+			recorder := call(
+				http.MethodPost, "/api/v1/tasks/"+taskIdentifier+"/approve",
+				`{"approved_by":"operator"}`,
+			)
+
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+			Expect(decode(recorder)["phase"]).To(Equal("planning"))
+			Expect(writer.calls).To(HaveLen(1))
+			content := writer.calls[0].content
+			Expect(content).To(ContainSubstring("phase: planning\n"))
+			Expect(content).To(ContainSubstring("reapproved_at: 2026-10-23T12:00:00Z\n"))
+			Expect(content).To(ContainSubstring("approved_by: someone\n"))
+			Expect(content).To(ContainSubstring("approved_at: 2026-11-06T16:55:28Z\n"))
+		})
+
+		It("handleApprove advances a phase: todo already-approved task", func() {
+			seed("status: todo\nphase: todo\nassignee: bborbe\n" +
+				"approved_by: operator\napproved_at: 2026-11-06T16:55:28Z\n" +
+				"task_identifier: " + taskIdentifier + "\n")
+
+			recorder := call(
+				http.MethodPost, "/api/v1/tasks/"+taskIdentifier+"/approve",
+				`{"approved_by":"operator"}`,
+			)
+
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+			Expect(decode(recorder)["phase"]).To(Equal("planning"))
+			Expect(writer.calls).To(HaveLen(1))
+			content := writer.calls[0].content
+			Expect(content).To(ContainSubstring("status: todo\n"))
+			Expect(content).To(ContainSubstring("phase: planning\n"))
+			Expect(content).To(ContainSubstring("reapproved_at: 2026-10-23T12:00:00Z\n"))
+			Expect(content).To(ContainSubstring("approved_by: operator\n"))
+			Expect(content).To(ContainSubstring("approved_at: 2026-11-06T16:55:28Z\n"))
+		})
+
+		It("handleApprove refuses a record-bearing task past todo", func() {
+			seed("status: in_progress\nphase: execution\n" +
+				"approved_by: operator\napproved_at: 2026-11-06T16:55:28Z\n" +
 				"task_identifier: " + taskIdentifier + "\n")
 
 			recorder := call(
@@ -638,8 +680,29 @@ var _ = Describe("Write endpoints", func() {
 			)
 
 			Expect(recorder.Code).To(Equal(http.StatusConflict))
-			Expect(decode(recorder)["error"]).To(Equal("already_approved"))
+			Expect(decode(recorder)["error"]).To(Equal("not_approvable"))
 			Expect(writer.calls).To(BeEmpty())
 		})
+
+		DescribeTable("handleApprove refuses a terminal record-bearing task",
+			func(status, phaseLine, wantError string) {
+				seed("status: " + status + "\n" + phaseLine +
+					"approved_by: operator\napproved_at: 2026-11-06T16:55:28Z\n" +
+					"task_identifier: " + taskIdentifier + "\n")
+
+				recorder := call(
+					http.MethodPost, "/api/v1/tasks/"+taskIdentifier+"/approve",
+					`{"approved_by":"operator"}`,
+				)
+
+				Expect(recorder.Code).To(Equal(http.StatusConflict))
+				Expect(decode(recorder)["error"]).To(Equal(wantError))
+				Expect(writer.calls).To(BeEmpty())
+			},
+			Entry("completed at phase todo", "completed", "phase: todo\n", "already_approved"),
+			Entry("aborted at phase todo", "aborted", "phase: todo\n", "already_approved"),
+			Entry("completed with no phase", "completed", "", "not_approvable"),
+			Entry("aborted with no phase", "aborted", "", "not_approvable"),
+		)
 	})
 })
