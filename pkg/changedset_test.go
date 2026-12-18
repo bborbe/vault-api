@@ -565,4 +565,22 @@ var _ = Describe("Idle", func() {
 
 		Expect(index.Idle()).To(BeFalse())
 	})
+
+	// A rename keeps the page count and (on a same-directory mv) the mtime, so
+	// the fingerprint must include the names or the skip would hide the rename.
+	It("is false again when a page is renamed in place", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Idle()).To(BeTrue())
+
+		Expect(os.Rename(
+			filepath.Join(vaultPath, "25 Tasks", "Alpha.md"),
+			filepath.Join(vaultPath, "25 Tasks", "Beta.md"),
+		)).To(Succeed())
+
+		Expect(index.Idle()).To(BeFalse())
+	})
 })
