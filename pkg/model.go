@@ -161,6 +161,12 @@ type TaskItem struct {
 	// every page whose phase normalised, so a reader can tell "no phase" from "a
 	// phase this index could not normalise".
 	PhaseRaw string `json:"phase_raw,omitempty"`
+	// PhaseSet reports whether the page carries a `phase` key at all. Phase alone
+	// cannot tell a page with `phase: ""` (an explicitly blank phase, which a
+	// consumer classifies as unknown) from a page that never wrote the key (which
+	// it classifies as absent) — both project an empty Phase. Served on the same
+	// terms as RunningSet: presence, not value.
+	PhaseSet bool `json:"phase_set"`
 	// Degraded marks a row served from a page whose frontmatter did not parse.
 	// Only `status` and `phase` are recovered (by a line scan, not a YAML
 	// parser), so every other field is empty and the reader must not treat an
@@ -299,8 +305,11 @@ type GoalItem struct {
 	// displayPhase maps `in_progress` onto the `execution` column client-side.
 	// It is served because the board groups goals and topics into phase columns
 	// exactly as it groups tasks: without it every card lands in the "—" column.
-	Phase  string   `json:"phase"`
-	Themes []string `json:"themes"`
+	Phase string `json:"phase"`
+	// PhaseSet reports whether the page carries a `phase` key at all, on the same
+	// terms as TaskItem.PhaseSet.
+	PhaseSet bool     `json:"phase_set"`
+	Themes   []string `json:"themes"`
 	// Topics is the page's frontmatter `topics:` list, carried raw as written — a
 	// `[[wikilink]]` entry keeps its brackets, like TaskItem.Goals. Served because
 	// a consumer resolving the goal's topic read this key from the page text
@@ -398,9 +407,12 @@ type TopicItem struct {
 	Path   string `json:"path"`
 	Status string `json:"status"`
 	// Phase is the topic's own `phase:` on the same terms as GoalItem.Phase.
-	Phase  string   `json:"phase"`
-	Goals  []string `json:"goals"`
-	Themes []string `json:"themes"`
+	Phase string `json:"phase"`
+	// PhaseSet reports whether the page carries a `phase` key at all, on the same
+	// terms as TaskItem.PhaseSet.
+	PhaseSet bool     `json:"phase_set"`
+	Goals    []string `json:"goals"`
+	Themes   []string `json:"themes"`
 	// MetricsSessions is the topic's `metrics_sessions` session ids, on the same
 	// terms as GoalItem.MetricsSessions.
 	MetricsSessions []string `json:"metrics_sessions"`

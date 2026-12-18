@@ -323,6 +323,25 @@ var _ = Describe("Index", func() {
 		Expect(legacy.Status).To(Equal("completed"))
 		Expect(legacy.Phase).To(BeEmpty())
 		Expect(legacy.PhaseRaw).To(Equal("completed"))
+		Expect(legacy.PhaseSet).To(BeTrue())
+
+		// PhaseSet tells an explicitly blank phase from a page that never wrote the
+		// key: both project an empty Phase, but only the blank page wrote one.
+		writeFile(tasksDir, "Blank", taskFrontmatter("status: next", `phase: ""`))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		blank, found, _ := index.GetTask("Blank")
+		Expect(found).To(BeTrue())
+		Expect(blank.Phase).To(BeEmpty())
+		Expect(blank.PhaseSet).To(BeTrue())
+		good, found, _ := index.GetTask("Good")
+		Expect(found).To(BeTrue())
+		Expect(good.PhaseSet).To(BeTrue())
+		writeFile(tasksDir, "NoPhase", taskFrontmatter("status: next"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		noPhase, found, _ := index.GetTask("NoPhase")
+		Expect(found).To(BeTrue())
+		Expect(noPhase.Phase).To(BeEmpty())
+		Expect(noPhase.PhaseSet).To(BeFalse())
 	})
 
 	It("serves a page whose frontmatter does not parse but whose status is readable", func() {
@@ -496,6 +515,7 @@ var _ = Describe("Index", func() {
 				Path:                   "25 Tasks/Alpha.md",
 				Status:                 "in_progress",
 				Phase:                  "execution",
+				PhaseSet:               true,
 				TaskType:               "llm",
 				ShortID:                "abc",
 				Stage:                  "dev",
@@ -521,6 +541,7 @@ var _ = Describe("Index", func() {
 				Path:            "25 Tasks/Bad Phase.md",
 				Status:          "next",
 				PhaseRaw:        "nope",
+				PhaseSet:        true,
 				ProgressHash:    "e3b0c44298fc1c14",
 				Met:             "—",
 				Goals:           []string{},
