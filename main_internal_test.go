@@ -404,15 +404,13 @@ var _ = Describe("attachedTick", func() {
 
 		app := &application{}
 		unavailable := false
-		lastFull := time.Now()
-		lastWalk := time.Now()
+		cursor := attachedScanCursor{lastFull: time.Now(), lastWalk: time.Now()}
 		app.attachedTick(
 			context.Background(),
 			attachedVault{index: index, store: store, cfg: cfg, state: state},
 			state,
 			&unavailable,
-			&lastFull,
-			&lastWalk,
+			&cursor,
 		)
 
 		Expect(primary.Readiness().UnavailableVaults).To(ConsistOf("denied"))
@@ -496,21 +494,19 @@ var _ = Describe("attachedTick incremental scan", func() {
 		writeTask("Two", "next")
 		Expect(index.SetScanUnavailable(true)).To(BeTrue())
 		unavailable := false
-		lastFull := time.Now()
-		lastWalk := time.Now()
-		savedWalk := lastWalk
+		cursor := attachedScanCursor{lastFull: time.Now(), lastWalk: time.Now()}
+		savedWalk := cursor.lastWalk
 
 		next := app.attachedTick(
 			ctx,
 			attachedVault{index: index, store: store, cfg: cfg, state: state},
 			state,
 			&unavailable,
-			&lastFull,
-			&lastWalk,
+			&cursor,
 		)
 		// The full walk was not due, so the changed-set path ran and left the
 		// walk timestamp untouched.
-		Expect(lastWalk).To(BeTemporally("==", savedWalk))
+		Expect(cursor.lastWalk).To(BeTemporally("==", savedWalk))
 		Expect(index.ScanUnavailable()).To(BeFalse())
 		Expect(next).To(HaveKey("T/Two.md"))
 
@@ -523,15 +519,16 @@ var _ = Describe("attachedTick incremental scan", func() {
 		}
 
 		Expect(os.Remove(filepath.Join(root, "T", "One.md"))).To(Succeed())
+		// The worktree diff runs on its own cadence, so make it due for this tick.
+		cursor.lastWorktreeDiff = time.Time{}
 		next = app.attachedTick(
 			ctx,
 			attachedVault{index: index, store: store, cfg: cfg, state: next},
 			next,
 			&unavailable,
-			&lastFull,
-			&lastWalk,
+			&cursor,
 		)
-		Expect(lastWalk).To(BeTemporally("==", savedWalk))
+		Expect(cursor.lastWalk).To(BeTemporally("==", savedWalk))
 		Expect(next).NotTo(HaveKey("T/One.md"))
 		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
@@ -541,19 +538,20 @@ var _ = Describe("attachedTick incremental scan", func() {
 	It("walks the page dirs when the backstop interval is due", func() {
 		writeTask("One", "completed")
 		unavailable := false
-		lastFull := time.Now()
-		lastWalk := time.Now().Add(-2 * attachedPageStateBackstopInterval)
-		savedWalk := lastWalk
+		cursor := attachedScanCursor{
+			lastFull: time.Now(),
+			lastWalk: time.Now().Add(-2 * attachedPageStateBackstopInterval),
+		}
+		savedWalk := cursor.lastWalk
 
 		next := app.attachedTick(
 			ctx,
 			attachedVault{index: index, store: store, cfg: cfg, state: state},
 			state,
 			&unavailable,
-			&lastFull,
-			&lastWalk,
+			&cursor,
 		)
-		Expect(lastWalk).To(BeTemporally(">", savedWalk))
+		Expect(cursor.lastWalk).To(BeTemporally(">", savedWalk))
 		Expect(next).To(HaveKey("T/One.md"))
 		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
@@ -567,22 +565,144 @@ var _ = Describe("attachedTick incremental scan", func() {
 		)).To(Succeed())
 		writeTask("One", "completed")
 		unavailable := false
-		lastFull := time.Now()
-		lastWalk := time.Now()
-		savedWalk := lastWalk
+		cursor := attachedScanCursor{lastFull: time.Now(), lastWalk: time.Now()}
+		savedWalk := cursor.lastWalk
 
 		app.attachedTick(
 			ctx,
 			attachedVault{index: index, store: store, cfg: cfg, state: state},
 			state,
 			&unavailable,
-			&lastFull,
-			&lastWalk,
+			&cursor,
 		)
-		Expect(lastWalk).To(BeTemporally(">", savedWalk))
+		Expect(cursor.lastWalk).To(BeTemporally(">", savedWalk))
 		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("completed"))
+	})
+
+	It("uses a tree-to-tree diff when HEAD moved and the worktree diff is not due", func() {
+		git := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+			)
+			out, err := cmd.CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), string(out))
+		}
+		base := vaultapi.ResolveHead(root)
+		Expect(base).NotTo(BeEmpty())
+		writeTask("One", "completed")
+		git("add", "-A")
+		git("commit", "-qm", "complete one")
+		head := vaultapi.ResolveHead(root)
+		Expect(head).NotTo(Equal(base))
+
+		unavailable := false
+		cursor := attachedScanCursor{
+			lastFull:         time.Now(),
+			lastWalk:         time.Now(),
+			lastWorktreeDiff: time.Now(),
+			lastHead:         base,
+		}
+		savedWalk := cursor.lastWalk
+
+		next := app.attachedTick(
+			ctx,
+			attachedVault{index: index, store: store, cfg: cfg, state: state},
+			state,
+			&unavailable,
+			&cursor,
+		)
+		Expect(cursor.lastHead).To(Equal(head))
+		Expect(cursor.lastWalk).To(BeTemporally("==", savedWalk))
+		Expect(next).To(HaveKey("T/One.md"))
+		Expect(next["T/One.md"]).NotTo(Equal(state["T/One.md"]))
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("completed"))
+	})
+
+	It("defers an uncommitted edit until the worktree-diff cadence is due", func() {
+		head := vaultapi.ResolveHead(root)
+		Expect(head).NotTo(BeEmpty())
+		writeTask("One", "completed")
+
+		unavailable := false
+		cursor := attachedScanCursor{
+			lastFull:         time.Now(),
+			lastWalk:         time.Now(),
+			lastWorktreeDiff: time.Now(),
+			lastHead:         head,
+		}
+
+		next := app.attachedTick(
+			ctx,
+			attachedVault{index: index, store: store, cfg: cfg, state: state},
+			state,
+			&unavailable,
+			&cursor,
+		)
+		Expect(next).To(Equal(state))
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("next"))
+
+		cursor.lastWorktreeDiff = time.Now().Add(-2 * attachedWorktreeDiffInterval)
+		next = app.attachedTick(
+			ctx,
+			attachedVault{index: index, store: store, cfg: cfg, state: next},
+			next,
+			&unavailable,
+			&cursor,
+		)
+		Expect(next).To(HaveKey("T/One.md"))
+		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("completed"))
+	})
+})
+
+var _ = Describe("skipIdleTick", func() {
+	It("skips only when HEAD matches the state and every cadence is fresh", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		store := storage.NewPageStorage(storageConfig)
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		app := &application{}
+		extra := attachedVault{index: index, store: store, cfg: cfg}
+		cursor := attachedScanCursor{
+			lastFull:         time.Now(),
+			lastWalk:         time.Now(),
+			lastWorktreeDiff: time.Now(),
+			lastHead:         "01234567",
+		}
+
+		// No git repository exists here: a skipped tick must not shell out to git.
+		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeTrue())
+		Expect(app.skipIdleTick(extra, "", &cursor)).To(BeFalse())
+		Expect(app.skipIdleTick(extra, "89abcdef", &cursor)).To(BeFalse())
+
+		cursor.lastWorktreeDiff = time.Time{}
+		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+
+		cursor.lastWorktreeDiff = time.Now()
+		cursor.lastWalk = time.Now().Add(-attachedPageStateBackstopInterval)
+		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+
+		cursor.lastWalk = time.Now()
+		cursor.lastFull = time.Now().Add(-attachedFullRebuildInterval)
+		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
 	})
 })
 

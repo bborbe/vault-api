@@ -147,6 +147,125 @@ var _ = Describe("ChangedSet", func() {
 	})
 })
 
+var _ = Describe("ChangedSetBetween", func() {
+	var (
+		ctx       context.Context
+		vaultPath string
+	)
+
+	git := func(args ...string) string {
+		base := make([]string, 0, 4+len(args))
+		base = append(base, "--git-dir", filepath.Join(vaultPath, ".git"), "--work-tree", vaultPath)
+		cmd := exec.Command("git", append(base, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+		return strings.TrimSpace(string(out))
+	}
+
+	write := func(relPath string, content string) {
+		full := filepath.Join(vaultPath, filepath.FromSlash(relPath))
+		Expect(os.MkdirAll(filepath.Dir(full), 0o755)).To(Succeed())
+		Expect(os.WriteFile(full, []byte(content), 0o644)).To(Succeed())
+	}
+
+	commit := func(message string) string {
+		git("add", "-A")
+		git("commit", "-q", "-m", message)
+		return git("rev-parse", "HEAD")
+	}
+
+	names := func(pages []changedPage) []string {
+		out := make([]string, 0, len(pages))
+		for _, page := range pages {
+			out = append(out, page.dir+"/"+page.name)
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-changedset-between")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o755)).To(Succeed())
+		git("init", "-q")
+		write("25 Tasks/Alpha.md", "---\ntitle: Alpha\n---\n")
+	})
+
+	It("reports only committed changes between the two heads", func() {
+		base := commit("base")
+		write("25 Tasks/Beta.md", "---\ntitle: Beta\n---\n")
+		head := commit("add beta")
+		// Working-tree edits and untracked pages are not in either tree.
+		write("25 Tasks/Alpha.md", "---\ntitle: Alpha\nstatus: next\n---\n")
+		write("25 Tasks/Gamma.md", "---\ntitle: Gamma\n---\n")
+
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, []string{"25 Tasks"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(names(pages)).To(ConsistOf("25 Tasks/Beta"))
+	})
+
+	It("reports a committed rename as the old path and the new path", func() {
+		base := commit("base")
+		git("mv", "25 Tasks/Alpha.md", "25 Tasks/AlphaRenamed.md")
+		head := commit("rename")
+
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, []string{"25 Tasks"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(names(pages)).To(ConsistOf(
+			"25 Tasks/Alpha",
+			"25 Tasks/AlphaRenamed",
+		))
+	})
+
+	It("reports a committed delete", func() {
+		base := commit("base")
+		Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks", "Alpha.md"))).To(Succeed())
+		head := commit("delete")
+
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, []string{"25 Tasks"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(names(pages)).To(ConsistOf("25 Tasks/Alpha"))
+	})
+
+	It("reports nothing when both heads are the same", func() {
+		base := commit("base")
+		write("25 Tasks/Beta.md", "---\ntitle: Beta\n---\n")
+
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, base, []string{"25 Tasks"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pages).To(BeEmpty())
+	})
+
+	It("ignores pages outside the configured directories and non-markdown files", func() {
+		base := commit("base")
+		write("25 Tasks/Notes.txt", "not a page")
+		write("50 Knowledge Base/Other.md", "---\ntitle: Other\n---\n")
+		head := commit("outside")
+
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, []string{"25 Tasks"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pages).To(BeEmpty())
+	})
+
+	It("refuses empty or invalid heads with ErrNoIndexedHead", func() {
+		base := commit("base")
+
+		_, err := ChangedSetBetween(ctx, vaultPath, "", base, []string{"25 Tasks"})
+		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
+		_, err = ChangedSetBetween(ctx, vaultPath, base, "", []string{"25 Tasks"})
+		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
+		_, err = ChangedSetBetween(ctx, vaultPath, "not-a-sha", base, []string{"25 Tasks"})
+		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
+	})
+})
+
 var _ = Describe("RefreshChanged", func() {
 	var (
 		ctx       context.Context
