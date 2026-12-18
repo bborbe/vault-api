@@ -215,6 +215,14 @@ func handlePatchStatus(deps writeDeps) http.HandlerFunc {
 // handleApprove records an approval: it moves a task out of the approval inbox
 // and writes the record, the owner and the phase in one file write. It never
 // touches status — vault-cli's approve does not write status either.
+//
+// A task that already carries an approval record while sitting in the approval
+// inbox (phase todo, or no phase on an open row) has already been approved and
+// needs only the phase half of the transition: it is advanced to planning and
+// the re-approval instant is recorded in reapproved_at, leaving approved_by and
+// approved_at byte-identical. This mirrors vault-cli's advanceApprovedTask. A
+// terminal row is never advanced — it falls through to ValidateApprove and is
+// refused.
 func handleApprove(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -227,11 +235,31 @@ func handleApprove(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		now := deps.clock.Now().Time()
-		hasRecord := document.frontmatter["approved_by"] != nil ||
-			document.frontmatter["approved_at"] != nil
+		hasRecord := approvalRecordPresent(document.frontmatter)
+		judgedPhase := rules.TaskApprovalPhase(document.phase(), document.status())
+		if hasRecord &&
+			judgedPhase == domain.TaskPhaseTodo &&
+			!isTerminalTaskStatus(document.status()) {
+			if err := rules.ValidateApprove(
+				request.ApprovedBy,
+				judgedPhase,
+				false,
+				now,
+			); err != nil {
+				writeRefusalError(w, err, document.item.Path)
+				return
+			}
+			document.set("reapproved_at", now)
+			document.set("phase", string(domain.TaskPhasePlanning))
+			document.write(
+				ctx, w, deps,
+				document.item.Status, string(domain.TaskPhasePlanning),
+			)
+			return
+		}
 		if err := rules.ValidateApprove(
 			request.ApprovedBy,
-			rules.TaskApprovalPhase(document.phase(), document.status()),
+			judgedPhase,
 			hasRecord,
 			now,
 		); err != nil {
@@ -252,6 +280,21 @@ func handleApprove(deps writeDeps) http.HandlerFunc {
 			document.item.Status, string(domain.TaskPhasePlanning),
 		)
 	}
+}
+
+// approvalRecordPresent reports whether a task's frontmatter carries an
+// approval record, by key presence — the same rule vault-cli's
+// hasApprovalRecord applies, so a present-but-empty approved_by or approved_at
+// still counts as an approval.
+func approvalRecordPresent(frontmatter map[string]any) bool {
+	_, hasBy := frontmatter["approved_by"]
+	_, hasAt := frontmatter["approved_at"]
+	return hasBy || hasAt
+}
+
+// isTerminalTaskStatus reports whether a task status is finished.
+func isTerminalTaskStatus(status domain.TaskStatus) bool {
+	return status == domain.TaskStatusCompleted || status == domain.TaskStatusAborted
 }
 
 // document is one task file loaded for writing: the indexed projection, the raw
