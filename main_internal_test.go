@@ -708,6 +708,67 @@ var _ = Describe("skipIdleTick", func() {
 		cursor.lastFull = time.Now().Add(-attachedFullRebuildInterval)
 		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
 	})
+
+	// The attached loop applies a page change incrementally (ApplyPageChange),
+	// which never goes through RefreshChanged — that runs only on the 10-minute
+	// backstop. Without recording the fingerprint on the incremental path, Idle()
+	// would stay false until the backstop and the skip would never fire again.
+	It("records the fingerprint after an incremental attached tick so the skip fires again", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		git := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), string(out))
+		}
+		git("init", "-q")
+		write := func(status string) {
+			Expect(os.WriteFile(
+				filepath.Join(root, "T", "A.md"),
+				[]byte("---\ntitle: A\nstatus: "+status+"\nphase: execution\n---\n"),
+				0o600,
+			)).To(Succeed())
+		}
+		write("next")
+		git("add", "-A")
+		git("commit", "-q", "-m", "base")
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		store := storage.NewPageStorage(storageConfig)
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Idle()).To(BeTrue())
+
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		write("completed")
+		app := &application{}
+		extra := attachedVault{index: index, store: store, cfg: cfg}
+		unavail := false
+		cursor := attachedScanCursor{lastFull: time.Now(), lastWorktreeDiff: time.Now()}
+		next := app.attachedTick(ctx, extra, state, &unavail, &cursor)
+		Expect(next).NotTo(BeNil())
+		Expect(index.Idle()).To(BeTrue())
+
+		git("add", "-A")
+		git("commit", "-q", "-m", "page edit")
+		cursor.lastWalk = time.Now()
+		cursor.lastWorktreeDiff = time.Now()
+		cursor.lastFull = time.Now()
+		Expect(app.skipIdleTick(extra, vaultapi.ResolveHead(root), &cursor)).To(BeTrue())
+	})
 })
 
 var _ = Describe("attachedWarmAndRefresh", func() {

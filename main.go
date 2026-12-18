@@ -507,14 +507,12 @@ func (a *application) skipIdleTick(
 	head string,
 	cursor *attachedScanCursor,
 ) bool {
-	// The skip is keyed on the working tree's own fingerprint, not on HEAD: on a
-	// git-ai-sync vault a commit moves HEAD every few seconds while the tree it
-	// committed is already indexed, so a HEAD comparison is false on most ticks
-	// and the skip almost never fires. Idle() compares the page directories'
-	// fingerprint against the one the last refresh applied.
-	if head == "" || !extra.index.Idle() {
+	if head == "" {
 		return false
 	}
+	// The cheap cadence and state checks come before Idle(): Idle() walks the
+	// page directories (one ReadDir plus a stat per page), and a tick that
+	// cannot skip on a cadence or pending-refresh ground should not pay it.
 	if time.Since(cursor.lastWalk) >= attachedPageStateBackstopInterval {
 		return false
 	}
@@ -528,7 +526,16 @@ func (a *application) skipIdleTick(
 	if !extra.index.Built() {
 		return false
 	}
+	// The skip is keyed on the working tree's own fingerprint, not on HEAD: on a
+	// git-ai-sync vault a commit moves HEAD every few seconds while the tree it
+	// committed is already indexed, so a HEAD comparison is false on most ticks
+	// and the skip almost never fires. Idle() compares the page directories'
+	// fingerprint against the one the last refresh applied.
+	if !extra.index.Idle() {
+		return false
+	}
 	logIdleSkip(head, extra.index.IndexedHead())
+	extra.index.MarkHeadCurrent(head)
 	extra.index.Verify()
 	return true
 }
@@ -707,9 +714,11 @@ func (a *application) attachedTick(
 	}
 	if state == nil {
 		// First successful scan after a failed startup scan: rebuild rather than
-		// diff against nothing and publish a row per page.
+		// diff against nothing and publish a row per page. The build invalidates
+		// the recorded fingerprint (it may have read HEAD's export rather than the
+		// working tree), so nothing is remembered here: the next tick runs a real
+		// diff and records the fingerprint it applied.
 		a.rebuildAttached(ctx, extra, unavailable)
-		extra.index.RememberFingerprint(fingerprint)
 		cursor.lastFull = time.Now()
 		return next
 	}
@@ -719,7 +728,6 @@ func (a *application) attachedTick(
 		// succeeds, exactly as the HEAD-gated loop did, rather than serving a
 		// partial vault for up to the backstop interval.
 		a.rebuildAttached(ctx, extra, unavailable)
-		extra.index.RememberFingerprint(fingerprint)
 		cursor.lastFull = time.Now()
 		return next
 	}
@@ -738,7 +746,6 @@ func (a *application) attachedTick(
 		if _, _, err := extra.index.RefreshChanged(ctx, extra.store); err != nil &&
 			!stderrors.Is(err, vaultapi.ErrPartialRefresh) {
 			a.rebuildAttached(ctx, extra, unavailable)
-			extra.index.RememberFingerprint(fingerprint)
 		}
 		cursor.lastFull = time.Now()
 		return next
@@ -1280,9 +1287,11 @@ func rebuildOrVerify(
 	// the last refresh applied, nothing has been written since — a git-ai-sync
 	// commit that only moves HEAD re-lists pages the index already holds — so the
 	// diff is skipped. The cadence clock still advances so the fingerprint walk
-	// runs at the diff's interval rather than on every poll tick.
-	if index.Idle() && !index.PendingRefresh() {
+	// runs at the diff's interval rather than on every poll tick. PendingRefresh()
+	// is checked first: it is cheap, and a pending retry must never be skipped.
+	if !index.PendingRefresh() && index.Idle() {
 		logIdleSkip(head, index.IndexedHead())
+		index.MarkHeadCurrent(head)
 		index.Verify()
 		*lastDiff = time.Now()
 		return

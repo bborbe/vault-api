@@ -193,6 +193,9 @@ type Index struct {
 	appliedFingerprint    Fingerprint
 	appliedFingerprintAt  time.Time
 	appliedFingerprintSet bool
+	// clock is the time source the fingerprint expiry reads; injected so tests
+	// can drive idleFingerprintBackstop without sleeping.
+	clock libtime.CurrentDateTime
 	// generation counts every commit to the index — a Build swap and an UpsertTask
 	// alike. A Build reads the tree outside the lock, so it captures this before
 	// reading and refuses its own swap if a write committed in between; without it
@@ -389,7 +392,17 @@ func NewIndex(cfg Config, metrics Metrics) *Index {
 		invalidTopics: map[string]string{},
 		taskSets:      newTaskSets(),
 		refreshStat:   map[changedPage]PageFileState{},
+		clock:         libtime.NewCurrentDateTime(),
 	}
+}
+
+// SetClock replaces the clock the fingerprint expiry reads. Tests use it to
+// drive idleFingerprintBackstop deterministically; production keeps the
+// constructor's real clock.
+func (i *Index) SetClock(clock libtime.CurrentDateTime) {
+	i.mu.Lock()
+	i.clock = clock
+	i.mu.Unlock()
 }
 
 // Build reads every task and goal page and replaces the index atomically. A
@@ -724,6 +737,13 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	// re-apply per dirty page and stops a stale stat from skipping a page the
 	// build read at a different size.
 	i.refreshStat = map[changedPage]PageFileState{}
+	// A build may read HEAD's export rather than the working tree, so the
+	// working-tree fingerprint the last refresh recorded no longer describes what
+	// the index now holds. Invalidate it: the next tick must run a real diff
+	// instead of letting Idle() skip against the stale value.
+	i.appliedFingerprint = Fingerprint{}
+	i.appliedFingerprintAt = time.Time{}
+	i.appliedFingerprintSet = false
 	i.tasks = result.tasks
 	i.invalidTasks = result.invalidTasks
 	i.taskWarnings = result.taskWarnings
@@ -3008,8 +3028,9 @@ const idleFingerprintBackstop = 10 * time.Minute
 func (i *Index) Idle() bool {
 	i.mu.RLock()
 	fp, at, ok := i.appliedFingerprint, i.appliedFingerprintAt, i.appliedFingerprintSet
+	now := i.clock.Now().Time()
 	i.mu.RUnlock()
-	if !ok || time.Since(at) >= idleFingerprintBackstop {
+	if !ok || now.Sub(at) >= idleFingerprintBackstop {
 		return false
 	}
 	return PageFingerprint(i.cfg) == fp
@@ -3030,8 +3051,20 @@ func (i *Index) Idle() bool {
 func (i *Index) RememberFingerprint(fp Fingerprint) {
 	i.mu.Lock()
 	i.appliedFingerprint = fp
-	i.appliedFingerprintAt = time.Now()
+	i.appliedFingerprintAt = i.clock.Now().Time()
 	i.appliedFingerprintSet = true
+	i.mu.Unlock()
+}
+
+// MarkHeadCurrent records head as the commit the index content corresponds to
+// for readiness purposes, without moving the diff base (indexedHead). The idle
+// skip calls it: the working-tree fingerprint proves nothing was written since
+// the last refresh, so the index content already matches HEAD even though a
+// commit moved it — without this, /readiness would report index_lagging on
+// every skipped tick while the index is current.
+func (i *Index) MarkHeadCurrent(head string) {
+	i.mu.Lock()
+	i.head = head
 	i.mu.Unlock()
 }
 

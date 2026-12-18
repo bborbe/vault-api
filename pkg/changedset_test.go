@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
@@ -715,9 +716,25 @@ var _ = Describe("Idle", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(index.Idle()).To(BeTrue())
 
-		index.mu.Lock()
-		index.appliedFingerprintAt = time.Now().Add(-idleFingerprintBackstop)
-		index.mu.Unlock()
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.DateTime(time.Now().Add(idleFingerprintBackstop)))
+		index.SetClock(clock)
+
+		Expect(index.Idle()).To(BeFalse())
+	})
+
+	// A full Build may read HEAD's export rather than the working tree, so it
+	// invalidates the recorded fingerprint: the next tick must run a real diff
+	// instead of letting Idle() skip against a stale value.
+	It("is false after a full Build invalidates the recorded fingerprint", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Idle()).To(BeTrue())
+
+		Expect(index.Build(ctx, store)).To(Succeed())
 
 		Expect(index.Idle()).To(BeFalse())
 	})
