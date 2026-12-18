@@ -53,7 +53,19 @@ type TaskItem struct {
 	// page — empty when none. Served so the close path's uncarded-gate check
 	// reads it off the projection instead of the page frontmatter map.
 	CardID string `json:"card_id,omitempty"`
-	Vault  string `json:"vault"`
+	// Topics is the page's `topics:` list, carried raw as written — a
+	// `[[wikilink]]` entry keeps its brackets, like Goals — always non-nil so a
+	// page recording none serialises as [] rather than null. Served so the inbox
+	// reader reads a task's topic off the projection instead of the page
+	// frontmatter map.
+	Topics []string `json:"topics"`
+	// ReapprovedAt and ManagerAtApproval are two more approval-record scalars
+	// carried verbatim (empty when absent). ReapprovedAt is the decision-park
+	// reader's second approval stamp; ManagerAtApproval is the approved-not-started
+	// reader's recorded manager at approval time.
+	ReapprovedAt      string `json:"reapproved_at,omitempty"`
+	ManagerAtApproval string `json:"manager_at_approval,omitempty"`
+	Vault             string `json:"vault"`
 	// CurrentJob is the task's raw frontmatter current_job — the id of the job
 	// that claimed it, empty when none has. The gauge reports its presence as
 	// job_state; the id itself is served because a reader chasing a stuck record
@@ -367,6 +379,10 @@ type GoalItem struct {
 	// CardID is the page's `card_id` — the attention card id recorded on the
 	// page — empty when none. Served on the same terms as TaskItem.CardID.
 	CardID string `json:"card_id,omitempty"`
+	// ManagerLauncher is the page's `manager_launcher:` — the per-subject launcher
+	// override the resume path resolves. Served so resolvelauncher reads it off the
+	// projection instead of the page frontmatter map.
+	ManagerLauncher string `json:"manager_launcher,omitempty"`
 }
 
 // TopicItem is the typed projection of one topic page. It is served by
@@ -416,6 +432,9 @@ type TopicItem struct {
 	QuietCheckExempt string `json:"quiet_check_exempt,omitempty"`
 	// CardID is the topic's `card_id`, on the same terms as GoalItem.CardID.
 	CardID string `json:"card_id,omitempty"`
+	// ManagerLauncher is the topic's `manager_launcher:`, on the same terms as
+	// GoalItem.ManagerLauncher.
+	ManagerLauncher string `json:"manager_launcher,omitempty"`
 }
 
 // ExcludedPage is one page the index dropped from a list set, with the reason it

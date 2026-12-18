@@ -1458,7 +1458,13 @@ func (i *Index) taskItem(
 		ApprovedAt:    task.GetString("approved_at"),
 		ApprovedBy:    task.GetString("approved_by"),
 		CardID:        task.GetString("card_id"),
-		Vault:         i.cfg.VaultName,
+		// The task's topics list (raw, non-nil) and two more approval-record
+		// scalars, projected from the same parsed page so the inbox, decision-park
+		// and approved-not-started readers read them typed.
+		Topics:            nonNilStrings(task.GetStringSlice("topics")),
+		ReapprovedAt:      task.GetString("reapproved_at"),
+		ManagerAtApproval: task.GetString("manager_at_approval"),
+		Vault:             i.cfg.VaultName,
 		UpdatedAt:     page.ModifiedDate,
 		CompletedDate: dateString(task.CompletedDate()),
 		// Raw frontmatter, uncoerced: the gauge maps an empty value onto its
@@ -1672,6 +1678,7 @@ func (i *Index) degradedTaskItemFromContent(
 		Phase:          phase,
 		PhaseRaw:       phaseRaw,
 		Goals:          []string{},
+		Topics:         []string{},
 		Vault:          i.cfg.VaultName,
 		UpdatedAt:      updatedAt,
 		OpenQuestions:  []domain.OpenQuestion{},
@@ -1869,6 +1876,7 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		// uncarded gate read them typed instead of from a frontmatter map.
 		QuietCheckExempt: page.GetString("quiet_check_exempt"),
 		CardID:           page.GetString("card_id"),
+		ManagerLauncher:  page.GetString("manager_launcher"),
 	}
 }
 
@@ -1918,9 +1926,10 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		BlockedBy:  page.BlockedBy(),
 		FlagSetBy:  page.GetString("flag_set_by"),
 		Jira:       optionalString(page.GetString("jira")),
-		// Same two fields GoalItem carries, for the same reason.
+		// Same fields GoalItem carries, for the same reason.
 		QuietCheckExempt: page.GetString("quiet_check_exempt"),
 		CardID:           page.GetString("card_id"),
+		ManagerLauncher:  page.GetString("manager_launcher"),
 	}
 }
 
