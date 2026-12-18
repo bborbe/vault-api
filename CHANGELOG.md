@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.89.1
 
 - perf: **attached-vault page scans and link-index refreshes are git-diff-driven instead of full-tree walks.** `attachedTick` now calls `ScanPageStateChanged` to stat only the pages git reports changed since the indexed head, falling back to `ScanPageState` when there is no state/head, git fails, or a 60s backstop is due; `LinkIndex.Refresh` applies git's whole-vault changed set (with a seen set for reverted/deleted ghosts) and falls back to the full WalkDir on first build, git failure, or a 10m backstop. Change set: `main.go`, `main_internal_test.go`, `pkg/changedset.go`, `pkg/linkindex.go`, `pkg/linkindex_test.go`, `pkg/pagewatch.go`, `pkg/pagewatch_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
 
