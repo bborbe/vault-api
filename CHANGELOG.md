@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.86.1
 
 - fix: **`POST /api/v1/tasks/{id}/approve` advances an already-approved task at `phase: todo` (or no phase) to `planning` instead of refusing `409 already_approved`.** Mirrors vault-cli's `advanceApprovedTask`: the approval record (`approved_by`/`approved_at`, key presence) is left byte-identical and `reapproved_at` records the re-approval instant; a record-bearing task past todo or a terminal row is still refused with `409` and nothing written. Tests: `pkg/handler/write_test.go`. Task: 3c9d2b71-5e84-4f0a-8b6d-1a7e9f2c5d38
 
