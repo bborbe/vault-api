@@ -440,6 +440,12 @@ type TopicItem struct {
 	// ManagerLauncher is the topic's `manager_launcher:`, on the same terms as
 	// GoalItem.ManagerLauncher.
 	ManagerLauncher string `json:"manager_launcher,omitempty"`
+	// PageType is the page's `page_type:` — "topic" on a topic page — carried
+	// verbatim, empty when the page declares none. Served so a consumer telling a
+	// real topic page from a stray file in `23 Topics/` reads it off the typed
+	// projection instead of parsing the page frontmatter (manager-predispatch's
+	// subject resolution gates a topic on `page_type == "topic"`).
+	PageType string `json:"page_type,omitempty"`
 }
 
 // ExcludedPage is one page the index dropped from a list set, with the reason it
