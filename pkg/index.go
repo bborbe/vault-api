@@ -1678,6 +1678,7 @@ func (i *Index) degradedTaskItemFromContent(
 		Phase:          phase,
 		PhaseRaw:       phaseRaw,
 		Goals:          []string{},
+		Topics:         []string{},
 		Vault:          i.cfg.VaultName,
 		UpdatedAt:      updatedAt,
 		OpenQuestions:  []domain.OpenQuestion{},
