@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`GoalItem` and `TopicItem` carry `approved_at`, and `TopicItem` carries `flag_set_at`.** Projected from the same parsed page as the other row fields, so claude-supervisor's `flag-provenance --kind goal|topic --file` reads the approval record and instant off the typed row instead of losing them to the missing projection. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 467ac6ef-c1b5-4ebf-9959-eed5e616c9ef
+
 ## v0.90.0
 
 - feat: **`TaskItem`, `GoalItem` and `TopicItem` carry `blocked_by_raw` and `priority_set`.** `blocked_by_raw` is the text of a legacy SCALAR `blocked_by` (the shape `BlockedBy` projects as an empty list, so a consumer can still extract its `[[...]]` targets instead of reading every scalar row as an unparsed blocker); `priority_set` reports whether the page carries a `priority` key so an explicit `priority: 0` stays distinct from an absent key. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 467ac6ef-c1b5-4ebf-9959-eed5e616c9ef

@@ -670,6 +670,47 @@ var _ = Describe("Index", func() {
 		Expect(byTitle["Topic No Phase"].PhaseSet).To(BeFalse())
 	})
 
+	It("serves approved_at on goal and topic rows and flag_set_at on topic rows", func() {
+		writeFile(goalsDir, "Approved Goal",
+			"---\npage_type: goal\nstatus: next\nflag: true\nflag_set_by: operator\n"+
+				"flag_set_at: \"2026-11-24T18:00:00+01:00\"\napproved_at: \"2026-11-24T19:00:00+01:00\"\n---\n\nBody\n")
+		topicsDir := filepath.Join(vaultPath, "23 Topics")
+		Expect(os.MkdirAll(topicsDir, 0o700)).To(Succeed())
+		writeFile(topicsDir, "Approved Topic",
+			"---\npage_type: topic\nstatus: in_progress\nflag: true\nflag_set_by: operator\n"+
+				"flag_set_at: \"2026-11-24T18:00:00+01:00\"\napproved_at: \"2026-11-24T19:00:00+01:00\"\n---\n\nBody\n")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		goal, found, _ := index.GetGoal("Approved Goal")
+		Expect(found).To(BeTrue())
+		Expect(goal.ApprovedAt).To(Equal("2026-11-24T19:00:00+01:00"))
+		Expect(goal.FlagSetAt).NotTo(BeNil())
+
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		topicStore := vaultapi.NewCountingPageStorage(storage.NewPageStorage(storageConfig), metrics)
+		topicIndex := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, metrics)
+		Expect(topicIndex.Build(ctx, topicStore)).To(Succeed())
+		topics, _, _ := topicIndex.QueryTopics()
+		var topic *vaultapi.TopicItem
+		for i := range topics {
+			if topics[i].Title == "Approved Topic" {
+				topic = &topics[i]
+			}
+		}
+		Expect(topic).NotTo(BeNil())
+		Expect(topic.ApprovedAt).To(Equal("2026-11-24T19:00:00+01:00"))
+		Expect(topic.FlagSetAt).NotTo(BeNil())
+	})
+
 	It("reports blocked_by_scalar for a scalar blocked_by and leaves a list empty", func() {
 		writeFile(tasksDir, "Scalar", taskFrontmatter("status: next", "blocked_by: '[[X]]'"))
 		writeFile(tasksDir, "List", taskFrontmatter("status: next", "blocked_by:\n    - '[[X]]'"))

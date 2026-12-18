@@ -402,6 +402,11 @@ type GoalItem struct {
 	// value here — it means the page carries no provenance, which a consumer may
 	// treat as a refusal — so it is not omitted.
 	FlagSetBy string `json:"flag_set_by"`
+	// ApprovedAt is the page's `approved_at` approval record, carried verbatim and
+	// omitted when absent — on the same terms as TaskItem.ApprovedAt. Served so a
+	// goal's flag-provenance verdict reads approved_at off the projection instead
+	// of the page.
+	ApprovedAt string `json:"approved_at,omitempty"`
 	// Jira is the page's own `jira:` value, carried verbatim and null when
 	// absent, on the same terms as TaskItem.Jira. Without it a goal's ticket is
 	// reachable only by reading the page, so a consumer rendering the goal's
@@ -484,6 +489,13 @@ type TopicItem struct {
 	// terms as TaskItem.BlockedByRaw.
 	BlockedByRaw string `json:"blocked_by_raw,omitempty"`
 	FlagSetBy    string `json:"flag_set_by"`
+	// ApprovedAt is the page's `approved_at` approval record, on the same terms as
+	// GoalItem.ApprovedAt.
+	ApprovedAt string `json:"approved_at,omitempty"`
+	// FlagSetAt is the page's `flag_set_at`, nil when absent or unparseable, on
+	// the same terms as GoalItem.FlagSetAt. Without it a topic's flag-provenance
+	// verdict lost its approval instant.
+	FlagSetAt *time.Time `json:"flag_set_at,omitempty"`
 	// Jira is the topic's own `jira:` value, on the same terms as GoalItem.Jira.
 	// No topic page declares one today, so it reads null everywhere — the key is
 	// served anyway, because a consumer's card slot is already wired to it and
