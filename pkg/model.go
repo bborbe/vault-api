@@ -110,6 +110,11 @@ type TaskItem struct {
 	// the list itself, not a precomputed boolean, because it also names the
 	// blockers on the card.
 	BlockedBy []string `json:"blocked_by"`
+	// BlockedByScalar reports that the page's `blocked_by` value is a non-empty
+	// SCALAR (the legacy malformed shape, e.g. `blocked_by: '[[X]]'`), which
+	// BlockedBy projects as an empty list. A consumer that treats a declared
+	// blocker as blocking needs the presence this flag carries.
+	BlockedByScalar bool `json:"blocked_by_scalar"`
 	// Priority is the frontmatter priority as an integer, 0 when absent. It is
 	// always emitted so a caller ordering the board never has to infer "missing"
 	// from an absent key.
@@ -362,6 +367,9 @@ type GoalItem struct {
 	// today from one completed months ago.
 	Completed string   `json:"completed,omitempty"`
 	BlockedBy []string `json:"blocked_by,omitempty"`
+	// BlockedByScalar reports a non-empty scalar `blocked_by` on the same terms
+	// as TaskItem.BlockedByScalar.
+	BlockedByScalar bool `json:"blocked_by_scalar,omitempty"`
 	// FlagSetBy is the page's `flag_set_by`, empty when absent. Empty is a real
 	// value here — it means the page carries no provenance, which a consumer may
 	// treat as a refusal — so it is not omitted.
@@ -438,7 +446,10 @@ type TopicItem struct {
 	// GoalItem.Completed.
 	Completed string   `json:"completed,omitempty"`
 	BlockedBy []string `json:"blocked_by,omitempty"`
-	FlagSetBy string   `json:"flag_set_by"`
+	// BlockedByScalar reports a non-empty scalar `blocked_by` on the same terms
+	// as TaskItem.BlockedByScalar.
+	BlockedByScalar bool   `json:"blocked_by_scalar,omitempty"`
+	FlagSetBy       string `json:"flag_set_by"`
 	// Jira is the topic's own `jira:` value, on the same terms as GoalItem.Jira.
 	// No topic page declares one today, so it reads null everywhere — the key is
 	// served anyway, because a consumer's card slot is already wired to it and

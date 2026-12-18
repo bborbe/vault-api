@@ -1478,6 +1478,7 @@ func (i *Index) taskItem(
 		// The board's fields. Every one is projected from frontmatter the page
 		// already parsed, so carrying them costs no additional read.
 		BlockedBy:       nonNilStrings(task.BlockedBy()),
+		BlockedByScalar: domain.BlockedByIsScalar(task.Get("blocked_by")),
 		Priority:        int(task.Priority()),
 		DueDate:         dateString(task.DueDate()),
 		PlannedDate:     dateString(task.PlannedDate()),
@@ -1665,7 +1666,8 @@ func (i *Index) degradedTaskItemFromContent(
 	}
 	phase := ""
 	phaseRaw := ""
-	if rawPhase := fields["phase"]; rawPhase != "" {
+	rawPhase, phasePresent := fields["phase"]
+	if rawPhase != "" {
 		if normalized, valid := domain.NormalizeTaskPhase(rawPhase); valid {
 			phase = string(normalized)
 		} else {
@@ -1679,7 +1681,7 @@ func (i *Index) degradedTaskItemFromContent(
 		Status:         string(status),
 		Phase:          phase,
 		PhaseRaw:       phaseRaw,
-		PhaseSet:       fields["phase"] != "",
+		PhaseSet:       phasePresent,
 		Goals:          []string{},
 		Topics:         []string{},
 		Vault:          i.cfg.VaultName,
@@ -1863,18 +1865,19 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		// Presence, not value: `page.Get` returns nil for an absent key, so an
 		// explicit `running: false` and a page with no `running` key stay
 		// distinguishable. GetBool collapses both to false.
-		RunningSet: page.Get("running") != nil,
-		SessionID:  page.ClaudeSessionID(),
-		Role:       page.GetString("role"),
-		Mode:       page.GetString("mode"),
-		DeferDate:  page.GetString("defer_date"),
-		Completed:  page.GetString("completed"),
-		BlockedBy:  page.BlockedBy(),
-		FlagSetBy:  page.GetString("flag_set_by"),
-		Jira:       optionalString(page.GetString("jira")),
-		Stopped:    page.GetBool("stopped"),
-		StopDate:   page.GetTime("stop_date"),
-		FlagSetAt:  page.GetTime("flag_set_at"),
+		RunningSet:      page.Get("running") != nil,
+		SessionID:       page.ClaudeSessionID(),
+		Role:            page.GetString("role"),
+		Mode:            page.GetString("mode"),
+		DeferDate:       page.GetString("defer_date"),
+		Completed:       page.GetString("completed"),
+		BlockedBy:       page.BlockedBy(),
+		BlockedByScalar: domain.BlockedByIsScalar(page.Get("blocked_by")),
+		FlagSetBy:       page.GetString("flag_set_by"),
+		Jira:            optionalString(page.GetString("jira")),
+		Stopped:         page.GetBool("stopped"),
+		StopDate:        page.GetTime("stop_date"),
+		FlagSetAt:       page.GetTime("flag_set_at"),
 		// The quiet-check exemption reason and the recorded attention card id,
 		// projected from the same parsed page so managerquiet and the close path's
 		// uncarded gate read them typed instead of from a frontmatter map.
@@ -1921,16 +1924,17 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		Flag:            page.Flag(),
 		// RunningSet is presence, not value — see goalItem for why GetBool cannot
 		// answer it.
-		Running:    page.GetBool("running"),
-		RunningSet: page.Get("running") != nil,
-		SessionID:  page.ClaudeSessionID(),
-		Role:       page.GetString("role"),
-		Mode:       page.GetString("mode"),
-		DeferDate:  page.GetString("defer_date"),
-		Completed:  page.GetString("completed"),
-		BlockedBy:  page.BlockedBy(),
-		FlagSetBy:  page.GetString("flag_set_by"),
-		Jira:       optionalString(page.GetString("jira")),
+		Running:         page.GetBool("running"),
+		RunningSet:      page.Get("running") != nil,
+		SessionID:       page.ClaudeSessionID(),
+		Role:            page.GetString("role"),
+		Mode:            page.GetString("mode"),
+		DeferDate:       page.GetString("defer_date"),
+		Completed:       page.GetString("completed"),
+		BlockedBy:       page.BlockedBy(),
+		BlockedByScalar: domain.BlockedByIsScalar(page.Get("blocked_by")),
+		FlagSetBy:       page.GetString("flag_set_by"),
+		Jira:            optionalString(page.GetString("jira")),
 		// Same fields GoalItem carries, for the same reason.
 		QuietCheckExempt: page.GetString("quiet_check_exempt"),
 		CardID:           page.GetString("card_id"),

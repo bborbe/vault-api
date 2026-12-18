@@ -608,6 +608,78 @@ var _ = Describe("Index", func() {
 		Expect(invalid).To(Equal("unknown status bogus"))
 	})
 
+	It("reports phase_set on the degraded path by key presence, and on goal and topic rows", func() {
+		// A degraded page (unparseable YAML) with an explicitly blank phase still
+		// carries the key: phase_set must be true, not inferred from the value.
+		writeFile(tasksDir, "DegradedBlank", "---\nstatus: next\nphase: \"\"\nfoo: [\n---\n\nBody\n")
+		writeFile(tasksDir, "DegradedNoPhase", "---\nstatus: next\nfoo: [\n---\n\nBody\n")
+		writeFile(goalsDir, "Goal With Phase", "---\npage_type: goal\nstatus: next\nphase: planning\n---\n\nBody\n")
+		writeFile(goalsDir, "Goal No Phase", "---\npage_type: goal\nstatus: next\n---\n\nBody\n")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		degradedBlank, found, _ := index.GetTask("DegradedBlank")
+		Expect(found).To(BeTrue())
+		Expect(degradedBlank.Degraded).To(BeTrue())
+		Expect(degradedBlank.Phase).To(BeEmpty())
+		Expect(degradedBlank.PhaseSet).To(BeTrue())
+
+		degradedNoPhase, found, _ := index.GetTask("DegradedNoPhase")
+		Expect(found).To(BeTrue())
+		Expect(degradedNoPhase.PhaseSet).To(BeFalse())
+
+		goalWith, found, _ := index.GetGoal("Goal With Phase")
+		Expect(found).To(BeTrue())
+		Expect(goalWith.Phase).To(Equal("planning"))
+		Expect(goalWith.PhaseSet).To(BeTrue())
+		goalWithout, found, _ := index.GetGoal("Goal No Phase")
+		Expect(found).To(BeTrue())
+		Expect(goalWithout.PhaseSet).To(BeFalse())
+
+		topicsDir := filepath.Join(vaultPath, "23 Topics")
+		Expect(os.MkdirAll(topicsDir, 0o700)).To(Succeed())
+		writeFile(topicsDir, "Topic With Phase", "---\npage_type: topic\nstatus: next\nphase: execution\n---\n\nBody\n")
+		writeFile(topicsDir, "Topic No Phase", "---\npage_type: topic\nstatus: next\n---\n\nBody\n")
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		topicStore := vaultapi.NewCountingPageStorage(
+			storage.NewPageStorage(storageConfig),
+			metrics,
+		)
+		topicIndex := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, metrics)
+		Expect(topicIndex.Build(ctx, topicStore)).To(Succeed())
+		topics, _, _ := topicIndex.QueryTopics()
+		byTitle := map[string]vaultapi.TopicItem{}
+		for _, topic := range topics {
+			byTitle[topic.Title] = topic
+		}
+		Expect(byTitle["Topic With Phase"].PhaseSet).To(BeTrue())
+		Expect(byTitle["Topic No Phase"].PhaseSet).To(BeFalse())
+	})
+
+	It("reports blocked_by_scalar for a scalar blocked_by and leaves a list empty", func() {
+		writeFile(tasksDir, "Scalar", taskFrontmatter("status: next", "blocked_by: '[[X]]'"))
+		writeFile(tasksDir, "List", taskFrontmatter("status: next", "blocked_by:\n    - '[[X]]'"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		scalar, found, _ := index.GetTask("Scalar")
+		Expect(found).To(BeTrue())
+		Expect(scalar.BlockedBy).To(BeEmpty())
+		Expect(scalar.BlockedByScalar).To(BeTrue())
+
+		list, found, _ := index.GetTask("List")
+		Expect(found).To(BeTrue())
+		Expect(list.BlockedBy).To(Equal([]string{"[[X]]"}))
+		Expect(list.BlockedByScalar).To(BeFalse())
+	})
+
 	It("counts one direct page read", func() {
 		writeFile(tasksDir, "Alpha", taskFrontmatter("status: next"))
 		_, err := store.ReadPage(ctx, vaultPath, "25 Tasks", "Alpha")
