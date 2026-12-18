@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.88.0
 
 - feat: **`TopicItem` carries `page_type`.** Projected from the same parsed page as the other row fields, so claude-supervisor's manager-predispatch subject resolution reads the topic's `page_type:` off the typed projection instead of parsing the page frontmatter. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 0cef19c7-5ad7-4bce-9c8f-13dad5e0b003
 
