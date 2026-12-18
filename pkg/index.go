@@ -1483,7 +1483,9 @@ func (i *Index) taskItem(
 		// already parsed, so carrying them costs no additional read.
 		BlockedBy:       nonNilStrings(task.BlockedBy()),
 		BlockedByScalar: domain.BlockedByIsScalar(task.Get("blocked_by")),
+		BlockedByRaw:    blockedByRaw(task.Get("blocked_by")),
 		Priority:        int(task.Priority()),
+		PrioritySet:     task.Get("priority") != nil,
 		DueDate:         dateString(task.DueDate()),
 		PlannedDate:     dateString(task.PlannedDate()),
 		ClaudeSessionID: optionalString(task.ClaudeSessionID()),
@@ -1904,6 +1906,8 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		Completed:       page.GetString("completed"),
 		BlockedBy:       page.BlockedBy(),
 		BlockedByScalar: domain.BlockedByIsScalar(page.Get("blocked_by")),
+		BlockedByRaw:    blockedByRaw(page.Get("blocked_by")),
+		PrioritySet:     page.Get("priority") != nil,
 		FlagSetBy:       page.GetString("flag_set_by"),
 		Jira:            optionalString(page.GetString("jira")),
 		Stopped:         page.GetBool("stopped"),
@@ -1964,6 +1968,8 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		Completed:       page.GetString("completed"),
 		BlockedBy:       page.BlockedBy(),
 		BlockedByScalar: domain.BlockedByIsScalar(page.Get("blocked_by")),
+		BlockedByRaw:    blockedByRaw(page.Get("blocked_by")),
+		PrioritySet:     page.Get("priority") != nil,
 		FlagSetBy:       page.GetString("flag_set_by"),
 		Jira:            optionalString(page.GetString("jira")),
 		// Same fields GoalItem carries, for the same reason.
@@ -2385,6 +2391,19 @@ func renderDeferInstant(t time.Time) string {
 		return t.Format("2006-01-02")
 	}
 	return t.Format(time.RFC3339)
+}
+
+// blockedByRaw returns the text of a legacy SCALAR `blocked_by` (the shape
+// BlockedBy projects as an empty list), and "" for a list or absent value. A
+// consumer that extracts `[[...]]` targets from the scalar reads it from here.
+func blockedByRaw(raw any) string {
+	if !domain.BlockedByIsScalar(raw) {
+		return ""
+	}
+	if value, ok := raw.(string); ok {
+		return value
+	}
+	return fmt.Sprintf("%v", raw)
 }
 
 // deferDateInvalid reports a non-empty `defer_date` the index could not parse.
