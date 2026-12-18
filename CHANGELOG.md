@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- perf: **attached-vault change detection checks HEAD cheaply and uses a tree-to-tree diff instead of running the worktree diff on every scan.** The attached refresh now compares `ResolveHead` (a direct `.git/HEAD` read, no git child) against the commit its page state reflects and runs `ChangedSetBetween` (`git diff --name-only --no-renames -z <old>..<new> -- <dirs>`) only when HEAD moved; the expensive worktree diff and untracked scan (`ChangedSet`) runs on its own 60s cadence and on the first scan, and a successful full-walk backstop supersedes it. `TreeIdle`'s `git status --porcelain --ignored` is no longer called on each scan. Committed changes remain visible within the 10s scan cadence, uncommitted/untracked edits within the 60s worktree-diff cadence; deletions, renames, git-error full-walk fallback, the 60s full-walk backstop and 10m link-index backstop are unchanged. Change set: `main.go`, `main_internal_test.go`, `pkg/changedset.go`, `pkg/changedset_test.go`, `pkg/pagewatch.go`, `pkg/pagewatch_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
+
 ## v0.89.1
 
 - perf: **attached-vault page scans and link-index refreshes are git-diff-driven instead of full-tree walks.** `attachedTick` now calls `ScanPageStateChanged` to stat only the pages git reports changed since the indexed head, falling back to `ScanPageState` when there is no state/head, git fails, or a 60s backstop is due; `LinkIndex.Refresh` applies git's whole-vault changed set (with a seen set for reverted/deleted ghosts) and falls back to the full WalkDir on first build, git failure, or a 10m backstop. Change set: `main.go`, `main_internal_test.go`, `pkg/changedset.go`, `pkg/linkindex.go`, `pkg/linkindex_test.go`, `pkg/pagewatch.go`, `pkg/pagewatch_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7

@@ -131,6 +131,37 @@ func ScanPageStateChanged(
 	if err != nil {
 		return nil, err
 	}
+	return applyPageStates(ctx, cfg, prev, pages)
+}
+
+// ScanPageStateChangedBetween returns a copy of prev updated for the pages that
+// differ between two commits, stat-ing only those pages in the working tree.
+// Unlike ScanPageStateChanged it never reads the working tree through git, so
+// it is the cheap per-tick path when HEAD moved; uncommitted and untracked
+// changes are picked up by ScanPageStateChanged on its slower cadence.
+func ScanPageStateChangedBetween(
+	ctx context.Context,
+	cfg Config,
+	fromHead string,
+	toHead string,
+	prev PageState,
+) (PageState, error) {
+	pages, err := ChangedSetBetween(ctx, cfg.VaultPath, fromHead, toHead, pageDirs(cfg))
+	if err != nil {
+		return nil, err
+	}
+	return applyPageStates(ctx, cfg, prev, pages)
+}
+
+// applyPageStates returns a copy of prev with the state of each changed page
+// refreshed from disk: a page that exists gets its current size and
+// modification time, a page that is gone or became a directory is removed.
+func applyPageStates(
+	ctx context.Context,
+	cfg Config,
+	prev PageState,
+	pages []changedPage,
+) (PageState, error) {
 	next := make(PageState, len(prev)+len(pages))
 	for path, state := range prev {
 		next[path] = state

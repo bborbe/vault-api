@@ -52,6 +52,14 @@ const attachedFullRebuildInterval = 10 * time.Minute
 // moves HEAD every ~12s and sessions keep the working tree dirty.
 const attachedPageStateBackstopInterval = 60 * time.Second
 
+// attachedWorktreeDiffInterval bounds how often an attached vault runs the
+// worktree diff and untracked scan (ChangedSet). That pair stats the whole
+// working tree through git and measured 0.3–0.6 s CPU per call on the large
+// attached vaults when run on every 10 s scan; committed changes are picked up
+// by the cheap tree-to-tree diff on each HEAD move instead, so this cadence is
+// only the freshness bound for uncommitted and untracked edits.
+const attachedWorktreeDiffInterval = 60 * time.Second
+
 // attachedWarmConcurrency bounds how many attached vaults load their snapshot
 // and catch up at the same time after the boot gate opens. Loading every
 // snapshot at once on a 12-vault instance spikes CPU and memory; the primary
@@ -403,6 +411,17 @@ func linkRefreshCadence(configured, refresh time.Duration) time.Duration {
 	return time.Second
 }
 
+// attachedScanCursor is the loop-local change-detection state of one attached
+// vault: when each backstop and the worktree diff last ran, and the commit whose
+// tree changes are already folded into the page state (the base for the next
+// tree-to-tree diff).
+type attachedScanCursor struct {
+	lastFull         time.Time
+	lastWalk         time.Time
+	lastWorktreeDiff time.Time
+	lastHead         string
+}
+
 // attachedRefresh keeps one attached vault's index current, and publishes a row
 // change for every page it re-reads so the board's change stream carries the
 // attached vault too.
@@ -440,14 +459,13 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 		// Seeded from the startup build, which already logged a failure itself.
 		unavailable := !extra.index.Built()
 		state := extra.state
-		lastFull := time.Now()
 		lastScan := time.Now()
-		lastWalk := time.Now()
-		// The walk is skipped outright when the vault cannot have changed: the
-		// index already sits at HEAD and the working tree is clean under the page
-		// dirs. On a multi-vault instance that is most vaults most of the time —
-		// 8 of 12 on a 2026-12-12 sample, the largest among them at 35k pages —
-		// so this is where the attached fan-out's cost actually goes.
+		cursor := attachedScanCursor{lastFull: time.Now(), lastWalk: time.Now()}
+		// A tick is skipped outright when HEAD has not moved since the page state
+		// was last brought current and neither the worktree-diff cadence nor a
+		// backstop is due: the cheap per-tick check is ResolveHead (a read of
+		// .git/HEAD), not a git subprocess. When HEAD has moved, a tree-to-tree
+		// diff picks up committed changes without touching the working tree.
 		for {
 			select {
 			case <-ctx.Done():
@@ -464,50 +482,46 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 					continue
 				}
 				head := vaultapi.ResolveHead(extra.cfg.VaultPath)
-				if a.skipIdleTick(ctx, extra, head, &unavailable, &lastFull) {
+				if a.skipIdleTick(extra, head, &cursor) {
 					lastScan = time.Now()
 					continue
 				}
 				lastScan = time.Now()
-				state = a.attachedTick(ctx, extra, state, &unavailable, &lastFull, &lastWalk)
+				state = a.attachedTick(ctx, extra, state, &unavailable, &cursor)
 			}
 		}
 	}
 }
 
-// skipIdleTick reports whether this tick can skip the page walk, and performs the
-// tick's non-walk duties when it can.
+// skipIdleTick reports whether this tick can skip the scan, and records the
+// tick's liveness verification when it can.
 //
 // A quiet vault still has to prove it is alive: without the verification its
 // freshness signal ages past StaleAfter and /readiness flips to 503 on a vault
-// that is simply idle. A vault whose startup build never published must still
-// retry, or it stays unavailable forever. Skipping the walk must never skip
-// either, which is why this is one function rather than a bare condition.
+// that is simply idle. A vault whose startup build never published, a page that
+// failed to apply, or a backstop that is due must still reach attachedTick.
+// Skipping costs no git child: ResolveHead reads .git/HEAD directly, unlike the
+// git-status TreeIdle check this replaces.
 func (a *application) skipIdleTick(
-	ctx context.Context,
 	extra attachedVault,
 	head string,
-	unavailable *bool,
-	lastFull *time.Time,
+	cursor *attachedScanCursor,
 ) bool {
-	// The comparison is against the head the INDEX reached, not a value this loop
-	// remembered. A tick that moved HEAD but whose scan failed leaves the indexed
-	// head behind, so the next tick still walks — where a loop-local "last head"
-	// would have advanced past the failure and masked it until the backstop.
-	if head == "" || head != extra.index.IndexedHead() || !vaultapi.TreeIdle(ctx, extra.cfg) {
+	if head == "" || head != cursor.lastHead {
 		return false
 	}
-	// The walk is not the only thing a tick owes. A page whose changed-set apply
-	// failed, or that only became readable since, must still be re-read, and the
-	// full-rebuild backstop stays due on its own cadence — so neither an empty
-	// retry set nor a backstop that is not yet due may be skipped by this path.
-	if extra.index.PendingRefresh() || time.Since(*lastFull) >= attachedFullRebuildInterval {
+	if time.Since(cursor.lastWalk) >= attachedPageStateBackstopInterval {
+		return false
+	}
+	if cursor.lastWorktreeDiff.IsZero() ||
+		time.Since(cursor.lastWorktreeDiff) >= attachedWorktreeDiffInterval {
+		return false
+	}
+	if extra.index.PendingRefresh() || time.Since(cursor.lastFull) >= attachedFullRebuildInterval {
 		return false
 	}
 	if !extra.index.Built() {
-		a.rebuildAttached(ctx, extra, unavailable)
-		*lastFull = time.Now()
-		return true
+		return false
 	}
 	extra.index.Verify()
 	return true
@@ -515,35 +529,121 @@ func (a *application) skipIdleTick(
 
 // scanAttachedPages returns the page state for one tick. When a previous state
 // exists and the full-walk backstop is not due, it updates only the pages git
-// reports changed since the index's base commit, stat-ing just those instead of
-// walking every page directory. It falls back to the full ScanPageState walk when
-// there is no previous state, the backstop is due, or the changed set cannot be
-// computed (non-git vault, no indexed head, git error). It reports whether the
-// full walk ran.
+// reports changed, stat-ing just those instead of walking every page directory:
+// the worktree diff (ChangedSet) when its cadence is due, otherwise the cheap
+// tree-to-tree diff between the state's last head and the current HEAD when
+// HEAD moved. A tick with neither due returns the state unchanged. It falls
+// back to the full ScanPageState walk when there is no previous state, the
+// backstop is due, or the diff cannot be computed (non-git vault, no indexed
+// head, git error). It reports whether the full walk ran.
 func (a *application) scanAttachedPages(
 	ctx context.Context,
 	extra attachedVault,
 	state vaultapi.PageState,
-	lastWalk time.Time,
+	cursor *attachedScanCursor,
 ) (vaultapi.PageState, bool, error) {
-	if state != nil && time.Since(lastWalk) < attachedPageStateBackstopInterval {
-		if head := extra.index.IndexedHead(); head != "" {
-			next, err := vaultapi.ScanPageStateChanged(ctx, extra.cfg, head, state)
-			if err == nil {
-				return next, false, nil
-			}
-			glog.V(2).Infof(
-				"attached watch: changed-set scan of %q failed, walking: %v",
-				extra.cfg.VaultName,
-				err,
-			)
+	head := vaultapi.ResolveHead(extra.cfg.VaultPath)
+	if state != nil && time.Since(cursor.lastWalk) < attachedPageStateBackstopInterval {
+		if next, handled := scanIncremental(ctx, extra, state, head, cursor); handled {
+			return next, false, nil
 		}
 	}
 	next, err := vaultapi.ScanPageState(extra.cfg)
 	if err != nil {
 		return nil, false, err
 	}
+	if head != "" {
+		cursor.lastHead = head
+	}
+	// The full walk already read every page, so it supersedes a due worktree
+	// diff; the next one is owed a full cadence from here.
+	cursor.lastWorktreeDiff = time.Now()
 	return next, true, nil
+}
+
+// scanIncremental handles a tick from the cheap changed-set paths and reports
+// whether it did. It reports false when the full walk must run instead: a due
+// worktree diff whose git command failed or has no base, a moved HEAD whose
+// tree diff failed, or a vault with no resolvable HEAD. When neither diff is
+// due and HEAD is unchanged it returns state itself with handled true.
+func scanIncremental(
+	ctx context.Context,
+	extra attachedVault,
+	state vaultapi.PageState,
+	head string,
+	cursor *attachedScanCursor,
+) (vaultapi.PageState, bool) {
+	worktreeDue := cursor.lastWorktreeDiff.IsZero() ||
+		time.Since(cursor.lastWorktreeDiff) >= attachedWorktreeDiffInterval
+	if worktreeDue {
+		return scanWorktreeDiff(ctx, extra, state, head, cursor)
+	}
+	if head == "" || cursor.lastHead == "" {
+		return nil, false
+	}
+	if head == cursor.lastHead {
+		return state, true
+	}
+	return scanTreeDiff(ctx, extra, state, head, cursor)
+}
+
+// scanWorktreeDiff runs the worktree diff and untracked scan (ChangedSet) and
+// updates the state for its pages. It reports false when the full walk must
+// run instead.
+func scanWorktreeDiff(
+	ctx context.Context,
+	extra attachedVault,
+	state vaultapi.PageState,
+	head string,
+	cursor *attachedScanCursor,
+) (vaultapi.PageState, bool) {
+	base := extra.index.IndexedHead()
+	if base == "" {
+		return nil, false
+	}
+	next, err := vaultapi.ScanPageStateChanged(ctx, extra.cfg, base, state)
+	if err != nil {
+		glog.V(2).Infof(
+			"attached watch: changed-set scan of %q failed, walking: %v",
+			extra.cfg.VaultName,
+			err,
+		)
+		return nil, false
+	}
+	cursor.lastWorktreeDiff = time.Now()
+	if head != "" {
+		cursor.lastHead = head
+	}
+	return next, true
+}
+
+// scanTreeDiff runs the tree-to-tree diff between the state's last head and
+// head and updates the state for its pages. It reports false when the full
+// walk must run instead.
+func scanTreeDiff(
+	ctx context.Context,
+	extra attachedVault,
+	state vaultapi.PageState,
+	head string,
+	cursor *attachedScanCursor,
+) (vaultapi.PageState, bool) {
+	next, err := vaultapi.ScanPageStateChangedBetween(
+		ctx,
+		extra.cfg,
+		cursor.lastHead,
+		head,
+		state,
+	)
+	if err != nil {
+		glog.V(2).Infof(
+			"attached watch: tree diff of %q failed, walking: %v",
+			extra.cfg.VaultName,
+			err,
+		)
+		return nil, false
+	}
+	cursor.lastHead = head
+	return next, true
 }
 
 // attachedTick applies one poll's page diff to the attached index and returns
@@ -554,10 +654,9 @@ func (a *application) attachedTick(
 	extra attachedVault,
 	state vaultapi.PageState,
 	unavailable *bool,
-	lastFull *time.Time,
-	lastWalk *time.Time,
+	cursor *attachedScanCursor,
 ) vaultapi.PageState {
-	next, walked, err := a.scanAttachedPages(ctx, extra, state, *lastWalk)
+	next, walked, err := a.scanAttachedPages(ctx, extra, state, cursor)
 	if err != nil {
 		// A permission denial is not a transient read failure: the tree stays
 		// unreachable for as long as the grant is missing, so the index will never
@@ -580,7 +679,7 @@ func (a *application) attachedTick(
 		return state
 	}
 	if walked {
-		*lastWalk = time.Now()
+		cursor.lastWalk = time.Now()
 	}
 	if extra.index.SetScanUnavailable(false) {
 		glog.V(1).Infof("vault=%s rows_source=available", extra.cfg.VaultName)
@@ -589,7 +688,7 @@ func (a *application) attachedTick(
 		// First successful scan after a failed startup scan: rebuild rather than
 		// diff against nothing and publish a row per page.
 		a.rebuildAttached(ctx, extra, unavailable)
-		*lastFull = time.Now()
+		cursor.lastFull = time.Now()
 		return next
 	}
 	if !extra.index.Built() {
@@ -598,7 +697,7 @@ func (a *application) attachedTick(
 		// succeeds, exactly as the HEAD-gated loop did, rather than serving a
 		// partial vault for up to the backstop interval.
 		a.rebuildAttached(ctx, extra, unavailable)
-		*lastFull = time.Now()
+		cursor.lastFull = time.Now()
 		return next
 	}
 	changes := vaultapi.DiffPageState(state, next)
@@ -608,7 +707,7 @@ func (a *application) attachedTick(
 			applied = false
 		}
 	}
-	if !applied || time.Since(*lastFull) >= attachedFullRebuildInterval {
+	if !applied || time.Since(cursor.lastFull) >= attachedFullRebuildInterval {
 		// The backstop refreshes the CHANGED SET since the commit the index
 		// corresponds to instead of rebuilding the whole vault: the diff already
 		// lists everything the stat scan could not see, so a page that became
@@ -617,7 +716,7 @@ func (a *application) attachedTick(
 			!stderrors.Is(err, vaultapi.ErrPartialRefresh) {
 			a.rebuildAttached(ctx, extra, unavailable)
 		}
-		*lastFull = time.Now()
+		cursor.lastFull = time.Now()
 		return next
 	}
 	extra.index.Verify()
