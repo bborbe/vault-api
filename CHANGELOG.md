@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.87.0
 
 - feat: **`TaskItem` carries `repo`.** Projected from the same parsed page as the other row fields, so claude-supervisor's worker keep-alive reads the task's `repo:` checkout path off the typed projection instead of parsing the page frontmatter. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 69fe6916-5314-49a6-b023-9c7fb065a5c3
 
