@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.85.0
 
 - feat: **`TaskItem` carries `approved_at`, `approved_by` and `card_id`; `GoalItem` and `TopicItem` carry `quiet_check_exempt` and `card_id`.** Projected from the same parsed page as the other row fields, so claude-supervisor's remaining frontmatter readers read them off the typed projection instead of the record endpoint's untyped frontmatter map: flagged-blockers' `ActionFor` reads the approval record, the close path's uncarded-gate check reads `card_id`, and managerquiet reads the exemption reason. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 69fe6916-5314-49a6-b023-9c7fb065a5c3
 
