@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.87.1
 
 - fix: **the index build no longer deadlocks waiting for `git archive` on a large vault.** The tar reader stops at the end-of-archive marker while git still writes the trailer padding; `cmd.Wait()` then blocked for a git stuck in `write()` on a full pipe, and the boot gate never opened (observed 2026-12-18 on the 37k-page openclaw vault: pod `0/1`, main in `cmd.Wait()`, git in `pipe_write`). `waitArchive` drains the remaining stream before waiting. Test: `pkg/snapshot_internal_test.go`. Task: 83a311eb-7455-4d7a-9d22-9d693441e9c9
 
