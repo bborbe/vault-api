@@ -715,6 +715,22 @@ var _ = Describe("Index", func() {
 		Expect(noDefer.DeferDateInvalid).To(BeFalse())
 	})
 
+	It("projects managed_by from both its scalar and its one-item list shape", func() {
+		writeFile(tasksDir, "ScalarManaged", taskFrontmatter("status: next", "managed_by: '[[Topic A]]'"))
+		writeFile(tasksDir, "ListManaged", taskFrontmatter("status: next", "managed_by:\n    - '[[Topic B]]'"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		scalar, found, _ := index.GetTask("ScalarManaged")
+		Expect(found).To(BeTrue())
+		Expect(scalar.ManagedBy).NotTo(BeNil())
+		Expect(*scalar.ManagedBy).To(Equal("[[Topic A]]"))
+
+		list, found, _ := index.GetTask("ListManaged")
+		Expect(found).To(BeTrue())
+		Expect(list.ManagedBy).NotTo(BeNil())
+		Expect(*list.ManagedBy).To(Equal("[[Topic B]]"))
+	})
+
 	It("counts one direct page read", func() {
 		writeFile(tasksDir, "Alpha", taskFrontmatter("status: next"))
 		_, err := store.ReadPage(ctx, vaultPath, "25 Tasks", "Alpha")

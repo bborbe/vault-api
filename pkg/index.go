@@ -1499,7 +1499,7 @@ func (i *Index) taskItem(
 		// endpoint's untyped frontmatter map. Projected from the same parsed page
 		// as everything above, so carrying them costs no additional read.
 		Cwd:             optionalString(task.GetString("cwd")),
-		ManagedBy:       optionalString(task.GetString("managed_by")),
+		ManagedBy:       managedByValue(task),
 		Launcher:        optionalString(task.GetString("launcher")),
 		GoalLoop:        task.GetBool("goal_loop"),
 		Target:          optionalString(task.GetString("target")),
@@ -2302,6 +2302,32 @@ func dueAt(item TaskItem, now time.Time) bool {
 
 // deferDate projects a task's defer_date to a *time.Time. An absent field is nil,
 // which the due filter reads as "not postponed" rather than "unknown".
+// managedByValue projects the page's `managed_by` to the single subject string
+// the row carries. The field is written both as a scalar (`managed_by: '[[X]]'`)
+// and as a one-item list (`managed_by:\n    - '[[X]]'`); GetString on the list
+// shape yields Go's `%v` formatting of the slice, so the first list entry is
+// taken instead.
+func managedByValue(task *domain.Task) *string {
+	switch typed := task.Get("managed_by").(type) {
+	case nil:
+		return nil
+	case string:
+		return optionalString(typed)
+	case []any:
+		if len(typed) == 0 {
+			return nil
+		}
+		return optionalString(fmt.Sprintf("%v", typed[0]))
+	case []string:
+		if len(typed) == 0 {
+			return nil
+		}
+		return optionalString(typed[0])
+	default:
+		return optionalString(fmt.Sprintf("%v", typed))
+	}
+}
+
 // rawDeferDate returns the page's `defer_date` as the string a defer-date
 // parser expects (see TaskItem.DeferDateRaw). Empty when the key is absent.
 func rawDeferDate(task *domain.Task) string {
