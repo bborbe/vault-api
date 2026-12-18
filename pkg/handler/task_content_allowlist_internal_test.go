@@ -47,6 +47,7 @@ import (
 //	                                        assignee, target_vault, current_job,
 //	                                        status, phase
 //	controller result writer:               run_id, metrics_runs
+//	controller increment-frontmatter:       trigger_count, trigger_count_job
 //
 // The guarantee is one-way: a key added to this list or to agentPipelineFields
 // without the other fails the build. A producer that starts writing a NEW key
@@ -77,6 +78,7 @@ var controllerEmittedFrontmatterKeys = []string{
 	"target_vault",
 	"task_type",
 	"trigger_count",
+	"trigger_count_job",
 	"trigger_scope",
 }
 

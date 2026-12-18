@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/IBM/sarama v1.61.1
-	github.com/bborbe/agent v0.152.1
+	github.com/bborbe/agent v0.154.0
 	github.com/bborbe/cqrs v0.6.16
 	github.com/bborbe/errors v1.7.1
 	github.com/bborbe/http v1.29.0
