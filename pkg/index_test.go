@@ -679,11 +679,29 @@ var _ = Describe("Index", func() {
 		Expect(found).To(BeTrue())
 		Expect(scalar.BlockedBy).To(BeEmpty())
 		Expect(scalar.BlockedByScalar).To(BeTrue())
+		Expect(scalar.BlockedByRaw).To(Equal("[[X]]"))
 
 		list, found, _ := index.GetTask("List")
 		Expect(found).To(BeTrue())
 		Expect(list.BlockedBy).To(Equal([]string{"[[X]]"}))
 		Expect(list.BlockedByScalar).To(BeFalse())
+		Expect(list.BlockedByRaw).To(Equal(""))
+	})
+
+	It("reports priority_set so an explicit priority: 0 stays distinct from an absent key", func() {
+		writeFile(tasksDir, "ZeroPriority", taskFrontmatter("status: next", "priority: 0"))
+		writeFile(tasksDir, "NoPriority", taskFrontmatter("status: next"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		zero, found, _ := index.GetTask("ZeroPriority")
+		Expect(found).To(BeTrue())
+		Expect(zero.Priority).To(Equal(0))
+		Expect(zero.PrioritySet).To(BeTrue())
+
+		absent, found, _ := index.GetTask("NoPriority")
+		Expect(found).To(BeTrue())
+		Expect(absent.Priority).To(Equal(0))
+		Expect(absent.PrioritySet).To(BeFalse())
 	})
 
 	It("serves defer_date_raw and defer_date_invalid for the defer-date grammar", func() {

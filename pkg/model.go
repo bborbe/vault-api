@@ -128,10 +128,19 @@ type TaskItem struct {
 	// BlockedBy projects as an empty list. A consumer that treats a declared
 	// blocker as blocking needs the presence this flag carries.
 	BlockedByScalar bool `json:"blocked_by_scalar"`
+	// BlockedByRaw is the scalar's text when BlockedByScalar is true, empty
+	// otherwise. A consumer that extracts the `[[...]]` targets from a legacy
+	// scalar (`blocked_by: '[[X]]'`) reads them from here — the list projection
+	// drops the scalar, so without it every scalar row reads as an unparsed
+	// blocker.
+	BlockedByRaw string `json:"blocked_by_raw,omitempty"`
 	// Priority is the frontmatter priority as an integer, 0 when absent. It is
 	// always emitted so a caller ordering the board never has to infer "missing"
 	// from an absent key.
 	Priority int `json:"priority"`
+	// PrioritySet reports whether the page carries a `priority` key at all, so an
+	// explicit `priority: 0` stays distinguishable from an absent key.
+	PrioritySet bool `json:"priority_set"`
 	// DueDate and PlannedDate are the frontmatter dates rendered by vault-cli's
 	// own rule: YYYY-MM-DD for a date-only value, RFC3339 for one carrying a time,
 	// nil when absent. The board's urgency tiers compare the date-only form
@@ -342,8 +351,11 @@ type GoalItem struct {
 	Assignee        string   `json:"assignee,omitempty"`
 	// Priority is the page's frontmatter priority as an integer, 0 when absent,
 	// always emitted like TaskItem.Priority so the board can order goal cards.
-	Priority int    `json:"priority"`
-	Vault    string `json:"vault"`
+	Priority int `json:"priority"`
+	// PrioritySet reports whether the page carries a `priority` key at all, on the
+	// same terms as TaskItem.PrioritySet.
+	PrioritySet bool   `json:"priority_set"`
+	Vault       string `json:"vault"`
 	// Flag is the page's frontmatter `flag:`, served so a consumer selecting the
 	// operator-flagged rows can filter server-side instead of re-reading the page.
 	// Without it a goal's flag was invisible to every API consumer, which is why
@@ -383,6 +395,9 @@ type GoalItem struct {
 	// BlockedByScalar reports a non-empty scalar `blocked_by` on the same terms
 	// as TaskItem.BlockedByScalar.
 	BlockedByScalar bool `json:"blocked_by_scalar,omitempty"`
+	// BlockedByRaw is the scalar's text when BlockedByScalar is true, on the same
+	// terms as TaskItem.BlockedByRaw.
+	BlockedByRaw string `json:"blocked_by_raw,omitempty"`
 	// FlagSetBy is the page's `flag_set_by`, empty when absent. Empty is a real
 	// value here — it means the page carries no provenance, which a consumer may
 	// treat as a refusal — so it is not omitted.
@@ -439,8 +454,11 @@ type TopicItem struct {
 	MetricsSessions []string `json:"metrics_sessions"`
 	Assignee        string   `json:"assignee,omitempty"`
 	// Priority is the topic's own `priority:` on the same terms as GoalItem.Priority.
-	Priority int    `json:"priority"`
-	Vault    string `json:"vault"`
+	Priority int `json:"priority"`
+	// PrioritySet is the topic's `priority:` presence, on the same terms as
+	// TaskItem.PrioritySet.
+	PrioritySet bool   `json:"priority_set"`
+	Vault       string `json:"vault"`
 	// Flag and SessionID carry the same two fields GoalItem documents, for the
 	// same reason: a topic can be flagged, and its manager's recorded session is
 	// what a consumer resolves a subject's liveness from. The enrichment fields
@@ -461,8 +479,11 @@ type TopicItem struct {
 	BlockedBy []string `json:"blocked_by,omitempty"`
 	// BlockedByScalar reports a non-empty scalar `blocked_by` on the same terms
 	// as TaskItem.BlockedByScalar.
-	BlockedByScalar bool   `json:"blocked_by_scalar,omitempty"`
-	FlagSetBy       string `json:"flag_set_by"`
+	BlockedByScalar bool `json:"blocked_by_scalar,omitempty"`
+	// BlockedByRaw is the scalar's text when BlockedByScalar is true, on the same
+	// terms as TaskItem.BlockedByRaw.
+	BlockedByRaw string `json:"blocked_by_raw,omitempty"`
+	FlagSetBy    string `json:"flag_set_by"`
 	// Jira is the topic's own `jira:` value, on the same terms as GoalItem.Jira.
 	// No topic page declares one today, so it reads null everywhere — the key is
 	// served anyway, because a consumer's card slot is already wired to it and
