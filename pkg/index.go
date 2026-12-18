@@ -6,9 +6,11 @@ package vaultapi
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1472,9 +1474,11 @@ func (i *Index) taskItem(
 		// Raw frontmatter, uncoerced: the gauge maps an empty value onto its
 		// sentinel (JobNone / PRStateUnknown), so the two readings stay distinct
 		// here and one mapping site owns the coercion.
-		CurrentJob: task.GetString("current_job"),
-		PRState:    task.GetString("pr_state"),
-		DeferDate:  deferDate(task),
+		CurrentJob:       task.GetString("current_job"),
+		PRState:          task.GetString("pr_state"),
+		DeferDate:        deferDate(task),
+		DeferDateRaw:     rawDeferDate(task),
+		DeferDateInvalid: deferDateInvalid(task),
 		// The board's fields. Every one is projected from frontmatter the page
 		// already parsed, so carrying them costs no additional read.
 		BlockedBy:       nonNilStrings(task.BlockedBy()),
@@ -2298,6 +2302,51 @@ func dueAt(item TaskItem, now time.Time) bool {
 
 // deferDate projects a task's defer_date to a *time.Time. An absent field is nil,
 // which the due filter reads as "not postponed" rather than "unknown".
+// rawDeferDate returns the page's `defer_date` as the string a defer-date
+// parser expects (see TaskItem.DeferDateRaw). Empty when the key is absent.
+func rawDeferDate(task *domain.Task) string {
+	if !slices.Contains(task.Keys(), "defer_date") {
+		return ""
+	}
+	switch typed := task.Get("defer_date").(type) {
+	case nil:
+		// YAML parses both an explicit `null` and a bare `defer_date:` to nil;
+		// the parsed map cannot tell them apart, so both read as "no defer".
+		return ""
+	case string:
+		return typed
+	case time.Time:
+		return renderDeferInstant(typed)
+	case libtime.DateOrDateTime:
+		return renderDeferInstant(typed.Time())
+	default:
+		return fmt.Sprintf("%v", typed)
+	}
+}
+
+// renderDeferInstant renders a parsed defer instant as date-only when it is a
+// midnight value and RFC3339 otherwise.
+func renderDeferInstant(t time.Time) string {
+	if t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0 {
+		return t.Format("2006-01-02")
+	}
+	return t.Format(time.RFC3339)
+}
+
+// deferDateInvalid reports a non-empty `defer_date` the index could not parse.
+func deferDateInvalid(task *domain.Task) bool {
+	if !slices.Contains(task.Keys(), "defer_date") {
+		return false
+	}
+	if task.Get("defer_date") == nil {
+		return false
+	}
+	if raw, ok := task.Get("defer_date").(string); ok && strings.TrimSpace(raw) == "" {
+		return false
+	}
+	return task.DeferDate() == nil
+}
+
 func deferDate(task *domain.Task) *time.Time {
 	d := task.DeferDate()
 	if d == nil {

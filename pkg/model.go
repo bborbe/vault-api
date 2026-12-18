@@ -88,6 +88,19 @@ type TaskItem struct {
 	// absent. It is served because the `due` filter reads it and a caller checking
 	// the boundary needs the value the filter saw.
 	DeferDate *time.Time `json:"defer_date,omitempty"`
+	// DeferDateRaw is the page's `defer_date` in the string form a defer-date
+	// parser expects: the written scalar verbatim when YAML left it a string, and
+	// a date-only (YYYY-MM-DD) or RFC3339 rendering of the parsed instant when
+	// YAML parsed it to a time. Empty when the key is absent or its value is a
+	// YAML null (a bare key and an explicit `null` both parse to nil and both read
+	// as "no defer"). A consumer with its own grammar (date-only means local
+	// midnight) reads this rather than the parsed instant.
+	DeferDateRaw string `json:"defer_date_raw,omitempty"`
+	// DeferDateInvalid reports that the page carries a non-empty `defer_date` this
+	// index could not parse — a value a consumer must treat as deferred rather
+	// than absent. DeferDate is nil in that case, so the two answers would
+	// otherwise collapse.
+	DeferDateInvalid bool `json:"defer_date_invalid,omitempty"`
 	// CompletedDate is the task's frontmatter completed_date, rendered the way
 	// vault-cli's own JSON renders a date: YYYY-MM-DD for a date-only value,
 	// RFC3339 for one carrying a time, nil when the field is absent or

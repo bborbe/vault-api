@@ -680,6 +680,41 @@ var _ = Describe("Index", func() {
 		Expect(list.BlockedByScalar).To(BeFalse())
 	})
 
+	It("serves defer_date_raw and defer_date_invalid for the defer-date grammar", func() {
+		writeFile(tasksDir, "InvalidDefer", taskFrontmatter("status: next", "defer_date: 'not-a-date'"))
+		writeFile(tasksDir, "NullDefer", taskFrontmatter("status: next", "defer_date: null"))
+		writeFile(tasksDir, "BareDefer", taskFrontmatter("status: next", "defer_date:"))
+		writeFile(tasksDir, "DateDefer", taskFrontmatter("status: next", "defer_date: 2026-12-01"))
+		writeFile(tasksDir, "NoDefer", taskFrontmatter("status: next"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		invalid, found, _ := index.GetTask("InvalidDefer")
+		Expect(found).To(BeTrue())
+		Expect(invalid.DeferDate).To(BeNil())
+		Expect(invalid.DeferDateRaw).To(Equal("not-a-date"))
+		Expect(invalid.DeferDateInvalid).To(BeTrue())
+
+		nullDefer, found, _ := index.GetTask("NullDefer")
+		Expect(found).To(BeTrue())
+		Expect(nullDefer.DeferDateRaw).To(Equal(""))
+		Expect(nullDefer.DeferDateInvalid).To(BeFalse())
+
+		bare, found, _ := index.GetTask("BareDefer")
+		Expect(found).To(BeTrue())
+		Expect(bare.DeferDateRaw).To(Equal(""))
+		Expect(bare.DeferDateInvalid).To(BeFalse())
+
+		dateDefer, found, _ := index.GetTask("DateDefer")
+		Expect(found).To(BeTrue())
+		Expect(dateDefer.DeferDateRaw).To(Equal("2026-12-01"))
+		Expect(dateDefer.DeferDateInvalid).To(BeFalse())
+
+		noDefer, found, _ := index.GetTask("NoDefer")
+		Expect(found).To(BeTrue())
+		Expect(noDefer.DeferDateRaw).To(Equal(""))
+		Expect(noDefer.DeferDateInvalid).To(BeFalse())
+	})
+
 	It("counts one direct page read", func() {
 		writeFile(tasksDir, "Alpha", taskFrontmatter("status: next"))
 		_, err := store.ReadPage(ctx, vaultPath, "25 Tasks", "Alpha")
