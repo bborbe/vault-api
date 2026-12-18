@@ -903,6 +903,84 @@ var _ = Describe("Index", func() {
 		Expect(topics[0].CardID).To(Equal("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
 	})
 
+	It("carries a task's topics, reapproved_at and manager_at_approval", func() {
+		writeFile(
+			tasksDir,
+			"Topics Approval Task",
+			"---\nstatus: next\nphase: planning\n"+
+				"topics:\n  - '[[Some Topic]]'\n  - '[[Other Topic]]'\n"+
+				"reapproved_at: \"2026-12-18T08:00:00+01:00\"\n"+
+				"manager_at_approval: some-goal--goal\n---\n\nBody\n",
+		)
+		writeFile(
+			tasksDir,
+			"Plain Task",
+			"---\nstatus: next\nphase: todo\n---\n\nBody\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		task, found, _ := index.GetTask("topics-approval-task")
+		Expect(found).To(BeTrue())
+		Expect(task.Topics).To(Equal([]string{"[[Some Topic]]", "[[Other Topic]]"}))
+		Expect(task.ReapprovedAt).To(Equal("2026-12-18T08:00:00+01:00"))
+		Expect(task.ManagerAtApproval).To(Equal("some-goal--goal"))
+
+		plain, found, _ := index.GetTask("plain-task")
+		Expect(found).To(BeTrue())
+		Expect(plain.Topics).NotTo(BeNil())
+		Expect(plain.Topics).To(BeEmpty())
+		Expect(plain.ReapprovedAt).To(BeEmpty())
+		Expect(plain.ManagerAtApproval).To(BeEmpty())
+	})
+
+	It("carries a goal's and a topic's manager_launcher", func() {
+		topicsDir := filepath.Join(vaultPath, "23 Topics")
+		Expect(os.MkdirAll(topicsDir, 0o700)).To(Succeed())
+		writeFile(
+			goalsDir,
+			"Launcher Goal",
+			"---\npage_type: goal\nstatus: in_progress\nmanager_launcher: manager-x\n---\n\nBody\n",
+		)
+		writeFile(
+			topicsDir,
+			"Launcher Topic",
+			"---\npage_type: topic\nstatus: in_progress\nmanager_launcher: manager-y\n---\n\nBody\n",
+		)
+		writeFile(
+			goalsDir,
+			"Plain Launcher Goal",
+			"---\npage_type: goal\nstatus: in_progress\n---\n\nBody\n",
+		)
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		topicStore := vaultapi.NewCountingPageStorage(
+			storage.NewPageStorage(storageConfig),
+			metrics,
+		)
+		topicIndex := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, metrics)
+		Expect(topicIndex.Build(ctx, topicStore)).To(Succeed())
+
+		goal, found, _ := topicIndex.GetGoal("Launcher Goal")
+		Expect(found).To(BeTrue())
+		Expect(goal.ManagerLauncher).To(Equal("manager-x"))
+
+		plain, found, _ := topicIndex.GetGoal("Plain Launcher Goal")
+		Expect(found).To(BeTrue())
+		Expect(plain.ManagerLauncher).To(BeEmpty())
+
+		topics, _, _ := topicIndex.QueryTopics()
+		Expect(topics).To(HaveLen(1))
+		Expect(topics[0].ManagerLauncher).To(Equal("manager-y"))
+	})
+
 	It("leaves a goal's stopped marker false when the page declares none", func() {
 		writeFile(
 			goalsDir,
