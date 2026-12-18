@@ -92,4 +92,19 @@ var _ = Describe("PageFingerprint", func() {
 		Expect(after.MaxModTime.Equal(before.MaxModTime)).To(BeTrue())
 		Expect(after).NotTo(Equal(before))
 	})
+
+	// An unset page directory must not fall back to the vault root:
+	// filepath.Join(path, "") is the root itself, so a root-level markdown file
+	// would otherwise be folded into the digest and move the fingerprint on
+	// edits the index does not read.
+	It("ignores an unset page directory instead of reading the vault root", func() {
+		base := time.Unix(1_700_000_000, 0)
+		write("T/a.md", base)
+		write("root.md", base)
+		cfg.GoalsDir = ""
+		cfg.TopicsDir = ""
+
+		fp := vaultapi.PageFingerprint(cfg)
+		Expect(fp.Count).To(Equal(1))
+	})
 })

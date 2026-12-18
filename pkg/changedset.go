@@ -58,12 +58,7 @@ func ChangedSet(
 	if indexedHead == "" {
 		return nil, ErrNoIndexedHead
 	}
-	scoped := make([]string, 0, len(dirs))
-	for _, dir := range dirs {
-		if dir != "" {
-			scoped = append(scoped, dir)
-		}
-	}
+	scoped := nonEmptyDirs(dirs)
 	if len(scoped) == 0 {
 		return nil, nil
 	}
@@ -84,6 +79,59 @@ func ChangedSet(
 		return nil, errors.Wrapf(ctx, err, "git ls-files --others")
 	}
 	return changedPages(scoped, changed, untracked), nil
+}
+
+// ChangedSetBetween returns the pages that differ between two commits under
+// dirs, reading only the two trees and never the working tree. It is the cheap
+// path for a vault whose HEAD moved: one tree-to-tree diff instead of the
+// worktree diff and untracked scan ChangedSet runs, so a committed change is
+// visible on the next scan tick without paying a stat of the whole working
+// tree. It cannot see uncommitted or untracked files; the caller runs
+// ChangedSet on its own slower cadence for those.
+func ChangedSetBetween(
+	ctx context.Context,
+	vaultPath string,
+	fromHead string,
+	toHead string,
+	dirs []string,
+) ([]changedPage, error) {
+	if fromHead == "" || toHead == "" {
+		return nil, ErrNoIndexedHead
+	}
+	if !commitIDPattern.MatchString(fromHead) || !commitIDPattern.MatchString(toHead) {
+		return nil, errors.Wrapf(
+			ctx,
+			ErrNoIndexedHead,
+			"commit range %q..%q is not a pair of commit ids",
+			fromHead,
+			toHead,
+		)
+	}
+	scoped := nonEmptyDirs(dirs)
+	if len(scoped) == 0 {
+		return nil, nil
+	}
+	diffArgs := append(
+		[]string{"diff", "--name-only", "--no-renames", "-z", fromHead + ".." + toHead, "--"},
+		scoped...,
+	)
+	changed, err := gitOutput(ctx, vaultPath, diffArgs...)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "git diff %s..%s", fromHead, toHead)
+	}
+	return changedPages(scoped, changed), nil
+}
+
+// nonEmptyDirs drops the empty configured directories so a vault without, say,
+// a topics directory never hands git an empty pathspec.
+func nonEmptyDirs(dirs []string) []string {
+	scoped := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		if dir != "" {
+			scoped = append(scoped, dir)
+		}
+	}
+	return scoped
 }
 
 // changedLinkPaths returns the vault-relative markdown paths that differ between

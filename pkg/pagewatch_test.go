@@ -402,6 +402,124 @@ var _ = Describe("ScanPageStateChanged", func() {
 	})
 })
 
+// ScanPageStateChangedBetween is the tree-to-tree counterpart: it stats only
+// the pages committed between two heads and leaves working-tree-only edits
+// untouched for the slower worktree-diff pass.
+var _ = Describe("ScanPageStateChangedBetween", func() {
+	var (
+		ctx    context.Context
+		root   string
+		cfg    vaultapi.Config
+		prev   vaultapi.PageState
+		baseAt string
+	)
+
+	write := func(rel, body string) {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		Expect(os.MkdirAll(filepath.Dir(full), 0o700)).To(Succeed())
+		Expect(os.WriteFile(full, []byte(body), 0o600)).To(Succeed())
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		root, err = os.MkdirTemp("", "vault-api-pagestate-between")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(root) })
+		for _, dir := range []string{"tasks", "goals", "topics"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o700)).To(Succeed())
+		}
+		cfg = vaultapi.Config{
+			VaultPath: root, VaultName: "attached",
+			TasksDir: "tasks", GoalsDir: "goals", TopicsDir: "topics",
+		}
+		gitInit(root)
+		write("tasks/Keep.md", "---\ntitle: Keep\n---\n")
+		write("tasks/Edit.md", "---\ntitle: Edit\n---\n")
+		write("tasks/Gone.md", "---\ntitle: Gone\n---\n")
+		write("tasks/Old.md", "---\ntitle: Old\n---\n")
+		gitCommitAll(root, "base")
+		baseAt = gitHead(root)
+		prev, err = vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("updates only pages committed between the two heads", func() {
+		write("tasks/Edit.md", "---\ntitle: Edit\nstatus: completed\n---\n")
+		Expect(os.Remove(filepath.Join(root, "tasks", "Gone.md"))).To(Succeed())
+		Expect(os.Rename(
+			filepath.Join(root, "tasks", "Old.md"),
+			filepath.Join(root, "tasks", "New.md"),
+		)).To(Succeed())
+		write("tasks/Added.md", "---\ntitle: Added\n---\n")
+		gitCommitAll(root, "changes")
+		headAt := gitHead(root)
+		// A working-tree edit after the commit is not in either tree.
+		write("tasks/Keep.md", "---\ntitle: Keep\nstatus: next\n---\n")
+		write("tasks/Uncommitted.md", "---\ntitle: Uncommitted\n---\n")
+
+		next, err := vaultapi.ScanPageStateChangedBetween(ctx, cfg, baseAt, headAt, prev)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(next).To(HaveKey("tasks/Keep.md"))
+		Expect(next["tasks/Keep.md"]).To(Equal(prev["tasks/Keep.md"]))
+		Expect(next).To(HaveKey("tasks/Edit.md"))
+		Expect(next["tasks/Edit.md"]).NotTo(Equal(prev["tasks/Edit.md"]))
+		Expect(next).NotTo(HaveKey("tasks/Gone.md"))
+		Expect(next).NotTo(HaveKey("tasks/Old.md"))
+		Expect(next).To(HaveKey("tasks/New.md"))
+		Expect(next).To(HaveKey("tasks/Added.md"))
+		Expect(next).NotTo(HaveKey("tasks/Uncommitted.md"))
+		// The caller's previous state is not mutated.
+		Expect(prev).To(HaveKey("tasks/Gone.md"))
+
+		changes := vaultapi.DiffPageState(prev, next)
+		paths := make([]string, 0, len(changes))
+		for _, change := range changes {
+			paths = append(paths, change.Path)
+		}
+		Expect(paths).To(ConsistOf(
+			"tasks/Added.md",
+			"tasks/Edit.md",
+			"tasks/Gone.md",
+			"tasks/New.md",
+			"tasks/Old.md",
+		))
+	})
+
+	It("reports no change for an empty commit range", func() {
+		write("tasks/Keep.md", "---\ntitle: Keep\nstatus: next\n---\n")
+
+		next, err := vaultapi.ScanPageStateChangedBetween(ctx, cfg, baseAt, baseAt, prev)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next).To(Equal(prev))
+	})
+
+	It("returns an error so the caller can fall back when there is no head", func() {
+		_, err := vaultapi.ScanPageStateChangedBetween(ctx, cfg, "", baseAt, prev)
+		Expect(err).To(HaveOccurred())
+		_, err = vaultapi.ScanPageStateChangedBetween(ctx, cfg, baseAt, "", prev)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("returns an error so the caller can fall back when the vault is not a git repo", func() {
+		nonGit := GinkgoT().TempDir()
+		Expect(os.MkdirAll(filepath.Join(nonGit, "tasks"), 0o700)).To(Succeed())
+		nonGitCfg := vaultapi.Config{VaultPath: nonGit, TasksDir: "tasks"}
+		nonGitPrev, err := vaultapi.ScanPageState(nonGitCfg)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = vaultapi.ScanPageStateChangedBetween(
+			ctx,
+			nonGitCfg,
+			"01234567",
+			"89abcdef",
+			nonGitPrev,
+		)
+		Expect(err).To(HaveOccurred())
+	})
+})
+
 // gitHead returns the repository's current HEAD commit.
 func gitHead(dir string) string {
 	cmd := exec.Command(

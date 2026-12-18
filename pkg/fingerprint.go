@@ -37,6 +37,11 @@ func PageFingerprint(cfg Config) Fingerprint {
 	var fp Fingerprint
 	names := fnv.New64a()
 	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
+		// An unset page directory is not the vault root: filepath.Join(path, "")
+		// would read the vault root and fold its markdown files into the digest.
+		if dir == "" {
+			continue
+		}
 		entries, err := os.ReadDir(filepath.Join(cfg.VaultPath, dir))
 		if err != nil {
 			continue

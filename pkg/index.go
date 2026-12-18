@@ -191,6 +191,7 @@ type Index struct {
 	// read even when HEAD has moved: a git-ai-sync commit re-lists pages the index
 	// already holds, so a HEAD move alone must not force a diff. Guarded by mu.
 	appliedFingerprint    Fingerprint
+	appliedFingerprintAt  time.Time
 	appliedFingerprintSet bool
 	// generation counts every commit to the index — a Build swap and an UpsertTask
 	// alike. A Build reads the tree outside the lock, so it captures this before
@@ -2984,11 +2985,20 @@ func (i *Index) IndexedHead() string {
 	return i.indexedHead
 }
 
+// idleFingerprintBackstop bounds how long a recorded fingerprint may vouch for
+// the tree without a fresh diff. A page edited in a way that preserves its
+// mtime and size (and so moves no fingerprint field) would otherwise be skipped
+// forever; after this interval Idle() answers false and the loop runs a real
+// diff, bounding staleness to the backstop.
+const idleFingerprintBackstop = 10 * time.Minute
+
 // Idle reports whether the working tree's page directories carry the fingerprint
 // the last changed-set refresh applied, so a refresh tick can skip its diff even
 // when HEAD has moved since. It is false until a refresh has recorded a
 // fingerprint — a warm start from a snapshot, or a build with no refresh yet,
-// must still run one diff.
+// must still run one diff — and false once the recorded fingerprint is older
+// than idleFingerprintBackstop, so a change the fingerprint cannot see is
+// picked up by a real diff within that bound.
 //
 // The fingerprint is what makes the skip independent of HEAD: on a git-ai-sync
 // vault a commit moves HEAD every few seconds while the tree it committed is
@@ -2997,9 +3007,9 @@ func (i *Index) IndexedHead() string {
 // question that matters — has anything been written since the last refresh.
 func (i *Index) Idle() bool {
 	i.mu.RLock()
-	fp, ok := i.appliedFingerprint, i.appliedFingerprintSet
+	fp, at, ok := i.appliedFingerprint, i.appliedFingerprintAt, i.appliedFingerprintSet
 	i.mu.RUnlock()
-	if !ok {
+	if !ok || time.Since(at) >= idleFingerprintBackstop {
 		return false
 	}
 	return PageFingerprint(i.cfg) == fp
@@ -3020,6 +3030,7 @@ func (i *Index) Idle() bool {
 func (i *Index) RememberFingerprint(fp Fingerprint) {
 	i.mu.Lock()
 	i.appliedFingerprint = fp
+	i.appliedFingerprintAt = time.Now()
 	i.appliedFingerprintSet = true
 	i.mu.Unlock()
 }
