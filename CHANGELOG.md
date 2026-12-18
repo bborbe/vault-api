@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- perf: **attached-vault page scans and link-index refreshes are git-diff-driven instead of full-tree walks.** `attachedTick` now calls `ScanPageStateChanged` to stat only the pages git reports changed since the indexed head, falling back to `ScanPageState` when there is no state/head, git fails, or a 60s backstop is due; `LinkIndex.Refresh` applies git's whole-vault changed set (with a seen set for reverted/deleted ghosts) and falls back to the full WalkDir on first build, git failure, or a 10m backstop. Change set: `main.go`, `main_internal_test.go`, `pkg/changedset.go`, `pkg/linkindex.go`, `pkg/linkindex_test.go`, `pkg/pagewatch.go`, `pkg/pagewatch_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
+
 ## v0.89.0
 
 - feat: **`TaskItem`, `GoalItem` and `TopicItem` carry `phase_set`, and `TaskItem`/`GoalItem`/`TopicItem` carry `blocked_by_scalar`.** Presence of the page's `phase:` key, projected like `running_set`: `Phase` alone cannot tell a page with `phase: ""` (an explicitly blank phase, classified as unknown) from a page that never wrote the key (classified as absent), since both project an empty `Phase`. claude-supervisor's propose-managers scan reads it to keep the blank-vs-absent classification. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 467ac6ef-c1b5-4ebf-9959-eed5e616c9ef `blocked_by_scalar` reports a non-empty scalar `blocked_by` (the legacy malformed shape the list projection drops), so claude-supervisor's open-queue keeps treating a declared scalar blocker as blocking. Change set adds `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`. Also serves `defer_date_raw` (the written `defer_date` scalar in the form a defer-date parser expects) and `defer_date_invalid` (a non-empty unparseable `defer_date`) on `TaskItem`, so claude-supervisor's open-queue keeps its invalid-defer classification. `TaskItem.ManagedBy` now projects the first entry of a one-item `managed_by` list instead of Go's slice formatting (`managed_by: '[[X]]'` and its list form agree).

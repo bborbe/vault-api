@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/bborbe/vault-cli/pkg/storage"
@@ -291,6 +292,128 @@ var _ = Describe("Attached page watch", func() {
 		Expect(vaultapi.TreeIdle(context.Background(), cfg)).To(BeFalse())
 	})
 })
+
+// ScanPageStateChanged is the git-diff-driven counterpart of ScanPageState: it
+// stats only the pages git reports changed since the indexed head and leaves
+// every other entry of the previous state untouched.
+var _ = Describe("ScanPageStateChanged", func() {
+	var (
+		ctx       context.Context
+		root      string
+		cfg       vaultapi.Config
+		prev      vaultapi.PageState
+		indexedAt string
+	)
+
+	write := func(rel, body string) {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		Expect(os.MkdirAll(filepath.Dir(full), 0o700)).To(Succeed())
+		Expect(os.WriteFile(full, []byte(body), 0o600)).To(Succeed())
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		root, err = os.MkdirTemp("", "vault-api-pagestate-changed")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(root) })
+		for _, dir := range []string{"tasks", "goals", "topics"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o700)).To(Succeed())
+		}
+		cfg = vaultapi.Config{
+			VaultPath: root, VaultName: "attached",
+			TasksDir: "tasks", GoalsDir: "goals", TopicsDir: "topics",
+		}
+		gitInit(root)
+		write("tasks/Keep.md", "---\ntitle: Keep\n---\n")
+		write("tasks/Edit.md", "---\ntitle: Edit\n---\n")
+		write("tasks/Gone.md", "---\ntitle: Gone\n---\n")
+		write("tasks/Old.md", "---\ntitle: Old\n---\n")
+		write("goals/Goal.md", "---\npage_type: goal\n---\n")
+		gitCommitAll(root, "base")
+		indexedAt = gitHead(root)
+		prev, err = vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("updates, adds, removes and renames only the pages git reports changed", func() {
+		write("tasks/Edit.md", "---\ntitle: Edit\nstatus: completed\n---\n\nLonger body.\n")
+		Expect(os.Remove(filepath.Join(root, "tasks", "Gone.md"))).To(Succeed())
+		Expect(os.Rename(
+			filepath.Join(root, "tasks", "Old.md"),
+			filepath.Join(root, "tasks", "New.md"),
+		)).To(Succeed())
+		write("tasks/Added.md", "---\ntitle: Added\n---\n")
+		// Outside the page dirs and non-markdown files are not page state.
+		write("notes/Other.md", "---\ntitle: Other\n---\n")
+		write("tasks/notes.txt", "not a page")
+
+		next, err := vaultapi.ScanPageStateChanged(ctx, cfg, indexedAt, prev)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(next).To(HaveKey("tasks/Keep.md"))
+		Expect(next["tasks/Keep.md"]).To(Equal(prev["tasks/Keep.md"]))
+		Expect(next).To(HaveKey("goals/Goal.md"))
+		Expect(next["tasks/Edit.md"]).NotTo(Equal(prev["tasks/Edit.md"]))
+		Expect(next).NotTo(HaveKey("tasks/Gone.md"))
+		Expect(next).NotTo(HaveKey("tasks/Old.md"))
+		Expect(next).To(HaveKey("tasks/New.md"))
+		Expect(next).To(HaveKey("tasks/Added.md"))
+		Expect(next).NotTo(HaveKey("notes/Other.md"))
+		Expect(next).NotTo(HaveKey("tasks/notes.txt"))
+		// The caller's previous state is not mutated.
+		Expect(prev).To(HaveKey("tasks/Gone.md"))
+
+		changes := vaultapi.DiffPageState(prev, next)
+		paths := make([]string, 0, len(changes))
+		for _, change := range changes {
+			paths = append(paths, change.Path)
+		}
+		Expect(paths).To(ConsistOf(
+			"tasks/Added.md",
+			"tasks/Edit.md",
+			"tasks/Gone.md",
+			"tasks/New.md",
+			"tasks/Old.md",
+		))
+	})
+
+	It("reports no change when the tree has not moved since the indexed head", func() {
+		next, err := vaultapi.ScanPageStateChanged(ctx, cfg, indexedAt, prev)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next).To(Equal(prev))
+		Expect(vaultapi.DiffPageState(prev, next)).To(BeEmpty())
+	})
+
+	It("returns an error so the caller can fall back when there is no indexed head", func() {
+		_, err := vaultapi.ScanPageStateChanged(ctx, cfg, "", prev)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("returns an error so the caller can fall back when the vault is not a git repo", func() {
+		nonGit := GinkgoT().TempDir()
+		Expect(os.MkdirAll(filepath.Join(nonGit, "tasks"), 0o700)).To(Succeed())
+		nonGitCfg := vaultapi.Config{VaultPath: nonGit, TasksDir: "tasks"}
+		nonGitPrev, err := vaultapi.ScanPageState(nonGitCfg)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = vaultapi.ScanPageStateChanged(ctx, nonGitCfg, "01234567", nonGitPrev)
+		Expect(err).To(HaveOccurred())
+	})
+})
+
+// gitHead returns the repository's current HEAD commit.
+func gitHead(dir string) string {
+	cmd := exec.Command(
+		"git",
+		"--git-dir", filepath.Join(dir, ".git"),
+		"--work-tree", dir,
+		"rev-parse", "HEAD",
+	)
+	out, err := cmd.Output()
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	return strings.TrimSpace(string(out))
+}
 
 // gitInit and gitCommitAll give the TreeIdle spec a real repository: the check
 // shells out to git, so a fake would test the fake.
