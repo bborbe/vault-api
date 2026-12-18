@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.90.0
 
 - feat: **`TaskItem`, `GoalItem` and `TopicItem` carry `blocked_by_raw` and `priority_set`.** `blocked_by_raw` is the text of a legacy SCALAR `blocked_by` (the shape `BlockedBy` projects as an empty list, so a consumer can still extract its `[[...]]` targets instead of reading every scalar row as an unparsed blocker); `priority_set` reports whether the page carries a `priority` key so an explicit `priority: 0` stays distinct from an absent key. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 467ac6ef-c1b5-4ebf-9959-eed5e616c9ef
 
