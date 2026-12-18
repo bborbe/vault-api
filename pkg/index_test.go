@@ -987,6 +987,45 @@ var _ = Describe("Index", func() {
 		Expect(topics[0].ManagerLauncher).To(Equal("manager-y"))
 	})
 
+	It("carries a topic's page_type and leaves a page declaring none empty", func() {
+		topicsDir := filepath.Join(vaultPath, "23 Topics")
+		Expect(os.MkdirAll(topicsDir, 0o700)).To(Succeed())
+		writeFile(
+			topicsDir,
+			"Typed Topic",
+			"---\npage_type: topic\nstatus: in_progress\n---\n\nBody\n",
+		)
+		writeFile(
+			topicsDir,
+			"Plain Topic",
+			"---\nstatus: in_progress\n---\n\nBody\n",
+		)
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		topicStore := vaultapi.NewCountingPageStorage(
+			storage.NewPageStorage(storageConfig),
+			metrics,
+		)
+		topicIndex := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, metrics)
+		Expect(topicIndex.Build(ctx, topicStore)).To(Succeed())
+
+		topics, _, _ := topicIndex.QueryTopics()
+		byTitle := map[string]vaultapi.TopicItem{}
+		for _, topic := range topics {
+			byTitle[topic.Title] = topic
+		}
+		Expect(byTitle["Typed Topic"].PageType).To(Equal("topic"))
+		Expect(byTitle["Plain Topic"].PageType).To(BeEmpty())
+	})
+
 	It("leaves a goal's stopped marker false when the page declares none", func() {
 		writeFile(
 			goalsDir,

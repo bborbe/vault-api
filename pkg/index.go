@@ -1931,6 +1931,7 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		QuietCheckExempt: page.GetString("quiet_check_exempt"),
 		CardID:           page.GetString("card_id"),
 		ManagerLauncher:  page.GetString("manager_launcher"),
+		PageType:         page.GetString("page_type"),
 	}
 }
 
