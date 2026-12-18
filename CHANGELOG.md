@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.86.2
 
 - chore: bump `github.com/bborbe/agent` v0.152.1 → v0.154.0, which adds `IncrementFrontmatterCommand.JobName` and admits `trigger_count_job` in the task-PATCH allowlist; `controllerEmittedFrontmatterKeys` records the new key's producer (the controller's increment-frontmatter executor). Task: 83a311eb-7455-4d7a-9d22-9d693441e9c9
 
