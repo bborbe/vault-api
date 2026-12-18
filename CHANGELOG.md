@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.86.0
 
 - feat: **`TaskItem` carries `topics`, `reapproved_at` and `manager_at_approval`; `GoalItem` and `TopicItem` carry `manager_launcher`.** Projected from the same parsed page as the other row fields, so claude-supervisor's remaining frontmatter readers read them off the typed projection instead of the page frontmatter map: the inbox reader reads a task's topics, the decision-park reader reads `reapproved_at`, the approved-not-started reader reads `manager_at_approval`, and resolvelauncher reads `manager_launcher` off the goal/topic projection. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 69fe6916-5314-49a6-b023-9c7fb065a5c3
 
