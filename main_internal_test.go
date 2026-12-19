@@ -411,6 +411,8 @@ var _ = Describe("attachedTick", func() {
 			state,
 			&unavailable,
 			&cursor,
+			vaultapi.Fingerprint{},
+			false,
 		)
 
 		Expect(primary.Readiness().UnavailableVaults).To(ConsistOf("denied"))
@@ -503,6 +505,8 @@ var _ = Describe("attachedTick incremental scan", func() {
 			state,
 			&unavailable,
 			&cursor,
+			vaultapi.Fingerprint{},
+			false,
 		)
 		// The full walk was not due, so the changed-set path ran and left the
 		// walk timestamp untouched.
@@ -527,6 +531,8 @@ var _ = Describe("attachedTick incremental scan", func() {
 			next,
 			&unavailable,
 			&cursor,
+			vaultapi.Fingerprint{},
+			false,
 		)
 		Expect(cursor.lastWalk).To(BeTemporally("==", savedWalk))
 		Expect(next).NotTo(HaveKey("T/One.md"))
@@ -550,6 +556,8 @@ var _ = Describe("attachedTick incremental scan", func() {
 			state,
 			&unavailable,
 			&cursor,
+			vaultapi.Fingerprint{},
+			false,
 		)
 		Expect(cursor.lastWalk).To(BeTemporally(">", savedWalk))
 		Expect(next).To(HaveKey("T/One.md"))
@@ -574,6 +582,8 @@ var _ = Describe("attachedTick incremental scan", func() {
 			state,
 			&unavailable,
 			&cursor,
+			vaultapi.Fingerprint{},
+			false,
 		)
 		Expect(cursor.lastWalk).To(BeTemporally(">", savedWalk))
 		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
@@ -614,6 +624,8 @@ var _ = Describe("attachedTick incremental scan", func() {
 			state,
 			&unavailable,
 			&cursor,
+			vaultapi.Fingerprint{},
+			false,
 		)
 		Expect(cursor.lastHead).To(Equal(head))
 		Expect(cursor.lastWalk).To(BeTemporally("==", savedWalk))
@@ -643,6 +655,8 @@ var _ = Describe("attachedTick incremental scan", func() {
 			state,
 			&unavailable,
 			&cursor,
+			vaultapi.Fingerprint{},
+			false,
 		)
 		Expect(next).To(Equal(state))
 		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
@@ -656,6 +670,8 @@ var _ = Describe("attachedTick incremental scan", func() {
 			next,
 			&unavailable,
 			&cursor,
+			vaultapi.Fingerprint{},
+			false,
 		)
 		Expect(next).To(HaveKey("T/One.md"))
 		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
@@ -691,22 +707,22 @@ var _ = Describe("skipIdleTick", func() {
 		}
 
 		// No git repository exists here: a skipped tick must not shell out to git.
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeTrue())
-		Expect(app.skipIdleTick(extra, "", &cursor)).To(BeFalse())
+		Expect(skipIdle(app, extra, "01234567", &cursor)).To(BeTrue())
+		Expect(skipIdle(app, extra, "", &cursor)).To(BeFalse())
 		// A HEAD move alone no longer defeats the skip: the fingerprint is what
 		// decides, so the same idle tree skips under a new HEAD too.
-		Expect(app.skipIdleTick(extra, "89abcdef", &cursor)).To(BeTrue())
+		Expect(skipIdle(app, extra, "89abcdef", &cursor)).To(BeTrue())
 
 		cursor.lastWorktreeDiff = time.Time{}
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+		Expect(skipIdle(app, extra, "01234567", &cursor)).To(BeFalse())
 
 		cursor.lastWorktreeDiff = time.Now()
 		cursor.lastWalk = time.Now().Add(-attachedPageStateBackstopInterval)
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+		Expect(skipIdle(app, extra, "01234567", &cursor)).To(BeFalse())
 
 		cursor.lastWalk = time.Now()
 		cursor.lastFull = time.Now().Add(-attachedFullRebuildInterval)
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+		Expect(skipIdle(app, extra, "01234567", &cursor)).To(BeFalse())
 	})
 
 	// The attached loop applies a page change incrementally (ApplyPageChange),
@@ -767,7 +783,7 @@ var _ = Describe("skipIdleTick", func() {
 		// No-op incremental tick: HEAD unchanged and the worktree diff is not due,
 		// so the uncommitted edit is not read. The tick must not record the
 		// pre-scan fingerprint — Idle() must stay false against the unseen edit.
-		next := app.attachedTick(ctx, extra, state, &unavail, &cursor)
+		next := app.attachedTick(ctx, extra, state, &unavail, &cursor, vaultapi.Fingerprint{}, false)
 		Expect(next).NotTo(BeNil())
 		Expect(index.Idle()).To(BeFalse())
 		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
@@ -777,7 +793,7 @@ var _ = Describe("skipIdleTick", func() {
 		// A worktree-due tick reads the working tree, applies the edit, and only
 		// then records the fingerprint.
 		cursor.lastWorktreeDiff = time.Time{}
-		next = app.attachedTick(ctx, extra, state, &unavail, &cursor)
+		next = app.attachedTick(ctx, extra, state, &unavail, &cursor, vaultapi.Fingerprint{}, false)
 		Expect(next).NotTo(BeNil())
 		Expect(index.Idle()).To(BeTrue())
 		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
@@ -789,7 +805,7 @@ var _ = Describe("skipIdleTick", func() {
 		cursor.lastWalk = time.Now()
 		cursor.lastWorktreeDiff = time.Now()
 		cursor.lastFull = time.Now()
-		Expect(app.skipIdleTick(extra, head, &cursor)).To(BeTrue())
+		Expect(skipIdle(app, extra, head, &cursor)).To(BeTrue())
 	})
 })
 
@@ -844,3 +860,15 @@ var _ = Describe("attachedWarmAndRefresh", func() {
 		Eventually(done, 5*time.Second).Should(Receive())
 	})
 })
+
+// skipIdle adapts skipIdleTick's three-value result to the bool the specs
+// assert on.
+func skipIdle(
+	app *application,
+	extra attachedVault,
+	head string,
+	cursor *attachedScanCursor,
+) bool {
+	skip, _, _ := app.skipIdleTick(extra, head, cursor)
+	return skip
+}
