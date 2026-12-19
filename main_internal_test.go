@@ -757,17 +757,39 @@ var _ = Describe("skipIdleTick", func() {
 		app := &application{}
 		extra := attachedVault{index: index, store: store, cfg: cfg}
 		unavail := false
-		cursor := attachedScanCursor{lastFull: time.Now(), lastWorktreeDiff: time.Now()}
+		head := vaultapi.ResolveHead(root)
+		cursor := attachedScanCursor{
+			lastFull:         time.Now(),
+			lastWalk:         time.Now(),
+			lastWorktreeDiff: time.Now(),
+			lastHead:         head,
+		}
+		// No-op incremental tick: HEAD unchanged and the worktree diff is not due,
+		// so the uncommitted edit is not read. The tick must not record the
+		// pre-scan fingerprint — Idle() must stay false against the unseen edit.
 		next := app.attachedTick(ctx, extra, state, &unavail, &cursor)
 		Expect(next).NotTo(BeNil())
+		Expect(index.Idle()).To(BeFalse())
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("next"))
+
+		// A worktree-due tick reads the working tree, applies the edit, and only
+		// then records the fingerprint.
+		cursor.lastWorktreeDiff = time.Time{}
+		next = app.attachedTick(ctx, extra, state, &unavail, &cursor)
+		Expect(next).NotTo(BeNil())
 		Expect(index.Idle()).To(BeTrue())
+		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("completed"))
 
 		git("add", "-A")
 		git("commit", "-q", "-m", "page edit")
 		cursor.lastWalk = time.Now()
 		cursor.lastWorktreeDiff = time.Now()
 		cursor.lastFull = time.Now()
-		Expect(app.skipIdleTick(extra, vaultapi.ResolveHead(root), &cursor)).To(BeTrue())
+		Expect(app.skipIdleTick(extra, head, &cursor)).To(BeTrue())
 	})
 })
 

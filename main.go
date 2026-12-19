@@ -559,22 +559,24 @@ func logIdleSkip(head, indexedHead string) {
 // HEAD moved. A tick with neither due returns the state unchanged. It falls
 // back to the full ScanPageState walk when there is no previous state, the
 // backstop is due, or the diff cannot be computed (non-git vault, no indexed
-// head, git error). It reports whether the full walk ran.
+// head, git error). It reports whether the full walk ran and whether the tick
+// covered the working tree — a full walk or a worktree diff did, a no-op tick
+// or a tree-to-tree diff (committed content only) did not.
 func (a *application) scanAttachedPages(
 	ctx context.Context,
 	extra attachedVault,
 	state vaultapi.PageState,
 	cursor *attachedScanCursor,
-) (vaultapi.PageState, bool, error) {
+) (vaultapi.PageState, bool, bool, error) {
 	head := vaultapi.ResolveHead(extra.cfg.VaultPath)
 	if state != nil && time.Since(cursor.lastWalk) < attachedPageStateBackstopInterval {
-		if next, handled := scanIncremental(ctx, extra, state, head, cursor); handled {
-			return next, false, nil
+		if next, handled, covered := scanIncremental(ctx, extra, state, head, cursor); handled {
+			return next, false, covered, nil
 		}
 	}
 	next, err := vaultapi.ScanPageState(extra.cfg)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if head != "" {
 		cursor.lastHead = head
@@ -582,33 +584,37 @@ func (a *application) scanAttachedPages(
 	// The full walk already read every page, so it supersedes a due worktree
 	// diff; the next one is owed a full cadence from here.
 	cursor.lastWorktreeDiff = time.Now()
-	return next, true, nil
+	return next, true, true, nil
 }
 
 // scanIncremental handles a tick from the cheap changed-set paths and reports
 // whether it did. It reports false when the full walk must run instead: a due
 // worktree diff whose git command failed or has no base, a moved HEAD whose
 // tree diff failed, or a vault with no resolvable HEAD. When neither diff is
-// due and HEAD is unchanged it returns state itself with handled true.
+// due and HEAD is unchanged it returns state itself with handled true. covered
+// reports whether the tick read the working tree: the worktree diff does, the
+// no-op and tree-diff paths do not.
 func scanIncremental(
 	ctx context.Context,
 	extra attachedVault,
 	state vaultapi.PageState,
 	head string,
 	cursor *attachedScanCursor,
-) (vaultapi.PageState, bool) {
+) (vaultapi.PageState, bool, bool) {
 	worktreeDue := cursor.lastWorktreeDiff.IsZero() ||
 		time.Since(cursor.lastWorktreeDiff) >= attachedWorktreeDiffInterval
 	if worktreeDue {
-		return scanWorktreeDiff(ctx, extra, state, head, cursor)
+		next, handled := scanWorktreeDiff(ctx, extra, state, head, cursor)
+		return next, handled, handled
 	}
 	if head == "" || cursor.lastHead == "" {
-		return nil, false
+		return nil, false, false
 	}
 	if head == cursor.lastHead {
-		return state, true
+		return state, true, false
 	}
-	return scanTreeDiff(ctx, extra, state, head, cursor)
+	next, handled := scanTreeDiff(ctx, extra, state, head, cursor)
+	return next, handled, false
 }
 
 // scanWorktreeDiff runs the worktree diff and untracked scan (ChangedSet) and
@@ -684,7 +690,7 @@ func (a *application) attachedTick(
 	// applies its pages then leaves the next tick's fingerprint different from the
 	// recorded one, so it is applied there instead of being skipped.
 	fingerprint := vaultapi.PageFingerprint(extra.cfg)
-	next, walked, err := a.scanAttachedPages(ctx, extra, state, cursor)
+	next, walked, covered, err := a.scanAttachedPages(ctx, extra, state, cursor)
 	if err != nil {
 		// A permission denial is not a transient read failure: the tree stays
 		// unreachable for as long as the grant is missing, so the index will never
@@ -751,10 +757,14 @@ func (a *application) attachedTick(
 		return next
 	}
 	// The incremental path does not go through RefreshChanged (that runs only on
-	// the backstop), so record the fingerprint here: without it Idle() would stay
-	// false until the 10-minute backstop and the attached idle skip would never
-	// fire after the first page change.
-	extra.index.RememberFingerprint(fingerprint)
+	// the backstop), so record the fingerprint here — but only when this tick
+	// actually read the working tree (a full walk or a worktree diff). A no-op
+	// tick or a tree-to-tree diff did not see uncommitted edits, so recording the
+	// pre-scan fingerprint there would let Idle() skip a tree the index has not
+	// caught up with.
+	if covered {
+		extra.index.RememberFingerprint(fingerprint)
+	}
 	extra.index.Verify()
 	return next
 }
