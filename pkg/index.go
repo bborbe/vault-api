@@ -2491,10 +2491,19 @@ func deferDateInvalid(task *domain.Task) bool {
 	if raw, ok := task.Get("defer_date").(string); ok && strings.TrimSpace(raw) == "" {
 		return false
 	}
-	return task.DeferDate() == nil
+	return deferDate(task) == nil
 }
 
+// deferDate projects a task's defer_date to a *time.Time.
+//
+// A zone-less ISO datetime is read in the host zone, not time.Local: inside
+// vault-api time.Local is UTC (bborbe/service's service.Main sets it), while a
+// zone-less value is the operator's wall clock. Every other shape keeps
+// vault-cli's parse.
 func deferDate(task *domain.Task) *time.Time {
+	if raw := rawDeferDate(task); isZoneLessDeferDate(raw) {
+		return parseZoneLessDeferDate(raw, hostLocation())
+	}
 	d := task.DeferDate()
 	if d == nil {
 		return nil

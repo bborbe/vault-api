@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **a zone-less `defer_date` resolves against the host zone, not the process's `time.Local`.** `bborbe/service`'s `service.Main` sets `time.Local = time.UTC` at startup, so the row read added in v0.91.3 parsed `2026-12-19T06:00:00` as 06:00 UTC (07:00 CET, 08:00 CEST) instead of the operator's wall clock. `deferDate` now reads a zone-less ISO datetime in the host zone (`TZ` when set, else `/etc/localtime`), so `TaskItem.DeferDate` renders `2026-12-19T06:00:00+01:00` (CET) and `2026-07-01T06:00:00+02:00` (CEST); every other shape keeps vault-cli's parse. Change set: `pkg/deferdate.go`, `pkg/index.go`, `pkg/deferdate_internal_test.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: fde765d4-344a-435b-8197-076df556ce93
+
 ## v0.91.3
 
 - fix: **a zone-less `defer_date` (`2026-12-19T06:00:00`) now parses as local wall-clock time instead of reporting `defer_date_invalid`.** vault-api pinned `github.com/bborbe/vault-cli v0.206.1`, whose `FrontmatterMap.GetTime` delegates to `libtime.ParseTime` — a layout list with no zone-less form — so `TaskItem.DeferDate` stayed null and `defer_date_invalid` was true; the flagged tick then saw no defer and opened the row early. Bumped to `vault-cli v0.219.3`, which parses a zone-less value with `time.ParseInLocation(..., time.Local)` (`parseFrontmatterTime`). Tests: `pkg/index_test.go` (CET and CEST dates). Task: fde765d4-344a-435b-8197-076df556ce93
