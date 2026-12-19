@@ -335,7 +335,10 @@ func (i *Index) RefreshChanged(
 	// Captured before the diff reads anything: a write that lands while the refresh
 	// applies its pages leaves the next tick's fingerprint different from this one,
 	// so it is applied there instead of being folded into the recorded value.
-	fingerprint := PageFingerprint(i.cfg)
+	fingerprint, err := PageFingerprintContext(ctx, i.cfg)
+	if err != nil {
+		return 0, 0, errors.Wrap(ctx, err, "refresh fingerprint")
+	}
 	pages, err := ChangedSet(
 		ctx,
 		i.cfg.VaultPath,
@@ -343,6 +346,9 @@ func (i *Index) RefreshChanged(
 		[]string{i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir},
 	)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, 0, errors.Wrap(ctx, ctxErr, "refresh diff interrupted")
+		}
 		return 0, 0, err
 	}
 
@@ -352,29 +358,11 @@ func (i *Index) RefreshChanged(
 	}
 	work := i.refreshWork(pages, current)
 
-	parsed := 0
-	failedSet := make(map[changedPage]struct{})
-	for _, page := range work {
-		if i.applyChangedPage(ctx, store, page) {
-			parsed++
-			continue
-		}
-		failedSet[page] = struct{}{}
+	parsed, failedSet, applyErr := i.applyChangedWork(ctx, store, work)
+	i.rememberRefreshSeen(current, failedSet, len(work)-parsed)
+	if applyErr != nil {
+		return 0, 0, applyErr
 	}
-	// refreshSeen must keep the pages that failed: the next tick's diff will not name
-	// them (the file is committed and unchanged), so dropping them here would retire
-	// the only thing that could ever re-read them.
-	nextSeen := make(map[changedPage]struct{}, len(current)+len(failedSet))
-	for page := range current {
-		nextSeen[page] = struct{}{}
-	}
-	for page := range failedSet {
-		nextSeen[page] = struct{}{}
-	}
-	i.mu.Lock()
-	i.refreshSeen = nextSeen
-	i.refreshFailed = len(failedSet)
-	i.mu.Unlock()
 	i.markRefreshed(head)
 	i.RememberFingerprint(fingerprint)
 
@@ -395,6 +383,55 @@ func (i *Index) RefreshChanged(
 		)
 	}
 	return len(work), parsed, nil
+}
+
+// rememberRefreshSeen records the pages this tick's diff covered and the count
+// of pages it did not apply. refreshSeen must keep the pages that failed — and,
+// after a tick cancelled at its deadline, the pages it did not reach: the next
+// tick's diff will not name them (the file is committed and unchanged), so
+// dropping them here would retire the only thing that could ever re-read them.
+// refreshFailed counts every page this tick did not apply, so a deadline-
+// interrupted tick leaves PendingRefresh() true and the next tick retries at
+// once instead of waiting out the idle gate.
+func (i *Index) rememberRefreshSeen(
+	current map[changedPage]struct{},
+	failedSet map[changedPage]struct{},
+	unapplied int,
+) {
+	nextSeen := make(map[changedPage]struct{}, len(current)+len(failedSet))
+	for page := range current {
+		nextSeen[page] = struct{}{}
+	}
+	for page := range failedSet {
+		nextSeen[page] = struct{}{}
+	}
+	i.mu.Lock()
+	i.refreshSeen = nextSeen
+	i.refreshFailed = unapplied
+	i.mu.Unlock()
+}
+
+// applyChangedWork applies the tick's work set and returns how many pages were
+// parsed and the set that failed. It stops early when ctx is done so a tick
+// whose deadline expired does not keep reading pages.
+func (i *Index) applyChangedWork(
+	ctx context.Context,
+	store storage.PageStorage,
+	work []changedPage,
+) (int, map[changedPage]struct{}, error) {
+	parsed := 0
+	failedSet := make(map[changedPage]struct{})
+	for _, page := range work {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, nil, errors.Wrap(ctx, ctxErr, "refresh apply interrupted")
+		}
+		if i.applyChangedPage(ctx, store, page) {
+			parsed++
+			continue
+		}
+		failedSet[page] = struct{}{}
+	}
+	return parsed, failedSet, nil
 }
 
 // refreshWork is the set this tick must apply: the changed pages, plus anything

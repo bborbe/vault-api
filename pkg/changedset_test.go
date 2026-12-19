@@ -576,6 +576,25 @@ var _ = Describe("RefreshChanged", func() {
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
 	})
+
+	// The refresh tick runs under a deadline: a tick that hits it returns the
+	// context error without applying the changed set, so the next tick retries.
+	It("returns the context error when the deadline has passed", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		writeTask("completed")
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		_, _, err := index.RefreshChanged(cancelled, store)
+		Expect(err).To(HaveOccurred())
+		Expect(stderrors.Is(err, context.Canceled)).To(BeTrue())
+
+		items, _, _ := index.QueryTasks(TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("next"))
+	})
 })
 
 // Idle is the fingerprint-keyed skip: it asks whether the working tree's page
@@ -643,7 +662,7 @@ var _ = Describe("Idle", func() {
 		commit("base")
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(ctx)).To(BeFalse())
 	})
 
 	It("is true after a refresh applies the current tree", func() {
@@ -654,7 +673,7 @@ var _ = Describe("Idle", func() {
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 	})
 
 	// The defect this pins: a HEAD gate (`IndexedHead() == HEAD`) is false on
@@ -671,7 +690,7 @@ var _ = Describe("Idle", func() {
 		git("commit", "-q", "--allow-empty", "-m", "head move")
 		Expect(ResolveHead(vaultPath)).NotTo(Equal(index.IndexedHead()))
 
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 	})
 
 	It("is false again when a page is written after the refresh", func() {
@@ -680,11 +699,11 @@ var _ = Describe("Idle", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 
 		writeTask("completed")
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(ctx)).To(BeFalse())
 	})
 
 	// A rename keeps the page count and (on a same-directory mv) the mtime, so
@@ -695,14 +714,14 @@ var _ = Describe("Idle", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 
 		Expect(os.Rename(
 			filepath.Join(vaultPath, "25 Tasks", "Alpha.md"),
 			filepath.Join(vaultPath, "25 Tasks", "Beta.md"),
 		)).To(Succeed())
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(ctx)).To(BeFalse())
 	})
 
 	// A page edited in a way that preserves its mtime and size moves no
@@ -714,13 +733,13 @@ var _ = Describe("Idle", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 
 		clock := libtime.NewCurrentDateTime()
 		clock.SetNow(libtime.DateTime(time.Now().Add(idleFingerprintBackstop)))
 		index.SetClock(clock)
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(ctx)).To(BeFalse())
 	})
 
 	// A full Build may read HEAD's export rather than the working tree, so it
@@ -732,10 +751,29 @@ var _ = Describe("Idle", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(ctx)).To(BeFalse())
+	})
+
+	// The tick runs the fingerprint walk under a deadline: IdleContext reports the
+	// context error instead of a false idle answer, so the caller can tell a
+	// cancelled walk from a changed tree.
+	It("IdleContext returns the context error when the deadline has passed", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Idle(ctx)).To(BeTrue())
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		idle, err := index.IdleContext(cancelled)
+		Expect(err).To(HaveOccurred())
+		Expect(stderrors.Is(err, context.Canceled)).To(BeTrue())
+		Expect(idle).To(BeFalse())
 	})
 })
