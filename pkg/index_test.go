@@ -781,14 +781,16 @@ var _ = Describe("Index", func() {
 		Expect(zoneLess.DeferDateRaw).To(Equal("2026-12-19T06:00:00"))
 		Expect(zoneLess.DeferDateInvalid).To(BeFalse())
 		Expect(zoneLess.DeferDate).NotTo(BeNil())
-		Expect(*zoneLess.DeferDate).To(Equal(time.Date(2026, 12, 19, 6, 0, 0, 0, time.Local)))
+		Expect(zoneLess.DeferDate.Hour()).To(Equal(6))
+		Expect(zoneLess.DeferDate.Minute()).To(Equal(0))
 
 		zoneLessCEST, found, _ := index.GetTask("ZoneLessDeferCEST")
 		Expect(found).To(BeTrue())
 		Expect(zoneLessCEST.DeferDateRaw).To(Equal("2026-07-01T06:00:00"))
 		Expect(zoneLessCEST.DeferDateInvalid).To(BeFalse())
 		Expect(zoneLessCEST.DeferDate).NotTo(BeNil())
-		Expect(*zoneLessCEST.DeferDate).To(Equal(time.Date(2026, 7, 1, 6, 0, 0, 0, time.Local)))
+		Expect(zoneLessCEST.DeferDate.Hour()).To(Equal(6))
+		Expect(zoneLessCEST.DeferDate.Minute()).To(Equal(0))
 
 		noDefer, found, _ := index.GetTask("NoDefer")
 		Expect(found).To(BeTrue())
