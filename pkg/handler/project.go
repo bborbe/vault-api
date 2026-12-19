@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"sort"
 	"strings"
+	"sync"
 )
 
 // fieldsFilter is the query parameter that narrows each row to the named JSON
@@ -24,20 +24,57 @@ import (
 // cannot silently lose a row by naming fewer fields. Only the shape changes.
 const fieldsFilter = "fields"
 
-// fieldNames returns every JSON name one row type serves, sorted.
-//
-// A name outside this set is refused by parseFields, so a misspelling cannot
-// silently yield a row missing the field the caller meant to read.
-func fieldNames[T any]() []string {
-	rt := reflect.TypeOf((*T)(nil)).Elem()
-	names := make([]string, 0, rt.NumField())
-	for i := 0; i < rt.NumField(); i++ {
-		if name := jsonFieldName(rt.Field(i)); name != "" {
-			names = append(names, name)
+// projectionField is one served JSON name and the struct field index it reads.
+type projectionField struct {
+	name  string
+	index int
+}
+
+// projectionPlan is the served field set of one row type, resolved once from its
+// struct tags. Reading the tags per row was the hot cost the projection exists to
+// avoid: a task row carries ~60 fields, so a list re-walked 60 reflect fields per
+// row on every request.
+type projectionPlan struct {
+	fields []projectionField
+	byName map[string]int
+}
+
+// projectionPlans caches one plan per row type, keyed by reflect.Type.
+var projectionPlans sync.Map
+
+// planForType returns the cached projection plan for rt, building it on first
+// use. A row type's JSON tags never change at runtime, so one plan is shared by
+// every request.
+func planForType(rt reflect.Type) *projectionPlan {
+	if cached, ok := projectionPlans.Load(rt); ok {
+		if plan, ok := cached.(*projectionPlan); ok {
+			return plan
 		}
 	}
-	sort.Strings(names)
-	return names
+	plan := &projectionPlan{
+		fields: make([]projectionField, 0, rt.NumField()),
+		byName: make(map[string]int, rt.NumField()),
+	}
+	for i := 0; i < rt.NumField(); i++ {
+		name := jsonFieldName(rt.Field(i))
+		if name == "" {
+			continue
+		}
+		plan.byName[name] = len(plan.fields)
+		plan.fields = append(plan.fields, projectionField{name: name, index: i})
+	}
+	actual, loaded := projectionPlans.LoadOrStore(rt, plan)
+	if loaded {
+		if existing, ok := actual.(*projectionPlan); ok {
+			return existing
+		}
+	}
+	return plan
+}
+
+// planFor is planForType for one row type parameter.
+func planFor[T any]() *projectionPlan {
+	return planForType(reflect.TypeOf((*T)(nil)).Elem())
 }
 
 // jsonFieldName is the name one struct field is served under, or "" when it is
@@ -64,10 +101,7 @@ func parseFields[T any](w http.ResponseWriter, query url.Values) (map[string]str
 	if !present {
 		return nil, true
 	}
-	served := make(map[string]struct{}, len(fieldNames[T]()))
-	for _, name := range fieldNames[T]() {
-		served[name] = struct{}{}
-	}
+	plan := planFor[T]()
 	wanted := make(map[string]struct{}, len(raw))
 	for _, value := range raw {
 		for part := range strings.SplitSeq(value, ",") {
@@ -75,7 +109,7 @@ func parseFields[T any](w http.ResponseWriter, query url.Values) (map[string]str
 			if part == "" {
 				continue
 			}
-			if _, ok := served[part]; !ok {
+			if _, ok := plan.byName[part]; !ok {
 				writeJSON(w, http.StatusBadRequest, map[string]string{
 					"error":  "unknown_field",
 					"field":  part,
@@ -102,31 +136,34 @@ func parseFields[T any](w http.ResponseWriter, query url.Values) (map[string]str
 }
 
 // projectRows narrows every row to the named fields, preserving order.
+//
+// The field plan is resolved once per request and reused for every row, and the
+// row value is read through the slice element rather than copied into an
+// interface, so a list no longer walks the struct metadata per row.
 func projectRows[T any](items []T, wanted map[string]struct{}) []any {
+	plan := planFor[T]()
+	selected := make([]projectionField, 0, len(wanted))
+	for _, field := range plan.fields {
+		if _, ok := wanted[field.name]; ok {
+			selected = append(selected, field)
+		}
+	}
 	out := make([]any, 0, len(items))
-	for _, item := range items {
-		out = append(out, projectRow(item, wanted))
+	values := reflect.ValueOf(items)
+	for i := 0; i < len(items); i++ {
+		out = append(out, projectRowValue(values.Index(i), selected))
 	}
 	return out
 }
 
-// projectRow narrows one row to the named fields.
+// projectRowValue narrows one row to the selected fields.
 //
 // Only the named fields are copied, which is the point: the decode this exists to
 // remove is proportional to the fields served.
-func projectRow(item any, wanted map[string]struct{}) map[string]any {
-	value := reflect.ValueOf(item)
-	kind := value.Type()
-	out := make(map[string]any, len(wanted))
-	for i := 0; i < kind.NumField(); i++ {
-		name := jsonFieldName(kind.Field(i))
-		if name == "" {
-			continue
-		}
-		if _, ok := wanted[name]; !ok {
-			continue
-		}
-		out[name] = value.Field(i).Interface()
+func projectRowValue(value reflect.Value, selected []projectionField) map[string]any {
+	out := make(map[string]any, len(selected))
+	for _, field := range selected {
+		out[field.name] = value.Field(field.index).Interface()
 	}
 	return out
 }

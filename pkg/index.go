@@ -338,6 +338,49 @@ func (i *Index) currentGeneration() uint64 {
 	return i.generation
 }
 
+// ListVersion identifies the row set the list queries serve across this index
+// and every attached vault. Two versions are equal only when every served vault's
+// index holds the same generation, so a cache keyed on it cannot serve rows an
+// index change has superseded. It deliberately leaves out the age clock: Verify
+// advances verifiedAt without changing a row.
+type ListVersion struct {
+	generations []uint64
+}
+
+// Equal reports whether two versions name the same row set.
+func (v ListVersion) Equal(other ListVersion) bool {
+	return slices.Equal(v.generations, other.generations)
+}
+
+// ListVersion snapshots the generation of this index and every attached vault,
+// primary first. It reads the attached list under this index's read lock, on the
+// same lock order as unavailableAttached: this index first, then each attached.
+func (i *Index) ListVersion() ListVersion {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	generations := make([]uint64, 0, len(i.attached)+1)
+	generations = append(generations, i.generation)
+	for _, extra := range i.attached {
+		generations = append(generations, extra.currentGeneration())
+	}
+	return ListVersion{generations: generations}
+}
+
+// ListAgeSeconds reports the index age the list queries serve: the largest age
+// across this index and every attached vault. A cached list response reads it
+// fresh so index_age_seconds keeps advancing while the rows stand still.
+func (i *Index) ListAgeSeconds() int64 {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	age := ageSeconds(i.verifiedAt)
+	for _, extra := range i.attached {
+		extra.mu.RLock()
+		age = max(age, ageSeconds(extra.verifiedAt))
+		extra.mu.RUnlock()
+	}
+	return age
+}
+
 type indexSet map[string]map[int]struct{}
 
 func (s indexSet) add(key string, idx int) {

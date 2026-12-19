@@ -243,6 +243,7 @@ func handleListTasks(
 	index *vaultapi.Index,
 	store storage.PageStorage,
 	clock libtime.CurrentDateTime,
+	cache *listCache,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
@@ -282,9 +283,7 @@ func handleListTasks(
 			writeTaskList(w, index, items, excluded, age, fields)
 			return
 		}
-		items, _, age := index.QueryTasks(filter)
-		excluded := index.ExcludedTasks(vaultValues(query))
-		writeTaskList(w, index, items, excluded, age, fields)
+		writeCachedTaskList(w, index, cache, filter, fields, query)
 	}
 }
 
@@ -835,7 +834,8 @@ func registerAPIRoutes(
 	refs gitrest.RefClient,
 	changes []*stream.Hub,
 ) {
-	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, store, clock))
+	cache := newListCache()
+	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, store, clock, cache))
 	api.Path("/assignees").Methods(http.MethodGet).HandlerFunc(handleListAssignees(index))
 	api.Path("/vaults").Methods(http.MethodGet).HandlerFunc(handleListVaults(index))
 	api.Path("/tasks").Methods(http.MethodPost).HandlerFunc(handleCreateTask(deps))
