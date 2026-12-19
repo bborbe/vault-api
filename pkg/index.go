@@ -1937,6 +1937,7 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		BlockedByRaw:    blockedByRaw(page.Get("blocked_by")),
 		PrioritySet:     page.Get("priority") != nil,
 		FlagSetBy:       page.GetString("flag_set_by"),
+		ApprovedAt:      page.GetString("approved_at"),
 		Jira:            optionalString(page.GetString("jira")),
 		Stopped:         page.GetBool("stopped"),
 		StopDate:        page.GetTime("stop_date"),
@@ -1999,6 +2000,8 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		BlockedByRaw:    blockedByRaw(page.Get("blocked_by")),
 		PrioritySet:     page.Get("priority") != nil,
 		FlagSetBy:       page.GetString("flag_set_by"),
+		ApprovedAt:      page.GetString("approved_at"),
+		FlagSetAt:       page.GetTime("flag_set_at"),
 		Jira:            optionalString(page.GetString("jira")),
 		// Same fields GoalItem carries, for the same reason.
 		QuietCheckExempt: page.GetString("quiet_check_exempt"),
