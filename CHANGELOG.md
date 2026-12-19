@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.91.3
 
 - fix: **a zone-less `defer_date` (`2026-12-19T06:00:00`) now parses as local wall-clock time instead of reporting `defer_date_invalid`.** vault-api pinned `github.com/bborbe/vault-cli v0.206.1`, whose `FrontmatterMap.GetTime` delegates to `libtime.ParseTime` — a layout list with no zone-less form — so `TaskItem.DeferDate` stayed null and `defer_date_invalid` was true; the flagged tick then saw no defer and opened the row early. Bumped to `vault-cli v0.219.3`, which parses a zone-less value with `time.ParseInLocation(..., time.Local)` (`parseFrontmatterTime`). Tests: `pkg/index_test.go` (CET and CEST dates). Task: fde765d4-344a-435b-8197-076df556ce93
 
