@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -32,10 +33,62 @@ type Fingerprint struct {
 	NameHash uint64
 }
 
+// fingerprintEntry is one direct child of a page directory as the fingerprint
+// scan reports it.
+type fingerprintEntry struct {
+	Name    string
+	IsDir   bool
+	Size    int64
+	ModTime time.Time
+	// sizeKnown is false when the platform bulk scan returned no size for the
+	// entry (e.g. a symlink); the darwin scan fills those few entries with a
+	// single lstat so the result matches a per-entry stat.
+	sizeKnown bool
+}
+
+// scanFingerprintDir lists dir's direct children with their size and
+// modification time. On darwin the metadata is read in bulk with
+// getattrlistbulk (one syscall per buffer instead of one lstat per file);
+// elsewhere, or on any bulk failure, it falls back to os.ReadDir + Info.
+// Entries are returned sorted by name so the name digest is stable across
+// calls for the same set of pages.
+func scanFingerprintDir(dir string) []fingerprintEntry {
+	entries, err := bulkScanFingerprintDir(dir)
+	if err == nil {
+		return entries
+	}
+	return statFingerprintDir(dir)
+}
+
+// statFingerprintDir is the per-entry fallback: os.ReadDir plus one stat per
+// entry. It tolerates entries that vanish between the listing and the stat.
+func statFingerprintDir(dir string) []fingerprintEntry {
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	entries := make([]fingerprintEntry, 0, len(dirEntries))
+	for _, entry := range dirEntries {
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		entries = append(entries, fingerprintEntry{
+			Name:    entry.Name(),
+			IsDir:   entry.IsDir(),
+			Size:    info.Size(),
+			ModTime: info.ModTime(),
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	return entries
+}
+
 // PageFingerprint computes the Fingerprint of the directories the index reads.
-// It lists each directory once and stats each entry, with no recursion and no
-// file reads, mirroring what Build lists. A directory that cannot be read
-// contributes nothing: Build reports that failure itself.
+// It lists each directory once and reads each entry's size and modification
+// time, with no recursion and no file reads, mirroring what Build lists. A
+// directory that cannot be read contributes nothing: Build reports that failure
+// itself.
 func PageFingerprint(cfg Config) Fingerprint {
 	var fp Fingerprint
 	names := fnv.New64a()
@@ -45,28 +98,20 @@ func PageFingerprint(cfg Config) Fingerprint {
 		if dir == "" {
 			continue
 		}
-		entries, err := os.ReadDir(filepath.Join(cfg.VaultPath, dir))
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil {
+		for _, entry := range scanFingerprintDir(filepath.Join(cfg.VaultPath, dir)) {
+			if entry.IsDir || !strings.HasSuffix(entry.Name, ".md") {
 				continue
 			}
 			fp.Count++
-			fp.TotalSize += info.Size()
-			if info.ModTime().After(fp.MaxModTime) {
-				fp.MaxModTime = info.ModTime()
+			fp.TotalSize += entry.Size
+			if entry.ModTime.After(fp.MaxModTime) {
+				fp.MaxModTime = entry.ModTime
 			}
-			// os.ReadDir returns entries sorted by name, so the digest is stable
+			// The scan returns entries sorted by name, so the digest is stable
 			// across calls for the same set of pages.
 			_, _ = names.Write([]byte(dir))
 			_, _ = names.Write([]byte{0})
-			_, _ = names.Write([]byte(entry.Name()))
+			_, _ = names.Write([]byte(entry.Name))
 			_, _ = names.Write([]byte{0})
 		}
 	}

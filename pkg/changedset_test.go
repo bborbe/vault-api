@@ -738,4 +738,24 @@ var _ = Describe("Idle", func() {
 
 		Expect(index.Idle()).To(BeFalse())
 	})
+
+	It("IdleWith compares the caller's fingerprint against the applied one", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+
+		cfg := Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}
+		Expect(index.IdleWith(PageFingerprint(cfg))).To(BeTrue())
+
+		writeTask("completed")
+		Expect(index.IdleWith(PageFingerprint(cfg))).To(BeFalse())
+	})
 })
