@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.91.0
 
 - feat: **`GoalItem` and `TopicItem` carry `approved_at`, and `TopicItem` carries `flag_set_at`.** Projected from the same parsed page as the other row fields, so claude-supervisor's `flag-provenance --kind goal|topic --file` reads the approval record and instant off the typed row instead of losing them to the missing projection. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 467ac6ef-c1b5-4ebf-9959-eed5e616c9ef
 
