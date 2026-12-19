@@ -72,4 +72,39 @@ var _ = Describe("PageFingerprint", func() {
 		Expect(os.Remove(filepath.Join(root, "T", "b.md"))).To(Succeed())
 		Expect(vaultapi.PageFingerprint(cfg)).To(Equal(edited))
 	})
+
+	// A same-directory rename preserves the mtime and keeps the count, so
+	// without the name digest the fingerprint would read as idle and the tick
+	// would skip the rename — the old row would stay served and the new page
+	// would never be indexed.
+	It("moves when a page is renamed in place, although mtime and count stay", func() {
+		base := time.Unix(1_700_000_000, 0)
+		write("T/a.md", base)
+		before := vaultapi.PageFingerprint(cfg)
+
+		Expect(os.Rename(
+			filepath.Join(root, "T", "a.md"),
+			filepath.Join(root, "T", "b.md"),
+		)).To(Succeed())
+
+		after := vaultapi.PageFingerprint(cfg)
+		Expect(after.Count).To(Equal(before.Count))
+		Expect(after.MaxModTime.Equal(before.MaxModTime)).To(BeTrue())
+		Expect(after).NotTo(Equal(before))
+	})
+
+	// An unset page directory must not fall back to the vault root:
+	// filepath.Join(path, "") is the root itself, so a root-level markdown file
+	// would otherwise be folded into the digest and move the fingerprint on
+	// edits the index does not read.
+	It("ignores an unset page directory instead of reading the vault root", func() {
+		base := time.Unix(1_700_000_000, 0)
+		write("T/a.md", base)
+		write("root.md", base)
+		cfg.GoalsDir = ""
+		cfg.TopicsDir = ""
+
+		fp := vaultapi.PageFingerprint(cfg)
+		Expect(fp.Count).To(Equal(1))
+	})
 })

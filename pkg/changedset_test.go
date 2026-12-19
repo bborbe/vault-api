@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
@@ -573,5 +575,167 @@ var _ = Describe("RefreshChanged", func() {
 
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
+	})
+})
+
+// Idle is the fingerprint-keyed skip: it asks whether the working tree's page
+// directories changed since the last refresh applied them, so a HEAD move that
+// only commits pages the index already holds cannot force another diff.
+var _ = Describe("Idle", func() {
+	var (
+		ctx       context.Context
+		vaultPath string
+		store     storage.PageStorage
+		index     *Index
+	)
+
+	git := func(args ...string) string {
+		base := make([]string, 0, 4+len(args))
+		base = append(base, "--git-dir", filepath.Join(vaultPath, ".git"), "--work-tree", vaultPath)
+		cmd := exec.Command("git", append(base, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+		return strings.TrimSpace(string(out))
+	}
+
+	writeTask := func(status string) {
+		full := filepath.Join(vaultPath, "25 Tasks", "Alpha.md")
+		content := "---\ntitle: Alpha\nstatus: " + status + "\nphase: execution\n" +
+			"task_identifier: 11111111-1111-1111-1111-111111111111\n---\n"
+		Expect(os.WriteFile(full, []byte(content), 0o644)).To(Succeed())
+	}
+
+	commit := func(message string) {
+		git("add", "-A")
+		git("commit", "-q", "-m", message)
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-idle")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		for _, dir := range []string{"25 Tasks", "24 Goals", "23 Topics"} {
+			Expect(os.MkdirAll(filepath.Join(vaultPath, dir), 0o755)).To(Succeed())
+		}
+		git("init", "-q")
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		store = storage.NewPageStorage(storageConfig)
+		index = NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, NewNoopMetrics())
+	})
+
+	It("is false before the first refresh has recorded a fingerprint", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		Expect(index.Idle()).To(BeFalse())
+	})
+
+	It("is true after a refresh applies the current tree", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(index.Idle()).To(BeTrue())
+	})
+
+	// The defect this pins: a HEAD gate (`IndexedHead() == HEAD`) is false on
+	// most ticks of a git-ai-sync vault, because a commit moves HEAD every few
+	// seconds while the tree it committed is already indexed. The fingerprint is
+	// unchanged by a commit, so the skip still fires while HEAD has moved.
+	It("stays true when a commit moves HEAD with the working tree unchanged", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+
+		git("commit", "-q", "--allow-empty", "-m", "head move")
+		Expect(ResolveHead(vaultPath)).NotTo(Equal(index.IndexedHead()))
+
+		Expect(index.Idle()).To(BeTrue())
+	})
+
+	It("is false again when a page is written after the refresh", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Idle()).To(BeTrue())
+
+		writeTask("completed")
+
+		Expect(index.Idle()).To(BeFalse())
+	})
+
+	// A rename keeps the page count and (on a same-directory mv) the mtime, so
+	// the fingerprint must include the names or the skip would hide the rename.
+	It("is false again when a page is renamed in place", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Idle()).To(BeTrue())
+
+		Expect(os.Rename(
+			filepath.Join(vaultPath, "25 Tasks", "Alpha.md"),
+			filepath.Join(vaultPath, "25 Tasks", "Beta.md"),
+		)).To(Succeed())
+
+		Expect(index.Idle()).To(BeFalse())
+	})
+
+	// A page edited in a way that preserves its mtime and size moves no
+	// fingerprint field, so the recorded fingerprint must expire: after the
+	// backstop Idle() answers false and the loop runs a real diff.
+	It("is false again once the recorded fingerprint is older than the backstop", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Idle()).To(BeTrue())
+
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.DateTime(time.Now().Add(idleFingerprintBackstop)))
+		index.SetClock(clock)
+
+		Expect(index.Idle()).To(BeFalse())
+	})
+
+	// A full Build may read HEAD's export rather than the working tree, so it
+	// invalidates the recorded fingerprint: the next tick must run a real diff
+	// instead of letting Idle() skip against a stale value.
+	It("is false after a full Build invalidates the recorded fingerprint", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Idle()).To(BeTrue())
+
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		Expect(index.Idle()).To(BeFalse())
 	})
 })

@@ -507,9 +507,12 @@ func (a *application) skipIdleTick(
 	head string,
 	cursor *attachedScanCursor,
 ) bool {
-	if head == "" || head != cursor.lastHead {
+	if head == "" {
 		return false
 	}
+	// The cheap cadence and state checks come before Idle(): Idle() walks the
+	// page directories (one ReadDir plus a stat per page), and a tick that
+	// cannot skip on a cadence or pending-refresh ground should not pay it.
 	if time.Since(cursor.lastWalk) >= attachedPageStateBackstopInterval {
 		return false
 	}
@@ -523,8 +526,29 @@ func (a *application) skipIdleTick(
 	if !extra.index.Built() {
 		return false
 	}
+	// The skip is keyed on the working tree's own fingerprint, not on HEAD: on a
+	// git-ai-sync vault a commit moves HEAD every few seconds while the tree it
+	// committed is already indexed, so a HEAD comparison is false on most ticks
+	// and the skip almost never fires. Idle() compares the page directories'
+	// fingerprint against the one the last refresh applied.
+	if !extra.index.Idle() {
+		return false
+	}
+	logIdleSkip(head, extra.index.IndexedHead())
+	extra.index.MarkHeadCurrent(head)
 	extra.index.Verify()
 	return true
+}
+
+// logIdleSkip records a refresh tick that skipped its diff because the working
+// tree's fingerprint was unchanged since the last refresh. It is per-tick
+// internal-state detail, so it is gated at V(1) — a V0 line on every idle tick
+// would be always-on noise in production (glog V0 is for operator-visible
+// state changes, not the loop's per-tick decisions). The two heads make the
+// skip's independence from HEAD observable: on a git-ai-sync vault a commit
+// that lands between refreshes leaves head != indexed_head on the skip line.
+func logIdleSkip(head, indexedHead string) {
+	glog.V(1).Infof("skip: idle head=%s indexed_head=%s", head, indexedHead)
 }
 
 // scanAttachedPages returns the page state for one tick. When a previous state
@@ -535,22 +559,24 @@ func (a *application) skipIdleTick(
 // HEAD moved. A tick with neither due returns the state unchanged. It falls
 // back to the full ScanPageState walk when there is no previous state, the
 // backstop is due, or the diff cannot be computed (non-git vault, no indexed
-// head, git error). It reports whether the full walk ran.
+// head, git error). It reports whether the full walk ran and whether the tick
+// covered the working tree — a full walk or a worktree diff did, a no-op tick
+// or a tree-to-tree diff (committed content only) did not.
 func (a *application) scanAttachedPages(
 	ctx context.Context,
 	extra attachedVault,
 	state vaultapi.PageState,
 	cursor *attachedScanCursor,
-) (vaultapi.PageState, bool, error) {
+) (vaultapi.PageState, bool, bool, error) {
 	head := vaultapi.ResolveHead(extra.cfg.VaultPath)
 	if state != nil && time.Since(cursor.lastWalk) < attachedPageStateBackstopInterval {
-		if next, handled := scanIncremental(ctx, extra, state, head, cursor); handled {
-			return next, false, nil
+		if next, handled, covered := scanIncremental(ctx, extra, state, head, cursor); handled {
+			return next, false, covered, nil
 		}
 	}
 	next, err := vaultapi.ScanPageState(extra.cfg)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if head != "" {
 		cursor.lastHead = head
@@ -558,33 +584,37 @@ func (a *application) scanAttachedPages(
 	// The full walk already read every page, so it supersedes a due worktree
 	// diff; the next one is owed a full cadence from here.
 	cursor.lastWorktreeDiff = time.Now()
-	return next, true, nil
+	return next, true, true, nil
 }
 
 // scanIncremental handles a tick from the cheap changed-set paths and reports
 // whether it did. It reports false when the full walk must run instead: a due
 // worktree diff whose git command failed or has no base, a moved HEAD whose
 // tree diff failed, or a vault with no resolvable HEAD. When neither diff is
-// due and HEAD is unchanged it returns state itself with handled true.
+// due and HEAD is unchanged it returns state itself with handled true. covered
+// reports whether the tick read the working tree: the worktree diff does, the
+// no-op and tree-diff paths do not.
 func scanIncremental(
 	ctx context.Context,
 	extra attachedVault,
 	state vaultapi.PageState,
 	head string,
 	cursor *attachedScanCursor,
-) (vaultapi.PageState, bool) {
+) (vaultapi.PageState, bool, bool) {
 	worktreeDue := cursor.lastWorktreeDiff.IsZero() ||
 		time.Since(cursor.lastWorktreeDiff) >= attachedWorktreeDiffInterval
 	if worktreeDue {
-		return scanWorktreeDiff(ctx, extra, state, head, cursor)
+		next, handled := scanWorktreeDiff(ctx, extra, state, head, cursor)
+		return next, handled, handled
 	}
 	if head == "" || cursor.lastHead == "" {
-		return nil, false
+		return nil, false, false
 	}
 	if head == cursor.lastHead {
-		return state, true
+		return state, true, false
 	}
-	return scanTreeDiff(ctx, extra, state, head, cursor)
+	next, handled := scanTreeDiff(ctx, extra, state, head, cursor)
+	return next, handled, false
 }
 
 // scanWorktreeDiff runs the worktree diff and untracked scan (ChangedSet) and
@@ -656,7 +686,11 @@ func (a *application) attachedTick(
 	unavailable *bool,
 	cursor *attachedScanCursor,
 ) vaultapi.PageState {
-	next, walked, err := a.scanAttachedPages(ctx, extra, state, cursor)
+	// Captured before the scan reads anything: a write that lands while this tick
+	// applies its pages then leaves the next tick's fingerprint different from the
+	// recorded one, so it is applied there instead of being skipped.
+	fingerprint := vaultapi.PageFingerprint(extra.cfg)
+	next, walked, covered, err := a.scanAttachedPages(ctx, extra, state, cursor)
 	if err != nil {
 		// A permission denial is not a transient read failure: the tree stays
 		// unreachable for as long as the grant is missing, so the index will never
@@ -686,7 +720,10 @@ func (a *application) attachedTick(
 	}
 	if state == nil {
 		// First successful scan after a failed startup scan: rebuild rather than
-		// diff against nothing and publish a row per page.
+		// diff against nothing and publish a row per page. The build invalidates
+		// the recorded fingerprint (it may have read HEAD's export rather than the
+		// working tree), so nothing is remembered here: the next tick runs a real
+		// diff and records the fingerprint it applied.
 		a.rebuildAttached(ctx, extra, unavailable)
 		cursor.lastFull = time.Now()
 		return next
@@ -718,6 +755,15 @@ func (a *application) attachedTick(
 		}
 		cursor.lastFull = time.Now()
 		return next
+	}
+	// The incremental path does not go through RefreshChanged (that runs only on
+	// the backstop), so record the fingerprint here — but only when this tick
+	// actually read the working tree (a full walk or a worktree diff). A no-op
+	// tick or a tree-to-tree diff did not see uncommitted edits, so recording the
+	// pre-scan fingerprint there would let Idle() skip a tree the index has not
+	// caught up with.
+	if covered {
+		extra.index.RememberFingerprint(fingerprint)
 	}
 	extra.index.Verify()
 	return next
@@ -1176,6 +1222,7 @@ func (a *application) refresh(
 					ctx,
 					index,
 					store,
+					current,
 					&lastRebuild,
 					&lastDiff,
 					a.ChangedSetMinInterval.Duration(),
@@ -1224,6 +1271,7 @@ func rebuildOrVerify(
 	ctx context.Context,
 	index *vaultapi.Index,
 	store storage.PageStorage,
+	head string,
 	lastRebuild *time.Time,
 	lastDiff *time.Time,
 	minDiffInterval time.Duration,
@@ -1243,6 +1291,19 @@ func rebuildOrVerify(
 	// skipped — the outage the verify exists to prevent.
 	if minDiffInterval > 0 && time.Since(*lastDiff) < minDiffInterval {
 		index.Verify()
+		return
+	}
+	// The working tree's own fingerprint gates the diff: when it matches the one
+	// the last refresh applied, nothing has been written since — a git-ai-sync
+	// commit that only moves HEAD re-lists pages the index already holds — so the
+	// diff is skipped. The cadence clock still advances so the fingerprint walk
+	// runs at the diff's interval rather than on every poll tick. PendingRefresh()
+	// is checked first: it is cheap, and a pending retry must never be skipped.
+	if !index.PendingRefresh() && index.Idle() {
+		logIdleSkip(head, index.IndexedHead())
+		index.MarkHeadCurrent(head)
+		index.Verify()
+		*lastDiff = time.Now()
 		return
 	}
 	*lastDiff = time.Now()

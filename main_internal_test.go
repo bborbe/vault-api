@@ -665,7 +665,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 })
 
 var _ = Describe("skipIdleTick", func() {
-	It("skips only when HEAD matches the state and every cadence is fresh", func() {
+	It("skips only when the working tree is idle and every cadence is fresh", func() {
 		ctx := context.Background()
 		root := GinkgoT().TempDir()
 		for _, dir := range []string{"T", "G", "P"} {
@@ -679,6 +679,8 @@ var _ = Describe("skipIdleTick", func() {
 		store := storage.NewPageStorage(storageConfig)
 		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
 		Expect(index.Build(ctx, store)).To(Succeed())
+		// The skip is keyed on the working-tree fingerprint, not on HEAD.
+		index.RememberFingerprint(vaultapi.PageFingerprint(cfg))
 		app := &application{}
 		extra := attachedVault{index: index, store: store, cfg: cfg}
 		cursor := attachedScanCursor{
@@ -691,7 +693,9 @@ var _ = Describe("skipIdleTick", func() {
 		// No git repository exists here: a skipped tick must not shell out to git.
 		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeTrue())
 		Expect(app.skipIdleTick(extra, "", &cursor)).To(BeFalse())
-		Expect(app.skipIdleTick(extra, "89abcdef", &cursor)).To(BeFalse())
+		// A HEAD move alone no longer defeats the skip: the fingerprint is what
+		// decides, so the same idle tree skips under a new HEAD too.
+		Expect(app.skipIdleTick(extra, "89abcdef", &cursor)).To(BeTrue())
 
 		cursor.lastWorktreeDiff = time.Time{}
 		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
@@ -703,6 +707,89 @@ var _ = Describe("skipIdleTick", func() {
 		cursor.lastWalk = time.Now()
 		cursor.lastFull = time.Now().Add(-attachedFullRebuildInterval)
 		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+	})
+
+	// The attached loop applies a page change incrementally (ApplyPageChange),
+	// which never goes through RefreshChanged — that runs only on the 10-minute
+	// backstop. Without recording the fingerprint on the incremental path, Idle()
+	// would stay false until the backstop and the skip would never fire again.
+	It("records the fingerprint after an incremental attached tick so the skip fires again", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		git := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), string(out))
+		}
+		git("init", "-q")
+		write := func(status string) {
+			Expect(os.WriteFile(
+				filepath.Join(root, "T", "A.md"),
+				[]byte("---\ntitle: A\nstatus: "+status+"\nphase: execution\n---\n"),
+				0o600,
+			)).To(Succeed())
+		}
+		write("next")
+		git("add", "-A")
+		git("commit", "-q", "-m", "base")
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		store := storage.NewPageStorage(storageConfig)
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Idle()).To(BeTrue())
+
+		state, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		write("completed")
+		app := &application{}
+		extra := attachedVault{index: index, store: store, cfg: cfg}
+		unavail := false
+		head := vaultapi.ResolveHead(root)
+		cursor := attachedScanCursor{
+			lastFull:         time.Now(),
+			lastWalk:         time.Now(),
+			lastWorktreeDiff: time.Now(),
+			lastHead:         head,
+		}
+		// No-op incremental tick: HEAD unchanged and the worktree diff is not due,
+		// so the uncommitted edit is not read. The tick must not record the
+		// pre-scan fingerprint — Idle() must stay false against the unseen edit.
+		next := app.attachedTick(ctx, extra, state, &unavail, &cursor)
+		Expect(next).NotTo(BeNil())
+		Expect(index.Idle()).To(BeFalse())
+		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("next"))
+
+		// A worktree-due tick reads the working tree, applies the edit, and only
+		// then records the fingerprint.
+		cursor.lastWorktreeDiff = time.Time{}
+		next = app.attachedTick(ctx, extra, state, &unavail, &cursor)
+		Expect(next).NotTo(BeNil())
+		Expect(index.Idle()).To(BeTrue())
+		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("completed"))
+
+		git("add", "-A")
+		git("commit", "-q", "-m", "page edit")
+		cursor.lastWalk = time.Now()
+		cursor.lastWorktreeDiff = time.Now()
+		cursor.lastFull = time.Now()
+		Expect(app.skipIdleTick(extra, head, &cursor)).To(BeTrue())
 	})
 })
 
