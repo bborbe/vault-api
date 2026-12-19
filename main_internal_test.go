@@ -844,3 +844,36 @@ var _ = Describe("attachedWarmAndRefresh", func() {
 		Eventually(done, 5*time.Second).Should(Receive())
 	})
 })
+
+var _ = Describe("rebuildOrVerify", func() {
+	// The refresh tick runs its fingerprint walk and diff under refreshTickDeadline:
+	// a tick that hits the deadline returns without the full-build fallback, so a
+	// loaded host's slow filesystem walk cannot block the loop or trigger a rebuild.
+	It("returns without a rebuild when the tick deadline is exceeded", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		store := storage.NewPageStorage(storageConfig)
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		index.RememberFingerprint(vaultapi.PageFingerprint(cfg))
+
+		previous := refreshTickDeadline
+		refreshTickDeadline = time.Nanosecond
+		DeferCleanup(func() { refreshTickDeadline = previous })
+
+		lastRebuild := time.Now().Add(-time.Hour)
+		lastDiff := time.Time{}
+		rebuildOrVerify(ctx, index, store, "01234567", &lastRebuild, &lastDiff, 0)
+
+		Expect(lastDiff).NotTo(BeZero())
+		Expect(lastRebuild).To(BeTemporally("~", time.Now().Add(-time.Hour), time.Second))
+	})
+})

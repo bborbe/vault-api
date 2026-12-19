@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the refresh tick runs under an 8 s deadline so a loaded host's slow filesystem walks cannot hold the loop for 10–30 s.** On v0.91.4 at host load 18–28 the log held 15 `refresh:` ticks over 10 s (max `took=31.687s`); all were `Index.RefreshChanged` ticks and two had 0 changed pages, so the time was in the page-directory fingerprint walk (`PageFingerprint`, called twice per non-idle tick — once in `Index.Idle()` and again at the start of `RefreshChanged`) plus the two git subprocesses over the same tree, stretched by host contention. `PageFingerprintContext` now checks ctx between entries and returns `ctx.Err()`, `Index.IdleContext` exposes the deadline-aware idle check, and `RefreshChanged` checks ctx before each page apply and wraps a cancelled diff as the ctx error; `rebuildOrVerify` and the attached backstop run the tick under `refreshTickDeadline` (8 s) and treat a deadline-exceeded tick as transient (log + `Verify()`, no full-build fallback) so the next tick retries. Change set: `main.go`, `pkg/fingerprint.go`, `pkg/index.go`, `pkg/changedset.go`, `pkg/fingerprint_test.go`, `pkg/changedset_test.go`, `main_internal_test.go`, `CHANGELOG.md`. Task: 7b10f10a-6584-4f45-9b11-327dc3fc62fc
+
 ## v0.91.4
 
 - fix: **a zone-less `defer_date` resolves against the host zone, not the process's `time.Local`.** `bborbe/service`'s `service.Main` sets `time.Local = time.UTC` at startup, so the row read added in v0.91.3 parsed `2026-12-19T06:00:00` as 06:00 UTC (07:00 CET, 08:00 CEST) instead of the operator's wall clock. `deferDate` now reads a zone-less ISO datetime in the host zone (`TZ` when set, else `/etc/localtime`), so `TaskItem.DeferDate` renders `2026-12-19T06:00:00+01:00` (CET) and `2026-07-01T06:00:00+02:00` (CEST); every other shape keeps vault-cli's parse. Change set: `pkg/deferdate.go`, `pkg/index.go`, `pkg/deferdate_internal_test.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: fde765d4-344a-435b-8197-076df556ce93

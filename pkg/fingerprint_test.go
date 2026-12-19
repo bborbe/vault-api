@@ -5,6 +5,8 @@
 package vaultapi_test
 
 import (
+	"context"
+	stderrors "errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -106,5 +108,42 @@ var _ = Describe("PageFingerprint", func() {
 
 		fp := vaultapi.PageFingerprint(cfg)
 		Expect(fp.Count).To(Equal(1))
+	})
+})
+
+var _ = Describe("PageFingerprintContext", func() {
+	var (
+		root string
+		cfg  vaultapi.Config
+	)
+
+	BeforeEach(func() {
+		var err error
+		root, err = os.MkdirTemp("", "vault-api-fp-ctx")
+		Expect(err).NotTo(HaveOccurred())
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		cfg = vaultapi.Config{VaultPath: root, TasksDir: "T", GoalsDir: "G", TopicsDir: "P"}
+	})
+
+	AfterEach(func() { _ = os.RemoveAll(root) })
+
+	It("returns the same fingerprint as PageFingerprint for a live context", func() {
+		Expect(os.WriteFile(filepath.Join(root, "T", "a.md"), []byte("x"), 0o600)).To(Succeed())
+		fp, err := vaultapi.PageFingerprintContext(context.Background(), cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fp).To(Equal(vaultapi.PageFingerprint(cfg)))
+	})
+
+	// The walk stats every page; a tick under a deadline must stop at the
+	// deadline instead of finishing the walk and only then noticing.
+	It("returns the context error when the deadline has already passed", func() {
+		Expect(os.WriteFile(filepath.Join(root, "T", "a.md"), []byte("x"), 0o600)).To(Succeed())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := vaultapi.PageFingerprintContext(ctx, cfg)
+		Expect(err).To(HaveOccurred())
+		Expect(stderrors.Is(err, context.Canceled)).To(BeTrue())
 	})
 })
