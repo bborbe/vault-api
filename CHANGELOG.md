@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **a zone-less `defer_date` (`2026-12-19T06:00:00`) now parses as local wall-clock time instead of reporting `defer_date_invalid`.** vault-api pinned `github.com/bborbe/vault-cli v0.206.1`, whose `FrontmatterMap.GetTime` delegates to `libtime.ParseTime` — a layout list with no zone-less form — so `TaskItem.DeferDate` stayed null and `defer_date_invalid` was true; the flagged tick then saw no defer and opened the row early. Bumped to `vault-cli v0.219.3`, which parses a zone-less value with `time.ParseInLocation(..., time.Local)` (`parseFrontmatterTime`). Tests: `pkg/index_test.go` (CET and CEST dates). Task: fde765d4-344a-435b-8197-076df556ce93
+
 ## v0.91.2
 
 - perf: **the task list response is memoised on the index version and the row projection resolves its field plan once per request.** `GET /api/v1/tasks` previously re-walked ~60 reflected struct fields per row (`projectRow`) and re-encoded every row on every poll — the top CPU consumer in the 2026-12-19 profile. `projectRows` now resolves one `projectionPlan` per row type (`sync.Map` keyed on `reflect.Type`) and reads each row through its slice element, and the serialised items body is cached per handler keyed on the canonical query plus `Index.ListVersion()` (the generations of the primary and every attached vault), so any index change — Build, Upsert, Remove, attached refresh — invalidates it. `index_age_seconds` is written fresh from `Index.ListAgeSeconds()`, `due=now` keys on the request instant so a clock advance cannot serve a stale due set, and `warnings`/`excluded` are recomputed per request so warning-only changes stay visible. Entries are bounded (32 entries, 32 MiB each, 64 MiB total) and a response above the per-entry cap is recomputed rather than cached; `fresh=1` bypasses the cache. Goals and topics share the faster projection. Change set: `pkg/index.go`, `pkg/handler/project.go`, `pkg/handler/list_cache.go`, `pkg/handler/handler.go`, `pkg/handler/list_cache_test.go`, `pkg/handler/list_cache_internal_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
