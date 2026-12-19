@@ -680,7 +680,7 @@ var _ = Describe("skipIdleTick", func() {
 		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
 		Expect(index.Build(ctx, store)).To(Succeed())
 		// The skip is keyed on the working-tree fingerprint, not on HEAD.
-		index.RememberFingerprint(vaultapi.PageFingerprint(cfg))
+		index.RememberFingerprint(vaultapi.PageFingerprint(ctx, cfg))
 		app := &application{}
 		extra := attachedVault{index: index, store: store, cfg: cfg}
 		cursor := attachedScanCursor{
@@ -691,22 +691,22 @@ var _ = Describe("skipIdleTick", func() {
 		}
 
 		// No git repository exists here: a skipped tick must not shell out to git.
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeTrue())
-		Expect(app.skipIdleTick(extra, "", &cursor)).To(BeFalse())
+		Expect(app.skipIdleTick(ctx, extra, "01234567", &cursor)).To(BeTrue())
+		Expect(app.skipIdleTick(ctx, extra, "", &cursor)).To(BeFalse())
 		// A HEAD move alone no longer defeats the skip: the fingerprint is what
 		// decides, so the same idle tree skips under a new HEAD too.
-		Expect(app.skipIdleTick(extra, "89abcdef", &cursor)).To(BeTrue())
+		Expect(app.skipIdleTick(ctx, extra, "89abcdef", &cursor)).To(BeTrue())
 
 		cursor.lastWorktreeDiff = time.Time{}
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+		Expect(app.skipIdleTick(ctx, extra, "01234567", &cursor)).To(BeFalse())
 
 		cursor.lastWorktreeDiff = time.Now()
 		cursor.lastWalk = time.Now().Add(-attachedPageStateBackstopInterval)
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+		Expect(app.skipIdleTick(ctx, extra, "01234567", &cursor)).To(BeFalse())
 
 		cursor.lastWalk = time.Now()
 		cursor.lastFull = time.Now().Add(-attachedFullRebuildInterval)
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+		Expect(app.skipIdleTick(ctx, extra, "01234567", &cursor)).To(BeFalse())
 	})
 
 	// The attached loop applies a page change incrementally (ApplyPageChange),
@@ -749,7 +749,7 @@ var _ = Describe("skipIdleTick", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 
 		state, err := vaultapi.ScanPageState(cfg)
 		Expect(err).NotTo(HaveOccurred())
@@ -769,7 +769,7 @@ var _ = Describe("skipIdleTick", func() {
 		// pre-scan fingerprint — Idle() must stay false against the unseen edit.
 		next := app.attachedTick(ctx, extra, state, &unavail, &cursor)
 		Expect(next).NotTo(BeNil())
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(ctx)).To(BeFalse())
 		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("next"))
@@ -779,7 +779,7 @@ var _ = Describe("skipIdleTick", func() {
 		cursor.lastWorktreeDiff = time.Time{}
 		next = app.attachedTick(ctx, extra, state, &unavail, &cursor)
 		Expect(next).NotTo(BeNil())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("completed"))
@@ -789,7 +789,7 @@ var _ = Describe("skipIdleTick", func() {
 		cursor.lastWalk = time.Now()
 		cursor.lastWorktreeDiff = time.Now()
 		cursor.lastFull = time.Now()
-		Expect(app.skipIdleTick(extra, head, &cursor)).To(BeTrue())
+		Expect(app.skipIdleTick(ctx, extra, head, &cursor)).To(BeTrue())
 	})
 })
 
@@ -863,7 +863,7 @@ var _ = Describe("rebuildOrVerify", func() {
 		store := storage.NewPageStorage(storageConfig)
 		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
 		Expect(index.Build(ctx, store)).To(Succeed())
-		index.RememberFingerprint(vaultapi.PageFingerprint(cfg))
+		index.RememberFingerprint(vaultapi.PageFingerprint(ctx, cfg))
 
 		previous := refreshTickDeadline
 		refreshTickDeadline = time.Nanosecond

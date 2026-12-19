@@ -491,7 +491,7 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 					continue
 				}
 				head := vaultapi.ResolveHead(extra.cfg.VaultPath)
-				if a.skipIdleTick(extra, head, &cursor) {
+				if a.skipIdleTick(ctx, extra, head, &cursor) {
 					lastScan = time.Now()
 					continue
 				}
@@ -512,6 +512,7 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 // Skipping costs no git child: ResolveHead reads .git/HEAD directly, unlike the
 // git-status TreeIdle check this replaces.
 func (a *application) skipIdleTick(
+	ctx context.Context,
 	extra attachedVault,
 	head string,
 	cursor *attachedScanCursor,
@@ -540,7 +541,7 @@ func (a *application) skipIdleTick(
 	// committed is already indexed, so a HEAD comparison is false on most ticks
 	// and the skip almost never fires. Idle() compares the page directories'
 	// fingerprint against the one the last refresh applied.
-	if !extra.index.Idle() {
+	if !extra.index.Idle(ctx) {
 		return false
 	}
 	logIdleSkip(head, extra.index.IndexedHead())
@@ -698,7 +699,7 @@ func (a *application) attachedTick(
 	// Captured before the scan reads anything: a write that lands while this tick
 	// applies its pages then leaves the next tick's fingerprint different from the
 	// recorded one, so it is applied there instead of being skipped.
-	fingerprint := vaultapi.PageFingerprint(extra.cfg)
+	fingerprint := vaultapi.PageFingerprint(ctx, extra.cfg)
 	next, walked, covered, err := a.scanAttachedPages(ctx, extra, state, cursor)
 	if err != nil {
 		// A permission denial is not a transient read failure: the tree stays
@@ -761,10 +762,13 @@ func (a *application) attachedTick(
 		tickCtx, cancel := context.WithTimeout(ctx, refreshTickDeadline)
 		_, _, err := extra.index.RefreshChanged(tickCtx, extra.store)
 		cancel()
-		if err != nil &&
-			!stderrors.Is(err, vaultapi.ErrPartialRefresh) &&
-			!stderrors.Is(err, context.DeadlineExceeded) &&
-			!stderrors.Is(err, context.Canceled) {
+		if tickDeadlineExceeded(err) {
+			// A tick cancelled at its deadline is transient: leave lastFull
+			// untouched so the next tick retries the backstop instead of waiting
+			// out the 10-minute interval.
+			return next
+		}
+		if err != nil && !stderrors.Is(err, vaultapi.ErrPartialRefresh) {
 			a.rebuildAttached(ctx, extra, unavailable)
 		}
 		cursor.lastFull = time.Now()

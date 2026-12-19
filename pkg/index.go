@@ -3099,8 +3099,8 @@ const idleFingerprintBackstop = 10 * time.Minute
 // already indexed, so a HEAD comparison (`IndexedHead() == HEAD`) is false on
 // most ticks and never skips. Comparing the page directories instead asks the
 // question that matters — has anything been written since the last refresh.
-func (i *Index) Idle() bool {
-	idle, err := i.IdleContext(context.Background())
+func (i *Index) Idle(ctx context.Context) bool {
+	idle, err := i.IdleContext(ctx)
 	if err != nil {
 		return false
 	}

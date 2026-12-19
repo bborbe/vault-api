@@ -42,9 +42,11 @@ const fingerprintCtxCheckInterval = 256
 // PageFingerprint computes the Fingerprint of the directories the index reads.
 // It lists each directory once and stats each entry, with no recursion and no
 // file reads, mirroring what Build lists. A directory that cannot be read
-// contributes nothing: Build reports that failure itself.
-func PageFingerprint(cfg Config) Fingerprint {
-	fp, _ := PageFingerprintContext(context.Background(), cfg)
+// contributes nothing: Build reports that failure itself. An interrupted walk
+// returns a partial fingerprint; callers that need the error use
+// PageFingerprintContext.
+func PageFingerprint(ctx context.Context, cfg Config) Fingerprint {
+	fp, _ := PageFingerprintContext(ctx, cfg)
 	return fp
 }
 

@@ -358,24 +358,11 @@ func (i *Index) RefreshChanged(
 	}
 	work := i.refreshWork(pages, current)
 
-	parsed, failedSet, err := i.applyChangedWork(ctx, store, work)
-	if err != nil {
-		return 0, 0, err
+	parsed, failedSet, applyErr := i.applyChangedWork(ctx, store, work)
+	i.rememberRefreshSeen(current, failedSet, len(work)-parsed)
+	if applyErr != nil {
+		return 0, 0, applyErr
 	}
-	// refreshSeen must keep the pages that failed: the next tick's diff will not name
-	// them (the file is committed and unchanged), so dropping them here would retire
-	// the only thing that could ever re-read them.
-	nextSeen := make(map[changedPage]struct{}, len(current)+len(failedSet))
-	for page := range current {
-		nextSeen[page] = struct{}{}
-	}
-	for page := range failedSet {
-		nextSeen[page] = struct{}{}
-	}
-	i.mu.Lock()
-	i.refreshSeen = nextSeen
-	i.refreshFailed = len(failedSet)
-	i.mu.Unlock()
 	i.markRefreshed(head)
 	i.RememberFingerprint(fingerprint)
 
@@ -396,6 +383,32 @@ func (i *Index) RefreshChanged(
 		)
 	}
 	return len(work), parsed, nil
+}
+
+// rememberRefreshSeen records the pages this tick's diff covered and the count
+// of pages it did not apply. refreshSeen must keep the pages that failed — and,
+// after a tick cancelled at its deadline, the pages it did not reach: the next
+// tick's diff will not name them (the file is committed and unchanged), so
+// dropping them here would retire the only thing that could ever re-read them.
+// refreshFailed counts every page this tick did not apply, so a deadline-
+// interrupted tick leaves PendingRefresh() true and the next tick retries at
+// once instead of waiting out the idle gate.
+func (i *Index) rememberRefreshSeen(
+	current map[changedPage]struct{},
+	failedSet map[changedPage]struct{},
+	unapplied int,
+) {
+	nextSeen := make(map[changedPage]struct{}, len(current)+len(failedSet))
+	for page := range current {
+		nextSeen[page] = struct{}{}
+	}
+	for page := range failedSet {
+		nextSeen[page] = struct{}{}
+	}
+	i.mu.Lock()
+	i.refreshSeen = nextSeen
+	i.refreshFailed = unapplied
+	i.mu.Unlock()
 }
 
 // applyChangedWork applies the tick's work set and returns how many pages were

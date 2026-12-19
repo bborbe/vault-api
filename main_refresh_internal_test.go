@@ -166,7 +166,7 @@ var _ = Describe("rebuildOrVerify", func() {
 		lastDiff = time.Time{}
 		rebuildOrVerify(ctx, index, store, headAfter, &lastRebuild, &lastDiff, 0)
 
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 		Expect(index.IndexedHead()).To(Equal(indexedBefore))
 	})
 
@@ -190,10 +190,10 @@ var _ = Describe("rebuildOrVerify", func() {
 			&lastDiff,
 			0,
 		)
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 
 		writeTask("completed")
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(ctx)).To(BeFalse())
 
 		lastDiff = time.Time{}
 		rebuildOrVerify(
@@ -210,7 +210,7 @@ var _ = Describe("rebuildOrVerify", func() {
 		Expect(invalid).To(BeEmpty())
 		Expect(ok).To(BeTrue())
 		Expect(item.Status).To(Equal("completed"))
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(ctx)).To(BeTrue())
 	})
 })
 
