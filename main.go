@@ -134,6 +134,7 @@ type application struct {
 	TasksDir       string `required:"false" arg:"tasks-dir"               env:"TASKS_DIR"               usage:"task directory inside the vault"                                                                                                                                                                                               default:"25 Tasks"`
 	GoalsDir       string `required:"false" arg:"goals-dir"               env:"GOALS_DIR"               usage:"goal directory inside the vault"                                                                                                                                                                                               default:"24 Goals"`
 	TopicsDir      string `required:"false" arg:"topics-dir"              env:"TOPICS_DIR"              usage:"topic directory inside the vault"                                                                                                                                                                                              default:"23 Topics"`
+	ObjectivesDir  string `required:"false" arg:"objectives-dir"          env:"OBJECTIVES_DIR"          usage:"objective directory inside the vault; empty disables GET /api/v1/objectives"                                                                                                                                                   default:"22 Objectives"`
 	DecisionsDir   string `required:"false" arg:"decisions-dir"           env:"DECISIONS_DIR"           usage:"decision record directory inside the vault; empty disables GET /api/v1/decisions/{name}"                                                                                                                                       default:"40 Decisions"`
 	DailyDir       string `required:"false" arg:"daily-dir"               env:"DAILY_DIR"               usage:"daily-note directory inside the vault; empty disables PUT /api/v1/daily-notes"                                                                                                                                                 default:"60 Periodic Notes/Daily"`
 	GatewaySecret  string `required:"false" arg:"gateway-secret"          env:"GATEWAY_SECRET"          usage:"Secret required in X-Gateway-Secret on inbound /api/v1/* requests. Empty = the inbound gate is open. The outbound git-rest credential is GIT_REST_SECRET, which falls back to this value."                                                                                   display:"length"`
@@ -305,12 +306,13 @@ func (a *application) attachedVaults(
 			continue
 		}
 		cfg := vaultapi.Config{
-			VaultPath:    vault.Path,
-			VaultName:    vault.Name,
-			TasksDir:     vault.GetTasksDir(),
-			GoalsDir:     vault.GetGoalsDir(),
-			TopicsDir:    vault.GetTopicsDir(),
-			DecisionsDir: decisionsDirDefault,
+			VaultPath:     vault.Path,
+			VaultName:     vault.Name,
+			TasksDir:      vault.GetTasksDir(),
+			GoalsDir:      vault.GetGoalsDir(),
+			TopicsDir:     vault.GetTopicsDir(),
+			ObjectivesDir: vault.GetObjectivesDir(),
+			DecisionsDir:  decisionsDirDefault,
 		}
 		storageConfig := storage.DefaultConfig()
 		storageConfig.TasksDir = cfg.TasksDir
@@ -926,14 +928,15 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	store := vaultapi.NewCountingPageStorage(storage.NewPageStorage(storageConfig), metrics)
 
 	index := vaultapi.NewIndex(vaultapi.Config{
-		VaultPath:    a.VaultPath,
-		VaultName:    a.VaultName,
-		TasksDir:     a.TasksDir,
-		GoalsDir:     a.GoalsDir,
-		TopicsDir:    a.TopicsDir,
-		DecisionsDir: a.DecisionsDir,
-		DailyDir:     a.DailyDir,
-		StaleAfter:   a.StaleAfter.Duration(),
+		VaultPath:     a.VaultPath,
+		VaultName:     a.VaultName,
+		TasksDir:      a.TasksDir,
+		GoalsDir:      a.GoalsDir,
+		TopicsDir:     a.TopicsDir,
+		ObjectivesDir: a.ObjectivesDir,
+		DecisionsDir:  a.DecisionsDir,
+		DailyDir:      a.DailyDir,
+		StaleAfter:    a.StaleAfter.Duration(),
 	}, metrics)
 	changes := newChangeHub(index)
 	build, snapshots := a.warmIndex(ctx, index, store)
@@ -1196,10 +1199,11 @@ func (a *application) emitterFactory(
 				// The emitter stamps Vault on every task event, so it takes the
 				// routing slug rather than the reported display name. The index
 				// above keeps a.VaultName for its responses.
-				VaultName: a.eventVaultName(),
-				TasksDir:  a.TasksDir,
-				GoalsDir:  a.GoalsDir,
-				TopicsDir: a.TopicsDir,
+				VaultName:     a.eventVaultName(),
+				TasksDir:      a.TasksDir,
+				GoalsDir:      a.GoalsDir,
+				TopicsDir:     a.TopicsDir,
+				ObjectivesDir: a.ObjectivesDir,
 			},
 			vaultapi.NewGitDiffer(a.VaultPath),
 			taskPublisher,
@@ -1423,11 +1427,12 @@ func (a *application) watchRefresh(
 			index,
 			store,
 			vaultapi.WatchTargets(vaultapi.Config{
-				VaultPath: a.VaultPath,
-				VaultName: a.VaultName,
-				TasksDir:  a.TasksDir,
-				GoalsDir:  a.GoalsDir,
-				TopicsDir: a.TopicsDir,
+				VaultPath:     a.VaultPath,
+				VaultName:     a.VaultName,
+				TasksDir:      a.TasksDir,
+				GoalsDir:      a.GoalsDir,
+				TopicsDir:     a.TopicsDir,
+				ObjectivesDir: a.ObjectivesDir,
 			}),
 			a.RefreshInterval.Duration(),
 			onHead,

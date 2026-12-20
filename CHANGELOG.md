@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **the goal projection carries `objective`/`objectives`, every projection carries a strict-YAML-boolean `flag_yaml`, and `GET /api/v1/objectives` serves objective pages typed.** `GoalItem.Objective` and `GoalItem.Objectives` carry the goal page's `objective:`/`objectives:` entries raw (brackets kept, like `Themes`/`Topics`, always non-nil). `FlagYAML` on `TaskItem`/`GoalItem`/`TopicItem`/`ObjectiveItem` reports the page's `flag:` as a strict YAML boolean — a quoted `"true"` reads false, unlike `Flag`'s `GetBool` — matching claude-supervisor's `pkg.FlagAdmits(block, "task")`. `ObjectiveItem` serves `id`, `title`, `path`, `status`, `phase`, `phase_set`, `stated_share`, `flag`, `flag_yaml`, `flag_set_by`, `vault`, read on demand from the configured `22 Objectives` directory (`OBJECTIVES_DIR`). Change set: `pkg/model.go`, `pkg/index.go`, `pkg/objectives.go`, `pkg/objectives_test.go`, `pkg/handler/objectives.go`, `pkg/handler/objectives_test.go`, `pkg/handler/handler.go`, `pkg/handler/write.go`, `main.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 114f8fdf-925d-4cfc-a9eb-cb8fb52739eb
+
 ## v0.92.0
 
 - feat: **`TaskDocument`, `GoalDocument` and `TopicDocument` carry `wikilink_targets`.** Every `[[target]]` name the page's frontmatter values carry, deduplicated in key order (an alias or anchor suffix is dropped), computed by `frontmatterWikilinkTargets` from the parsed frontmatter map. A caller that treats any frontmatter wikilink as a link — claude-supervisor's `VaultAPIPage.WikilinkTargets()` — reads the typed field instead of rendering the untyped frontmatter map itself. Change set: `pkg/handler/wikilink_targets.go`, `pkg/handler/wikilink_targets_internal_test.go`, `pkg/handler/task_content.go`, `pkg/handler/task_content_test.go`, `pkg/handler/goal_topic_content.go`, `pkg/handler/goal_topic_content_test.go`, `CHANGELOG.md`. Task: bdbeede0-9ea4-4492-8eb1-6fc8a9f464d4
