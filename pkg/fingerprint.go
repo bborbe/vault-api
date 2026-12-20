@@ -150,7 +150,11 @@ func scanFingerprintDir(ctx context.Context, dir string) ([]fingerprintEntry, er
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
-	return statFingerprintDir(ctx, dir), nil
+	entries = statFingerprintDir(ctx, dir)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return entries, nil
 }
 
 // statFingerprintDir is the per-entry fallback: os.ReadDir plus one stat per

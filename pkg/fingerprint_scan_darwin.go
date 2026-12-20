@@ -32,7 +32,7 @@ const bulkScanBufferSize = 64 * 1024
 func bulkScanFingerprintDir(ctx context.Context, dir string) ([]fingerprintEntry, error) {
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY, 0)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrapf(ctx, err, "open %s failed", dir)
 	}
 	defer func() { _ = unix.Close(fd) }()
 

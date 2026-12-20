@@ -68,6 +68,25 @@ func buildBulkRecord(
 	return rec
 }
 
+// rawBulkRecord assembles a record from the returned size bits and the exact
+// bytes after the name reference, with the name placed at the end of the record
+// and no NUL terminator. It builds the malformed shapes the specs reject.
+func rawBulkRecord(name string, dirattr, fileattr uint32, afterRef []byte) []byte {
+	pos := attrRecordHeaderLen + attrReturnedSetLen
+	nameStart := pos + attrRefLen + len(afterRef)
+	rec := make([]byte, nameStart+len(name))
+	binary.LittleEndian.PutUint32(rec[0:], uint32(len(rec)))
+	ret := rec[attrRecordHeaderLen : attrRecordHeaderLen+attrReturnedSetLen]
+	binary.LittleEndian.PutUint32(ret[0:4], uint32(attrCMNName|attrCMNObjType|attrCMNModTime))
+	binary.LittleEndian.PutUint32(ret[8:12], dirattr)
+	binary.LittleEndian.PutUint32(ret[12:16], fileattr)
+	binary.LittleEndian.PutUint32(rec[pos:], uint32(nameStart-pos))
+	binary.LittleEndian.PutUint32(rec[pos+4:], uint32(len(name)))
+	copy(rec[nameStart:], name)
+	copy(rec[pos+attrRefLen:], afterRef)
+	return rec
+}
+
 var _ = Describe("parseBulkFingerprintRecord", func() {
 	ctx := context.Background()
 	base := time.Unix(1_700_000_000, 123_456_789)
@@ -127,6 +146,43 @@ var _ = Describe("parseBulkFingerprintRecord", func() {
 		rec := buildBulkRecord("a.md", 1, base, 1, false, true)
 		pos := attrRecordHeaderLen + attrReturnedSetLen
 		binary.LittleEndian.PutUint32(rec[pos+4:], 0)
+		_, err := parseBulkFingerprintRecord(ctx, rec)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("rejects a negative name-reference offset", func() {
+		rec := buildBulkRecord("a.md", 1, base, 1, false, true)
+		pos := attrRecordHeaderLen + attrReturnedSetLen
+		binary.LittleEndian.PutUint32(rec[pos:], uint32(0xFFFFFFFF))
+		_, err := parseBulkFingerprintRecord(ctx, rec)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("keeps a name that carries no NUL terminator", func() {
+		rec := rawBulkRecord("a.md", 0, 0, make([]byte, attrObjTypeLen+attrTimespecLen))
+		entry, err := parseBulkFingerprintRecord(ctx, rec)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(entry.Name).To(Equal("a.md"))
+	})
+
+	It("rejects a record truncated before the objtype", func() {
+		_, err := parseBulkFingerprintRecord(ctx, rawBulkRecord("a", 0, 0, nil))
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("rejects a record truncated before the modtime", func() {
+		_, err := parseBulkFingerprintRecord(ctx, rawBulkRecord("a", 0, 0, make([]byte, attrObjTypeLen)))
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("rejects a record truncated before a declared file size", func() {
+		rec := rawBulkRecord("a", 0, attrFileDataLength, make([]byte, attrObjTypeLen+attrTimespecLen))
+		_, err := parseBulkFingerprintRecord(ctx, rec)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("rejects a record truncated before a declared directory size", func() {
+		rec := rawBulkRecord("a", attrDirDataLength, 0, make([]byte, attrObjTypeLen+attrTimespecLen))
 		_, err := parseBulkFingerprintRecord(ctx, rec)
 		Expect(err).To(HaveOccurred())
 	})
