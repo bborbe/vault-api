@@ -28,6 +28,7 @@ var _ = Describe("Goal and topic content endpoints", func() {
 status: in_progress
 phase: execution
 priority: 2
+parent: "[[Parent Goal]]"
 ---
 Tags: [[Goal]] [[tooling]]
 
@@ -44,6 +45,7 @@ A goal read in full.
 	const topicPage = `---
 status: in_progress
 phase: execution
+goals: ["[[Linked Goal]]"]
 ---
 Tags: [[Topic]] [[tooling]]
 
@@ -147,6 +149,17 @@ Tags: [[Topic]] [[tooling]]
 			Expect(body.Body).To(ContainSubstring("## Impact"))
 		})
 
+		It("serves the frontmatter wikilink targets as a typed field", func() {
+			recorder := call("/api/v1/goals/" + firstID("/api/v1/goals") + "/content")
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+
+			var body struct {
+				WikilinkTargets []string `json:"wikilink_targets"`
+			}
+			Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+			Expect(body.WikilinkTargets).To(Equal([]string{"Parent Goal"}))
+		})
+
 		It("returns 404 for an unknown id", func() {
 			recorder := call("/api/v1/goals/does-not-exist/content")
 			Expect(recorder.Code).To(Equal(http.StatusNotFound))
@@ -173,6 +186,17 @@ Tags: [[Topic]] [[tooling]]
 				"Bring Keys Under the Manifest (seibert-brogrammers)",
 				"Managers Spawn Interactive Workers (private-personal)",
 			}))
+		})
+
+		It("serves the frontmatter wikilink targets as a typed field", func() {
+			recorder := call("/api/v1/topics/" + firstID("/api/v1/topics") + "/content")
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+
+			var body struct {
+				WikilinkTargets []string `json:"wikilink_targets"`
+			}
+			Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+			Expect(body.WikilinkTargets).To(Equal([]string{"Linked Goal"}))
 		})
 
 		It("does not carry members from outside the `## Goals` section", func() {

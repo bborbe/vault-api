@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **`TaskDocument`, `GoalDocument` and `TopicDocument` carry `wikilink_targets`.** Every `[[target]]` name the page's frontmatter values carry, deduplicated in key order (an alias or anchor suffix is dropped), computed by `frontmatterWikilinkTargets` from the parsed frontmatter map. A caller that treats any frontmatter wikilink as a link — claude-supervisor's `VaultAPIPage.WikilinkTargets()` — reads the typed field instead of rendering the untyped frontmatter map itself. Change set: `pkg/handler/wikilink_targets.go`, `pkg/handler/wikilink_targets_internal_test.go`, `pkg/handler/task_content.go`, `pkg/handler/task_content_test.go`, `pkg/handler/goal_topic_content.go`, `pkg/handler/goal_topic_content_test.go`, `CHANGELOG.md`. Task: bdbeede0-9ea4-4492-8eb1-6fc8a9f464d4
+
 ## v0.91.5
 
 - fix: **the refresh tick runs under an 8 s deadline so a loaded host's slow filesystem walks cannot hold the loop for 10–30 s.** On v0.91.4 at host load 18–28 the log held 15 `refresh:` ticks over 10 s (max `took=31.687s`); all were `Index.RefreshChanged` ticks and two had 0 changed pages, so the time was in the page-directory fingerprint walk (`PageFingerprint`, called twice per non-idle tick — once in `Index.Idle()` and again at the start of `RefreshChanged`) plus the two git subprocesses over the same tree, stretched by host contention. `PageFingerprintContext` now checks ctx between entries and returns `ctx.Err()`, `Index.IdleContext` exposes the deadline-aware idle check, and `RefreshChanged` checks ctx before each page apply and wraps a cancelled diff as the ctx error; `rebuildOrVerify` and the attached backstop run the tick under `refreshTickDeadline` (8 s) and treat a deadline-exceeded tick as transient (log + `Verify()`, no full-build fallback) so the next tick retries. Change set: `main.go`, `pkg/fingerprint.go`, `pkg/index.go`, `pkg/changedset.go`, `pkg/fingerprint_test.go`, `pkg/changedset_test.go`, `main_internal_test.go`, `CHANGELOG.md`. Task: 7b10f10a-6584-4f45-9b11-327dc3fc62fc
