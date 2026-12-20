@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -593,16 +594,12 @@ func readDocument(
 		})
 		return document{}, false
 	}
-	raw := []byte(string(page.Content))
-	frontmatter, err := storage.ParseFrontmatterMap(ctx, raw)
-	if err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-			"error":  "invalid_frontmatter",
-			"reason": err.Error(),
-			"path":   item.Path,
-		})
-		return document{}, false
-	}
+	raw := []byte(page.Content)
+	// ReadPage already parsed the frontmatter block; parsing the same bytes a
+	// second time (storage.ParseFrontmatterMap) doubled the YAML cost of every
+	// document read. Clone the parsed map because the write paths mutate
+	// document.frontmatter in place.
+	frontmatter := maps.Clone(page.RawMap())
 	return document{
 		item:        item,
 		raw:         raw,

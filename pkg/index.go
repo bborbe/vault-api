@@ -2279,13 +2279,29 @@ func (i *Index) RemoveTopic(path string) (TopicItem, bool) {
 
 // QueryTasks returns the tasks matching filter, the current warning count and
 // the index age in seconds.
+//
+// The attached vaults' rows are collected first and the combined slice is grown
+// once: appending them one index at a time made the slice grow and copy through
+// every capacity step on the full unfiltered list (0.75 s growslice + 0.39 s
+// typedslicecopy over a 30 s driven load, measured 2026-12-20).
 func (i *Index) QueryTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 	items, warnings, age := i.queryOwnTasks(filter)
-	for _, extra := range i.attachedIndexes() {
+	extras := i.attachedIndexes()
+	if len(extras) == 0 {
+		return items, warnings, age
+	}
+	parts := make([][]TaskItem, 0, len(extras))
+	total := len(items)
+	for _, extra := range extras {
 		extraItems, extraWarnings, extraAge := extra.queryOwnTasks(filter)
-		items = append(items, extraItems...)
+		parts = append(parts, extraItems)
+		total += len(extraItems)
 		warnings += extraWarnings
 		age = max(age, extraAge)
+	}
+	items = slices.Grow(items, total-len(items))
+	for _, part := range parts {
+		items = append(items, part...)
 	}
 	return items, warnings, age
 }
