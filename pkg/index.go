@@ -3099,15 +3099,30 @@ const idleFingerprintBackstop = 10 * time.Minute
 // already indexed, so a HEAD comparison (`IndexedHead() == HEAD`) is false on
 // most ticks and never skips. Comparing the page directories instead asks the
 // question that matters — has anything been written since the last refresh.
-func (i *Index) Idle() bool {
+func (i *Index) Idle(ctx context.Context) bool {
+	idle, err := i.IdleContext(ctx)
+	if err != nil {
+		return false
+	}
+	return idle
+}
+
+// IdleContext is Idle under a deadline: the fingerprint walk stops when ctx is
+// done and reports ctx.Err() instead of comparing a partial walk. A caller that
+// hits the deadline knows the tree state is unknown for this tick.
+func (i *Index) IdleContext(ctx context.Context) (bool, error) {
 	i.mu.RLock()
 	fp, at, ok := i.appliedFingerprint, i.appliedFingerprintAt, i.appliedFingerprintSet
 	now := i.clock.Now().Time()
 	i.mu.RUnlock()
 	if !ok || now.Sub(at) >= idleFingerprintBackstop {
-		return false
+		return false, nil
 	}
-	return PageFingerprint(i.cfg) == fp
+	current, err := PageFingerprintContext(ctx, i.cfg)
+	if err != nil {
+		return false, err
+	}
+	return current == fp, nil
 }
 
 // RememberFingerprint records the fingerprint the index content now corresponds
