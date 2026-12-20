@@ -85,6 +85,10 @@ type writeDeps struct {
 	// in. It comes from the index config on the same terms as dailyDir; an empty
 	// value disables GET /api/v1/decisions/{name}.
 	decisionsDir string
+	// objectivesDir is the vault-relative directory the objective pages live in.
+	// It comes from the index config on the same terms as decisionsDir; an empty
+	// value disables GET /api/v1/objectives.
+	objectivesDir string
 	// docCache memoises the serialised working-tree task document keyed on the
 	// page's path, size and mtime. A nil cache disables it.
 	docCache *documentCache
