@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- test: **ownership grep CI guard for PW and PS.** `ownership_grep_guard_test.go` fails `make precommit` / CI when a non-exempt tracked file matches the canonical `wezterm cli` (PW) pattern or writes to a `~/.claude/state` folder (PS write-primitive probe); vault-api owns no state folder, so every resolved state write is a violation. `Makefile` adds a `test-ownership-guard` target with `-count=1` because the guard shells out to `git grep`, which Go's test cache cannot see. Change set: `ownership_grep_guard_test.go`, `Makefile`, `CHANGELOG.md`. Task: a2615f02-52fa-42ab-bd72-802ca0d7d02a
+
 ## v0.92.3
 
 - perf: **the attached refresh tick computes the page-directory fingerprint once instead of twice.** In the busy-fleet 30 s profile of v0.92.2 `PageFingerprintContext` was 3.01 s of 6.01 s (50%): `skipIdleTick` walked the page directories for `IdleContext` (1.44 s) and `attachedTick` walked them again for the pre-scan fingerprint (1.24 s). `skipIdleTick` now returns the fingerprint it computed (`Index.IdleWith(fp)` replaces the internal `Idle` walk there) and `attachedTick` reuses it through a new `tickFingerprint` helper — falling back to its own deadline-bounded walk only when `skipIdleTick` returned before computing one or its walk hit `refreshTickDeadline`. Change set: `main.go`, `pkg/index.go`, `main_internal_test.go`, `pkg/changedset_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
