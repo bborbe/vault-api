@@ -37,6 +37,10 @@ type Config struct {
 	// TopicsDir is the directory the topic pages live in. Empty disables topic
 	// indexing, which is what a caller that only serves tasks and goals wants.
 	TopicsDir string
+	// ObjectivesDir is the directory the objective pages live in. Empty disables
+	// the objectives read route, which is what a caller that serves no objectives
+	// should not mount a read surface for.
+	ObjectivesDir string
 	// DecisionsDir is the directory the decision record pages live in. Empty
 	// disables the decisions route: a caller that serves no decision records
 	// should not mount a read surface for a directory it does not have.
@@ -1518,6 +1522,7 @@ func (i *Index) taskItem(
 		Goals:                  goals,
 		Cluster:                optionalString(task.GetString("cluster")),
 		Flag:                   task.Flag(),
+		FlagYAML:               flagYAML(page),
 		// GetBool, not the typed Running() accessor: this repo pins a released
 		// vault-cli, and the promoted FrontmatterMap reader already exists there.
 		Running: task.GetBool("running"),
@@ -1947,6 +1952,14 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 	if topics == nil {
 		topics = []string{}
 	}
+	objective := page.GetStringSlice("objective")
+	if objective == nil {
+		objective = []string{}
+	}
+	objectives := page.GetStringSlice("objectives")
+	if objectives == nil {
+		objectives = []string{}
+	}
 	id := page.GetString("goal_identifier")
 	if id == "" {
 		id = slugify(page.Name)
@@ -1965,6 +1978,7 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		Priority:        int(page.Priority()),
 		Vault:           i.cfg.VaultName,
 		Flag:            page.Flag(),
+		FlagYAML:        flagYAML(page),
 		Running:         page.GetBool("running"),
 		// Presence, not value: `page.Get` returns nil for an absent key, so an
 		// explicit `running: false` and a page with no `running` key stay
@@ -1991,6 +2005,8 @@ func (i *Index) goalItem(page *domain.Page, root string) GoalItem {
 		QuietCheckExempt: page.GetString("quiet_check_exempt"),
 		CardID:           page.GetString("card_id"),
 		ManagerLauncher:  page.GetString("manager_launcher"),
+		Objective:        objective,
+		Objectives:       objectives,
 	}
 }
 
@@ -2029,6 +2045,7 @@ func (i *Index) topicItem(page *domain.Page, root string) TopicItem {
 		Priority:        int(page.Priority()),
 		Vault:           i.cfg.VaultName,
 		Flag:            page.Flag(),
+		FlagYAML:        flagYAML(page),
 		// RunningSet is presence, not value — see goalItem for why GetBool cannot
 		// answer it.
 		Running:         page.GetBool("running"),
@@ -2262,13 +2279,29 @@ func (i *Index) RemoveTopic(path string) (TopicItem, bool) {
 
 // QueryTasks returns the tasks matching filter, the current warning count and
 // the index age in seconds.
+//
+// The attached vaults' rows are collected first and the combined slice is grown
+// once: appending them one index at a time made the slice grow and copy through
+// every capacity step on the full unfiltered list (0.75 s growslice + 0.39 s
+// typedslicecopy over a 30 s driven load, measured 2026-12-20).
 func (i *Index) QueryTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 	items, warnings, age := i.queryOwnTasks(filter)
-	for _, extra := range i.attachedIndexes() {
+	extras := i.attachedIndexes()
+	if len(extras) == 0 {
+		return items, warnings, age
+	}
+	parts := make([][]TaskItem, 0, len(extras))
+	total := len(items)
+	for _, extra := range extras {
 		extraItems, extraWarnings, extraAge := extra.queryOwnTasks(filter)
-		items = append(items, extraItems...)
+		parts = append(parts, extraItems)
+		total += len(extraItems)
 		warnings += extraWarnings
 		age = max(age, extraAge)
+	}
+	items = slices.Grow(items, total-len(items))
+	for _, part := range parts {
+		items = append(items, part...)
 	}
 	return items, warnings, age
 }
@@ -2478,6 +2511,29 @@ func blockedByRaw(raw any) string {
 		return value
 	}
 	return fmt.Sprintf("%v", raw)
+}
+
+// flagYAML reports whether the page's `flag:` is a strict YAML boolean true.
+//
+// It differs from page.Flag() (GetBool), which reads a quoted `"true"` as set
+// and rejects `on`/`y`. This matches claude-supervisor's pkg.FlagAdmits(block,
+// "task") truthiness: a parsed bool true, or an unquoted YAML-1.1 boolean string
+// (`yes`/`on`/`y` and their capitalised spellings — a quoted `"true"` parses to
+// the string "true", which is NOT in the set, so it reads false).
+func flagYAML(page *domain.Page) bool {
+	switch value := page.Get("flag").(type) {
+	case bool:
+		return value
+	case string:
+		switch value {
+		case "yes", "Yes", "YES", "on", "On", "ON", "y", "Y":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
 }
 
 // deferDateInvalid reports a non-empty `defer_date` the index could not parse.
@@ -2891,6 +2947,12 @@ func (i *Index) GoalsDir() string {
 // TopicsDir is the configured topics directory, on the same terms as GoalsDir.
 func (i *Index) TopicsDir() string {
 	return i.cfg.TopicsDir
+}
+
+// ObjectivesDir is the configured objectives directory, on the same terms as
+// TopicsDir. Empty means the objectives read route is not mounted.
+func (i *Index) ObjectivesDir() string {
+	return i.cfg.ObjectivesDir
 }
 
 // DailyDir is the configured daily-note directory, on the same terms as

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -84,6 +85,13 @@ type writeDeps struct {
 	// in. It comes from the index config on the same terms as dailyDir; an empty
 	// value disables GET /api/v1/decisions/{name}.
 	decisionsDir string
+	// objectivesDir is the vault-relative directory the objective pages live in.
+	// It comes from the index config on the same terms as decisionsDir; an empty
+	// value disables GET /api/v1/objectives.
+	objectivesDir string
+	// docCache memoises the serialised working-tree task document keyed on the
+	// page's path, size and mtime. A nil cache disables it.
+	docCache *documentCache
 }
 
 // vaultParam returns the vault a write names, from the ?vault= query parameter.
@@ -314,6 +322,13 @@ type document struct {
 	changed     map[string]any
 	vault       string
 	writer      gitrest.Client
+	// absPath is the page's absolute filesystem path, used to validate the
+	// document cache. Empty when the path could not be resolved.
+	absPath string
+	// absStat is the page's size and mtime captured BEFORE its content was
+	// read, so a cached response is never tagged with a stat newer than the
+	// bytes it was rendered from.
+	absStat documentPageStat
 	// cleared names keys to remove from the block outright. It is separate from
 	// changed because a removal is not a value: PatchFrontmatter renders a nil
 	// value as `key: null`, which leaves the key present.
@@ -580,6 +595,11 @@ func readDocument(
 	// increments vault_api_file_reads_total{kind="page_read"}. That counter is the
 	// positive control a verification run discriminates on: a handler that read
 	// the file directly would leave the criterion nothing to observe.
+	//
+	// The stat is taken BEFORE the read: if the page changes in between, the
+	// cache entry is tagged with the older stat and the next read misses.
+	absPath := workingTreeDocumentAbsPath(vaultPath, item.Path)
+	absStat := statDocumentPage(absPath)
 	page, err := store.ReadPage(ctx, vaultPath, tasksDir, item.Title)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
@@ -589,16 +609,12 @@ func readDocument(
 		})
 		return document{}, false
 	}
-	raw := []byte(string(page.Content))
-	frontmatter, err := storage.ParseFrontmatterMap(ctx, raw)
-	if err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-			"error":  "invalid_frontmatter",
-			"reason": err.Error(),
-			"path":   item.Path,
-		})
-		return document{}, false
-	}
+	raw := []byte(page.Content)
+	// ReadPage already parsed the frontmatter block; parsing the same bytes a
+	// second time (storage.ParseFrontmatterMap) doubled the YAML cost of every
+	// document read. Clone the parsed map because the write paths mutate
+	// document.frontmatter in place.
+	frontmatter := maps.Clone(page.RawMap())
 	return document{
 		item:        item,
 		raw:         raw,
@@ -606,6 +622,8 @@ func readDocument(
 		changed:     map[string]any{},
 		vault:       vault,
 		writer:      writer,
+		absPath:     absPath,
+		absStat:     absStat,
 	}, true
 }
 
@@ -714,6 +732,7 @@ func (d *document) persist(ctx context.Context, w http.ResponseWriter, deps writ
 	// the change event both read raw, so leaving the pre-write copy here would
 	// answer a body PATCH with the body it replaced.
 	d.raw = []byte(rendered)
+	evictDocument(deps, *d)
 	// The file has landed in git, so the response is already decided: a publish
 	// failure must not turn a write that happened into an error the client retries,
 	// because that retry would be refused as an already-applied transition.
