@@ -22,12 +22,17 @@ const (
 	// room for every consumer while an adversarial query set cannot grow the map
 	// without bound.
 	listCacheMaxEntries = 32
-	// listCacheMaxEntryBytes skips caching a response larger than this. A full
-	// unfiltered list at a huge corpus is not worth holding in memory; recomputing
-	// it is cheaper than retaining it.
-	listCacheMaxEntryBytes = 32 << 20
+	// listCacheMaxEntryBytes caps one cached response. A full unfiltered task
+	// list at the current corpus (68k rows across 10 vaults) is ~76 MB, so the
+	// former 32 MiB cap skipped it and every request re-ran QueryTasks +
+	// json.Marshal (~0.37 s CPU per request, measured 2026-12-20 under the pinned
+	// driven load). 128 MiB holds that response with headroom while remaining
+	// bounded.
+	listCacheMaxEntryBytes = 128 << 20
 	// listCacheMaxTotalBytes bounds the memory all cached entries together hold.
-	listCacheMaxTotalBytes = 64 << 20
+	// It exceeds the per-entry cap so one large entry does not evict the small
+	// polled queries.
+	listCacheMaxTotalBytes = 192 << 20
 )
 
 // listCache memoises the serialised items of one task list query, keyed on the
@@ -37,10 +42,12 @@ const (
 // (index_age_seconds) are written fresh on every request, so a hit is as fresh as
 // an uncached read for everything the index version does not cover.
 type listCache struct {
-	mu         sync.RWMutex
-	entries    map[string]listCacheEntry
-	order      []string
-	totalBytes int
+	mu            sync.RWMutex
+	entries       map[string]listCacheEntry
+	order         []string
+	totalBytes    int
+	maxEntryBytes int
+	maxTotalBytes int
 }
 
 // listCacheEntry is one cached items payload and the version it was built from.
@@ -51,7 +58,11 @@ type listCacheEntry struct {
 }
 
 func newListCache() *listCache {
-	return &listCache{entries: make(map[string]listCacheEntry)}
+	return &listCache{
+		entries:       make(map[string]listCacheEntry),
+		maxEntryBytes: listCacheMaxEntryBytes,
+		maxTotalBytes: listCacheMaxTotalBytes,
+	}
 }
 
 // get returns the cached payload only when the entry was built from version.
@@ -70,7 +81,7 @@ func (c *listCache) get(key string, version vaultapi.ListVersion) ([]byte, int, 
 // oldest entries until the count and byte budgets hold. A payload larger than the
 // per-entry budget is not stored.
 func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, total int) {
-	if len(body) > listCacheMaxEntryBytes {
+	if len(body) > c.maxEntryBytes {
 		return
 	}
 	c.mu.Lock()
@@ -81,7 +92,7 @@ func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, t
 		c.dropOrderLocked(key)
 	}
 	for len(c.order) >= listCacheMaxEntries ||
-		(c.totalBytes+len(body) > listCacheMaxTotalBytes && len(c.order) > 0) {
+		(c.totalBytes+len(body) > c.maxTotalBytes && len(c.order) > 0) {
 		oldest := c.order[0]
 		c.order = c.order[1:]
 		entry, found := c.entries[oldest]
@@ -91,7 +102,7 @@ func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, t
 		c.totalBytes -= len(entry.body)
 		delete(c.entries, oldest)
 	}
-	if c.totalBytes+len(body) > listCacheMaxTotalBytes {
+	if c.totalBytes+len(body) > c.maxTotalBytes {
 		return
 	}
 	c.entries[key] = listCacheEntry{version: version, body: body, total: total}
@@ -157,13 +168,10 @@ func taskListCacheKey(query url.Values, filter vaultapi.TaskFilter) string {
 	return key
 }
 
-// rawListResponse mirrors vaultapi.ListResponse with its items already encoded.
-// It exists because ListResponse[T] carries a []T items field, so
-// ListResponse[json.RawMessage] would wrap the pre-encoded array in a second
-// array. The tags and field order match ListResponse exactly, keeping the wire
-// shape unchanged.
-type rawListResponse struct {
-	Items           json.RawMessage         `json:"items"`
+// rawListResponseTail is the envelope after the items array. Its tags and field
+// order match vaultapi.ListResponse exactly, so the hand-written response in
+// writeTaskListBody keeps the wire shape unchanged.
+type rawListResponseTail struct {
 	Total           int                     `json:"total"`
 	Warnings        int                     `json:"warnings"`
 	IndexAgeSeconds int64                   `json:"index_age_seconds"`
@@ -174,6 +182,12 @@ type rawListResponse struct {
 // writeTaskListBody answers a task list from serialised items, reusing the exact
 // bytes the list encodes to while writing the envelope fields that move without a
 // row change fresh.
+//
+// The items are written as raw bytes instead of being wrapped in a json.RawMessage
+// and passed through json.Encoder: the encoder's JSON v2 path reformats and
+// re-encodes the value, scanning every byte of the items array (2.40 s of a 2.52 s
+// writeJSON over a 30 s driven load, measured 2026-12-20) for bytes that are
+// already valid JSON. Writing the envelope directly leaves only the socket write.
 func writeTaskListBody(
 	w http.ResponseWriter,
 	index *vaultapi.Index,
@@ -182,12 +196,22 @@ func writeTaskListBody(
 	excluded []vaultapi.ExcludedPage,
 	age int64,
 ) {
-	writeJSON(w, http.StatusOK, rawListResponse{
-		Items:           json.RawMessage(itemsJSON),
+	tail, err := json.Marshal(rawListResponseTail{
 		Total:           total,
 		Warnings:        len(excluded),
-		Excluded:        excluded,
 		IndexAgeSeconds: age,
+		Excluded:        excluded,
 		Vaults:          index.IndexedVaults(),
 	})
+	if err != nil {
+		glog.Warningf("task list envelope marshal failed: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "encode_failed"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"items":`))
+	_, _ = w.Write(itemsJSON)
+	_, _ = w.Write([]byte{','})
+	_, _ = w.Write(tail[1:])
 }

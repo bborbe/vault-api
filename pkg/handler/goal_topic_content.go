@@ -6,12 +6,12 @@ package handler
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"regexp"
 	"strings"
 
-	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/gorilla/mux"
 )
 
@@ -205,17 +205,10 @@ func readPageDocument(
 		})
 		return nil, "", false
 	}
-	raw := []byte(string(page.Content))
-	frontmatter, err := storage.ParseFrontmatterMap(ctx, raw)
-	if err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-			"error":  "invalid_frontmatter",
-			"reason": err.Error(),
-			"path":   path,
-		})
-		return nil, "", false
-	}
-	return frontmatter, pageBody(string(raw)), true
+	// ReadPage already parsed the frontmatter block; parsing the same bytes a
+	// second time (storage.ParseFrontmatterMap) doubled the YAML cost of every
+	// document read. Clone the parsed map because callers mutate it in place.
+	return maps.Clone(page.RawMap()), pageBody(string(page.Content)), true
 }
 
 // pageBaseName reduces an indexed page path to the bare name ReadPage takes.

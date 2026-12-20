@@ -50,12 +50,27 @@ var _ = Describe("listCache", func() {
 	})
 
 	It("refuses an entry larger than the per-entry budget", func() {
-		cache := newListCache()
+		cache := &listCache{
+			entries:       map[string]listCacheEntry{},
+			maxEntryBytes: 8,
+			maxTotalBytes: 16,
+		}
 		version := versionOf()
-		cache.put("big", version, make([]byte, listCacheMaxEntryBytes+1), 0)
+		cache.put("big", version, make([]byte, 9), 0)
 
 		_, _, ok := cache.get("big", version)
 		Expect(ok).To(BeFalse())
+	})
+
+	It("stores an entry larger than the old 32 MiB cap within the new per-entry budget", func() {
+		cache := newListCache()
+		version := versionOf()
+		cache.put("unfiltered", version, make([]byte, 33<<20), 1)
+
+		body, total, ok := cache.get("unfiltered", version)
+		Expect(ok).To(BeTrue())
+		Expect(len(body)).To(Equal(33 << 20))
+		Expect(total).To(Equal(1))
 	})
 
 	It("replaces an entry for the same key and charges only the new size", func() {
