@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.92.1
 
 - fix: bump the Dockerfile build image from `golang:1.27.4` to `golang:1.27.5` to match `go.mod`'s `go 1.27.5`; the image build failed with `go.mod requires go >= 1.27.5 (running go 1.27.4; GOTOOLCHAIN=local)`.
 
