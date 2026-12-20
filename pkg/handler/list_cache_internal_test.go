@@ -5,6 +5,9 @@
 package handler
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -84,5 +87,54 @@ var _ = Describe("listCache", func() {
 		Expect(body).To(Equal([]byte("new-body")))
 		Expect(total).To(Equal(2))
 		Expect(cache.totalBytes).To(Equal(len("new-body")))
+	})
+
+	It("keys a part entry on its single generation", func() {
+		cache := newListCache()
+		cache.put("k\x000", vaultapi.NewListVersion(3), []byte(`[{"id":"a"}]`), 1)
+
+		body, _, ok := cache.get("k\x000", vaultapi.NewListVersion(3))
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal([]byte(`[{"id":"a"}]`)))
+
+		_, _, ok = cache.get("k\x000", vaultapi.NewListVersion(4))
+		Expect(ok).To(BeFalse())
+	})
+})
+
+var _ = Describe("writeTaskListBody fragments", func() {
+	It("writes one flat items array from the per-index fragments", func() {
+		index := vaultapi.NewIndex(vaultapi.Config{VaultName: "private-personal"}, nil)
+		recorder := httptest.NewRecorder()
+		writeTaskListBody(
+			recorder,
+			index,
+			[][]byte{
+				[]byte(`[{"id":"a"}]`),
+				[]byte(`[]`),
+				[]byte(`[{"id":"b"},{"id":"c"}]`),
+			},
+			3,
+			nil,
+			5,
+		)
+
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		var body struct {
+			Items           []map[string]any `json:"items"`
+			Total           int              `json:"total"`
+			IndexAgeSeconds int64            `json:"index_age_seconds"`
+		}
+		Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+		Expect(body.Total).To(Equal(3))
+		Expect(body.IndexAgeSeconds).To(Equal(int64(5)))
+		Expect(body.Items).To(HaveLen(3))
+	})
+
+	It("returns the inner bytes of a JSON array fragment and nil otherwise", func() {
+		Expect(jsonArrayInner([]byte(`[{"a":1}]`))).To(Equal([]byte(`{"a":1}`)))
+		Expect(jsonArrayInner([]byte(`[]`))).To(BeEmpty())
+		Expect(jsonArrayInner([]byte(`{"a":1}`))).To(BeNil())
+		Expect(jsonArrayInner([]byte(`[`))).To(BeNil())
 	})
 })

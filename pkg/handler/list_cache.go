@@ -17,20 +17,20 @@ import (
 )
 
 const (
-	// listCacheMaxEntries bounds how many distinct list queries one handler keeps
-	// serialised. A client polls a handful of fixed queries, so this leaves ample
-	// room for every consumer while an adversarial query set cannot grow the map
-	// without bound.
-	listCacheMaxEntries = 32
-	// listCacheMaxEntryBytes caps one cached response. A full unfiltered task
-	// list at the current corpus (68k rows across 10 vaults) is ~76 MB, so the
-	// former 32 MiB cap skipped it and every request re-ran QueryTasks +
-	// json.Marshal (~0.37 s CPU per request, measured 2026-12-20 under the pinned
-	// driven load). 128 MiB holds that response with headroom while remaining
-	// bounded.
+	// listCacheMaxEntries bounds how many distinct list-query parts one handler
+	// keeps serialised. One query holds one entry per served index (10 at the
+	// current vault set), so this leaves room for roughly 25 distinct queries
+	// while an adversarial query set cannot grow the map without bound.
+	listCacheMaxEntries = 256
+	// listCacheMaxEntryBytes caps one cached part. A full unfiltered task list at
+	// the current corpus (68k rows across 10 vaults) is ~76 MB; its largest part
+	// (private-agent, 38k rows) is ~42 MB, so the former 32 MiB cap skipped the
+	// whole response and every request re-ran QueryTasks + json.Marshal (~0.37 s
+	// CPU per request, measured 2026-12-20 under the pinned driven load). 128 MiB
+	// holds the largest part with headroom while remaining bounded.
 	listCacheMaxEntryBytes = 128 << 20
 	// listCacheMaxTotalBytes bounds the memory all cached entries together hold.
-	// It exceeds the per-entry cap so one large entry does not evict the small
+	// It exceeds the per-entry cap so one large part does not evict the small
 	// polled queries.
 	listCacheMaxTotalBytes = 192 << 20
 )
@@ -121,9 +121,11 @@ func (c *listCache) dropOrderLocked(key string) {
 	}
 }
 
-// writeCachedTaskList answers a task list read through the cache. The version is
-// read BEFORE the rows are queried: an index change landing during the query
-// leaves the entry under the older version, which the next request misses, so a
+// writeCachedTaskList answers a task list read through the cache, one cached
+// entry per served index: each vault's serialised rows are keyed on that
+// vault's own generation, so an index change in one vault re-encodes only that
+// vault's rows instead of the whole merged list. Each part's rows and
+// generation are read together under that index's read lock (TaskParts), so a
 // hit can never serve a row set older than the version it reports.
 func writeCachedTaskList(
 	w http.ResponseWriter,
@@ -133,26 +135,53 @@ func writeCachedTaskList(
 	fields map[string]struct{},
 	query url.Values,
 ) {
-	version := index.ListVersion()
 	key := taskListCacheKey(query, filter)
 	excluded := index.ExcludedTasks(vaultValues(query))
-	if body, total, hit := cache.get(key, version); hit {
-		writeTaskListBody(w, index, body, total, excluded, index.ListAgeSeconds())
-		return
+	parts := index.TaskParts(filter)
+	fragments := make([][]byte, 0, len(parts))
+	total := 0
+	var age int64
+	for pos, part := range parts {
+		total += len(part.Items)
+		age = max(age, part.AgeSeconds)
+		body, ok := cachedTaskPartJSON(cache, part, pos, key, fields)
+		if !ok {
+			items, _, queryAge := index.QueryTasks(filter)
+			writeTaskList(w, index, items, excluded, queryAge, fields)
+			return
+		}
+		fragments = append(fragments, body)
 	}
-	items, _, age := index.QueryTasks(filter)
-	var rows any = items
+	writeTaskListBody(w, index, fragments, total, excluded, age)
+}
+
+// cachedTaskPartJSON returns the serialised JSON array of one index's rows for
+// the query: from the cache when that index's generation is unchanged, freshly
+// marshaled otherwise. The cache key carries the part's position because two
+// indexes may share a VaultName and the position is the only stable identity.
+func cachedTaskPartJSON(
+	cache *listCache,
+	part vaultapi.TaskPart,
+	pos int,
+	key string,
+	fields map[string]struct{},
+) ([]byte, bool) {
+	partKey := key + "\x00" + strconv.Itoa(pos)
+	version := vaultapi.NewListVersion(part.Generation)
+	if body, _, hit := cache.get(partKey, version); hit {
+		return body, true
+	}
+	var rows any = part.Items
 	if fields != nil {
-		rows = projectRows(items, fields)
+		rows = projectRows(part.Items, fields)
 	}
 	body, err := json.Marshal(rows)
 	if err != nil {
 		glog.Warningf("task list cache marshal failed: %v", err)
-		writeTaskList(w, index, items, excluded, age, fields)
-		return
+		return nil, false
 	}
-	cache.put(key, version, body, len(items))
-	writeTaskListBody(w, index, body, len(items), excluded, age)
+	cache.put(partKey, version, body, len(part.Items))
+	return body, true
 }
 
 // taskListCacheKey builds the cache key for one task list query. The canonical
@@ -179,9 +208,12 @@ type rawListResponseTail struct {
 	Vaults          []string                `json:"vaults,omitempty"`
 }
 
-// writeTaskListBody answers a task list from serialised items, reusing the exact
-// bytes the list encodes to while writing the envelope fields that move without a
-// row change fresh.
+// writeTaskListBody answers a task list from the per-index JSON fragments,
+// reusing the exact bytes each part encodes to while writing the envelope
+// fields that move without a row change fresh. Each fragment is one JSON array;
+// the inner bytes are written between `[` and `]` with commas between them, so
+// the response carries one flat items array without copying the parts into a
+// combined buffer.
 //
 // The items are written as raw bytes instead of being wrapped in a json.RawMessage
 // and passed through json.Encoder: the encoder's JSON v2 path reformats and
@@ -191,7 +223,7 @@ type rawListResponseTail struct {
 func writeTaskListBody(
 	w http.ResponseWriter,
 	index *vaultapi.Index,
-	itemsJSON []byte,
+	fragments [][]byte,
 	total int,
 	excluded []vaultapi.ExcludedPage,
 	age int64,
@@ -210,8 +242,29 @@ func writeTaskListBody(
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"items":`))
-	_, _ = w.Write(itemsJSON)
-	_, _ = w.Write([]byte{','})
+	_, _ = w.Write([]byte(`{"items":[`))
+	first := true
+	for _, fragment := range fragments {
+		inner := jsonArrayInner(fragment)
+		if len(inner) == 0 {
+			continue
+		}
+		if !first {
+			_, _ = w.Write([]byte{','})
+		}
+		_, _ = w.Write(inner)
+		first = false
+	}
+	_, _ = w.Write([]byte(`],`))
 	_, _ = w.Write(tail[1:])
+}
+
+// jsonArrayInner returns the bytes inside a JSON array fragment — the fragment
+// without its outer brackets — or nil when the fragment is not an array. An
+// empty array yields nil, which the writer skips so no stray comma appears.
+func jsonArrayInner(fragment []byte) []byte {
+	if len(fragment) < 2 || fragment[0] != '[' || fragment[len(fragment)-1] != ']' {
+		return nil
+	}
+	return fragment[1 : len(fragment)-1]
 }
