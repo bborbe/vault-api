@@ -85,6 +85,9 @@ type writeDeps struct {
 	// in. It comes from the index config on the same terms as dailyDir; an empty
 	// value disables GET /api/v1/decisions/{name}.
 	decisionsDir string
+	// docCache memoises the serialised working-tree task document keyed on the
+	// page's path, size and mtime. A nil cache disables it.
+	docCache *documentCache
 }
 
 // vaultParam returns the vault a write names, from the ?vault= query parameter.
@@ -315,6 +318,9 @@ type document struct {
 	changed     map[string]any
 	vault       string
 	writer      gitrest.Client
+	// absPath is the page's absolute filesystem path, used to validate the
+	// document cache. Empty when the path could not be resolved.
+	absPath string
 	// cleared names keys to remove from the block outright. It is separate from
 	// changed because a removal is not a value: PatchFrontmatter renders a nil
 	// value as `key: null`, which leaves the key present.
@@ -603,6 +609,7 @@ func readDocument(
 		changed:     map[string]any{},
 		vault:       vault,
 		writer:      writer,
+		absPath:     workingTreeDocumentAbsPath(vaultPath, item.Path),
 	}, true
 }
 

@@ -70,6 +70,7 @@ func NewHandler(
 		dailyDir:         index.DailyDir(),
 		decisionsDir:     index.DecisionsDir(),
 		decisionRecordMu: &sync.Mutex{},
+		docCache:         newDocumentCache(),
 		// The ref-qualified read needs nothing but the vault path, so it is
 		// constructed here rather than threaded through every caller.
 		differ: vaultapi.NewGitDiffer(vaultPath),

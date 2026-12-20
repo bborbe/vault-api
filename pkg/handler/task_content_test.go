@@ -178,6 +178,58 @@ var _ = Describe("Task content endpoints", func() {
 			Expect(recorder.Code).To(Equal(http.StatusNotFound))
 			Expect(decode(recorder)["error"]).To(Equal("not_found"))
 		})
+
+		It("serves a repeat read from cache without re-reading the page", func() {
+			seed("task_identifier: task-1\nstatus: in_progress\n")
+			metrics := &countingMetrics{}
+			counting := handler.NewHandler(
+				ctx,
+				index,
+				vaultapi.NewCountingPageStorage(newTestStore(), metrics),
+				secret,
+				vaultPath,
+				"25 Tasks",
+				"test",
+				writer,
+				libtime.NewCurrentDateTime(),
+				&recordingPublisher{},
+				&fakeRefClient{}, nil,
+			)
+			read := func() *httptest.ResponseRecorder {
+				request := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/task-1", nil)
+				request.Header.Set("X-Gateway-Secret", secret)
+				recorder := httptest.NewRecorder()
+				counting.ServeHTTP(recorder, request)
+				return recorder
+			}
+
+			first := read()
+			Expect(first.Code).To(Equal(http.StatusOK))
+			Expect(metrics.reads).To(Equal(int64(1)))
+
+			second := read()
+			Expect(second.Code).To(Equal(http.StatusOK))
+			Expect(second.Header().Get("Content-Type")).To(Equal("application/json"))
+			Expect(second.Body.Bytes()).To(Equal(first.Body.Bytes()))
+			Expect(metrics.reads).To(Equal(int64(1)))
+		})
+
+		It("serves the updated document after the page changes on disk", func() {
+			seed("task_identifier: task-1\nstatus: in_progress\n")
+			first := call(http.MethodGet, "/api/v1/tasks/task-1", "")
+			Expect(first.Code).To(Equal(http.StatusOK))
+			Expect(decode(first)["body"]).To(Equal(contentBody))
+
+			changed := "---\ntask_identifier: task-1\nstatus: in_progress\n---\n## Notes\n\nchanged on disk\n"
+			Expect(os.WriteFile(filepath.Join(tasksDir, "Alpha.md"), []byte(changed), 0o600)).
+				To(Succeed())
+			later := time.Now().Add(2 * time.Second)
+			Expect(os.Chtimes(filepath.Join(tasksDir, "Alpha.md"), later, later)).To(Succeed())
+
+			second := call(http.MethodGet, "/api/v1/tasks/task-1", "")
+			Expect(second.Code).To(Equal(http.StatusOK))
+			Expect(decode(second)["body"]).To(Equal("## Notes\n\nchanged on disk\n"))
+		})
 	})
 
 	Describe("PATCH /tasks/{id}", func() {

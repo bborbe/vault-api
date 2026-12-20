@@ -190,17 +190,21 @@ func serveWorkingTreeDocument(
 	id string,
 	vault string,
 ) {
+	if body, ok := cachedWorkingTreeDocument(deps, id, vault); ok {
+		writeCachedDocument(w, body)
+		return
+	}
 	if vault != "" {
 		document, ok := loadReadDocument(r.Context(), w, deps, id, vault)
 		if !ok {
 			return
 		}
-		writeJSON(w, http.StatusOK, document.view())
+		writeWorkingTreeDocument(w, deps, document)
 		return
 	}
 	if document, handled, ok := loadAttachedDocument(r.Context(), w, deps, id); handled {
 		if ok {
-			writeJSON(w, http.StatusOK, document.view())
+			writeWorkingTreeDocument(w, deps, document)
 		}
 		return
 	}
@@ -208,7 +212,7 @@ func serveWorkingTreeDocument(
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, document.view())
+	writeWorkingTreeDocument(w, deps, document)
 }
 
 // loadCommittedDocument resolves the id through the index and reads the page as
