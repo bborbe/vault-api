@@ -5,6 +5,7 @@
 package vaultapi_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"time"
@@ -41,7 +42,7 @@ var _ = Describe("PageFingerprint", func() {
 
 	It("is zero for empty or missing directories", func() {
 		cfg.TopicsDir = "missing"
-		Expect(vaultapi.PageFingerprint(cfg)).To(Equal(vaultapi.Fingerprint{}))
+		Expect(vaultapi.PageFingerprint(context.Background(), cfg)).To(Equal(vaultapi.Fingerprint{}))
 	})
 
 	It("counts only markdown files across the three directories", func() {
@@ -51,7 +52,7 @@ var _ = Describe("PageFingerprint", func() {
 		write("P/c.md", base.Add(2*time.Minute))
 		write("T/notes.txt", base.Add(time.Hour))
 		Expect(os.MkdirAll(filepath.Join(root, "T", "sub.md"), 0o750)).To(Succeed())
-		fp := vaultapi.PageFingerprint(cfg)
+		fp := vaultapi.PageFingerprint(context.Background(), cfg)
 		Expect(fp.Count).To(Equal(3))
 		Expect(fp.MaxModTime.Equal(base.Add(2 * time.Minute))).To(BeTrue())
 	})
@@ -59,18 +60,18 @@ var _ = Describe("PageFingerprint", func() {
 	It("moves when a file is edited, created or deleted", func() {
 		base := time.Unix(1_700_000_000, 0)
 		write("T/a.md", base)
-		first := vaultapi.PageFingerprint(cfg)
+		first := vaultapi.PageFingerprint(context.Background(), cfg)
 
 		write("T/a.md", base.Add(time.Second))
-		edited := vaultapi.PageFingerprint(cfg)
+		edited := vaultapi.PageFingerprint(context.Background(), cfg)
 		Expect(edited).NotTo(Equal(first))
 
 		write("T/b.md", base)
-		created := vaultapi.PageFingerprint(cfg)
+		created := vaultapi.PageFingerprint(context.Background(), cfg)
 		Expect(created).NotTo(Equal(edited))
 
 		Expect(os.Remove(filepath.Join(root, "T", "b.md"))).To(Succeed())
-		Expect(vaultapi.PageFingerprint(cfg)).To(Equal(edited))
+		Expect(vaultapi.PageFingerprint(context.Background(), cfg)).To(Equal(edited))
 	})
 
 	// A same-directory rename preserves the mtime and keeps the count, so
@@ -80,14 +81,14 @@ var _ = Describe("PageFingerprint", func() {
 	It("moves when a page is renamed in place, although mtime and count stay", func() {
 		base := time.Unix(1_700_000_000, 0)
 		write("T/a.md", base)
-		before := vaultapi.PageFingerprint(cfg)
+		before := vaultapi.PageFingerprint(context.Background(), cfg)
 
 		Expect(os.Rename(
 			filepath.Join(root, "T", "a.md"),
 			filepath.Join(root, "T", "b.md"),
 		)).To(Succeed())
 
-		after := vaultapi.PageFingerprint(cfg)
+		after := vaultapi.PageFingerprint(context.Background(), cfg)
 		Expect(after.Count).To(Equal(before.Count))
 		Expect(after.MaxModTime.Equal(before.MaxModTime)).To(BeTrue())
 		Expect(after).NotTo(Equal(before))
@@ -104,7 +105,7 @@ var _ = Describe("PageFingerprint", func() {
 		cfg.GoalsDir = ""
 		cfg.TopicsDir = ""
 
-		fp := vaultapi.PageFingerprint(cfg)
+		fp := vaultapi.PageFingerprint(context.Background(), cfg)
 		Expect(fp.Count).To(Equal(1))
 	})
 })

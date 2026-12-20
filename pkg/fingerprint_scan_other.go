@@ -6,10 +6,13 @@
 
 package vaultapi
 
-import stderrors "errors"
+import (
+	"context"
+	stderrors "errors"
+)
 
 // bulkScanFingerprintDir reports that no bulk directory scan exists on this
 // platform; scanFingerprintDir then falls back to the per-entry stat path.
-func bulkScanFingerprintDir(_ string) ([]fingerprintEntry, error) {
+func bulkScanFingerprintDir(_ context.Context, _ string) ([]fingerprintEntry, error) {
 	return nil, stderrors.New("bulk directory scan unsupported")
 }

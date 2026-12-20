@@ -482,7 +482,7 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 					continue
 				}
 				head := vaultapi.ResolveHead(extra.cfg.VaultPath)
-				skip, fp, fpSet := a.skipIdleTick(extra, head, &cursor)
+				skip, fp, fpSet := a.skipIdleTick(ctx, extra, head, &cursor)
 				if skip {
 					lastScan = time.Now()
 					continue
@@ -508,6 +508,7 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 // attachedTick can reuse it as the pre-scan fingerprint instead of walking the
 // page directories a second time in the same tick.
 func (a *application) skipIdleTick(
+	ctx context.Context,
 	extra attachedVault,
 	head string,
 	cursor *attachedScanCursor,
@@ -536,7 +537,7 @@ func (a *application) skipIdleTick(
 	// committed is already indexed, so a HEAD comparison is false on most ticks
 	// and the skip almost never fires. Idle() compares the page directories'
 	// fingerprint against the one the last refresh applied.
-	fp := vaultapi.PageFingerprint(extra.cfg)
+	fp := vaultapi.PageFingerprint(ctx, extra.cfg)
 	if !extra.index.IdleWith(fp) {
 		return false, fp, true
 	}
@@ -700,7 +701,7 @@ func (a *application) attachedTick(
 	// already computed the same fingerprint moments ago; reuse it when it did.
 	fingerprint := fp
 	if !fpSet {
-		fingerprint = vaultapi.PageFingerprint(extra.cfg)
+		fingerprint = vaultapi.PageFingerprint(ctx, extra.cfg)
 	}
 	next, walked, covered, err := a.scanAttachedPages(ctx, extra, state, cursor)
 	if err != nil {
@@ -1311,7 +1312,7 @@ func rebuildOrVerify(
 	// diff is skipped. The cadence clock still advances so the fingerprint walk
 	// runs at the diff's interval rather than on every poll tick. PendingRefresh()
 	// is checked first: it is cheap, and a pending retry must never be skipped.
-	if !index.PendingRefresh() && index.Idle() {
+	if !index.PendingRefresh() && index.Idle(ctx) {
 		logIdleSkip(head, index.IndexedHead())
 		index.MarkHeadCurrent(head)
 		index.Verify()

@@ -643,7 +643,7 @@ var _ = Describe("Idle", func() {
 		commit("base")
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(context.Background())).To(BeFalse())
 	})
 
 	It("is true after a refresh applies the current tree", func() {
@@ -654,7 +654,7 @@ var _ = Describe("Idle", func() {
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(context.Background())).To(BeTrue())
 	})
 
 	// The defect this pins: a HEAD gate (`IndexedHead() == HEAD`) is false on
@@ -671,7 +671,7 @@ var _ = Describe("Idle", func() {
 		git("commit", "-q", "--allow-empty", "-m", "head move")
 		Expect(ResolveHead(vaultPath)).NotTo(Equal(index.IndexedHead()))
 
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(context.Background())).To(BeTrue())
 	})
 
 	It("is false again when a page is written after the refresh", func() {
@@ -680,11 +680,11 @@ var _ = Describe("Idle", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(context.Background())).To(BeTrue())
 
 		writeTask("completed")
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(context.Background())).To(BeFalse())
 	})
 
 	// A rename keeps the page count and (on a same-directory mv) the mtime, so
@@ -695,14 +695,14 @@ var _ = Describe("Idle", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(context.Background())).To(BeTrue())
 
 		Expect(os.Rename(
 			filepath.Join(vaultPath, "25 Tasks", "Alpha.md"),
 			filepath.Join(vaultPath, "25 Tasks", "Beta.md"),
 		)).To(Succeed())
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(context.Background())).To(BeFalse())
 	})
 
 	// A page edited in a way that preserves its mtime and size moves no
@@ -714,13 +714,13 @@ var _ = Describe("Idle", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(context.Background())).To(BeTrue())
 
 		clock := libtime.NewCurrentDateTime()
 		clock.SetNow(libtime.DateTime(time.Now().Add(idleFingerprintBackstop)))
 		index.SetClock(clock)
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(context.Background())).To(BeFalse())
 	})
 
 	// A full Build may read HEAD's export rather than the working tree, so it
@@ -732,11 +732,11 @@ var _ = Describe("Idle", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(index.Idle()).To(BeTrue())
+		Expect(index.Idle(context.Background())).To(BeTrue())
 
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		Expect(index.Idle()).To(BeFalse())
+		Expect(index.Idle(context.Background())).To(BeFalse())
 	})
 
 	It("IdleWith compares the caller's fingerprint against the applied one", func() {
@@ -753,9 +753,9 @@ var _ = Describe("Idle", func() {
 			GoalsDir:  "24 Goals",
 			TopicsDir: "23 Topics",
 		}
-		Expect(index.IdleWith(PageFingerprint(cfg))).To(BeTrue())
+		Expect(index.IdleWith(PageFingerprint(context.Background(), cfg))).To(BeTrue())
 
 		writeTask("completed")
-		Expect(index.IdleWith(PageFingerprint(cfg))).To(BeFalse())
+		Expect(index.IdleWith(PageFingerprint(context.Background(), cfg))).To(BeFalse())
 	})
 })

@@ -5,10 +5,10 @@
 package vaultapi
 
 import (
+	"context"
 	"hash/fnv"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
@@ -46,50 +46,61 @@ type fingerprintEntry struct {
 	sizeKnown bool
 }
 
-// scanFingerprintDir lists dir's direct children with their size and
-// modification time. On darwin the metadata is read in bulk with
-// getattrlistbulk (one syscall per buffer instead of one lstat per file);
+// bulkScanDir is a variable so a spec can force the per-entry fallback.
+var bulkScanDir = bulkScanFingerprintDir
+
+// scanFingerprintDir lists the markdown page entries directly in dir, with
+// their size and modification time. On darwin the metadata is read in bulk
+// with getattrlistbulk (one syscall per buffer instead of one lstat per file);
 // elsewhere, or on any bulk failure, it falls back to os.ReadDir + Info.
 // Entries are returned sorted by name so the name digest is stable across
 // calls for the same set of pages.
-func scanFingerprintDir(dir string) []fingerprintEntry {
-	entries, err := bulkScanFingerprintDir(dir)
+func scanFingerprintDir(ctx context.Context, dir string) []fingerprintEntry {
+	entries, err := bulkScanDir(ctx, dir)
 	if err == nil {
 		return entries
 	}
-	return statFingerprintDir(dir)
+	return statFingerprintDir(ctx, dir)
 }
 
 // statFingerprintDir is the per-entry fallback: os.ReadDir plus one stat per
-// entry. It tolerates entries that vanish between the listing and the stat.
-func statFingerprintDir(dir string) []fingerprintEntry {
+// markdown page. It filters non-pages before the stat, as the pre-bulk code
+// did, and keeps os.ReadDir's name order (so no sort is needed). It tolerates
+// entries that vanish between the listing and the stat.
+func statFingerprintDir(ctx context.Context, dir string) []fingerprintEntry {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
 	entries := make([]fingerprintEntry, 0, len(dirEntries))
 	for _, entry := range dirEntries {
+		if err := ctx.Err(); err != nil {
+			return entries
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
 		entries = append(entries, fingerprintEntry{
-			Name:    entry.Name(),
-			IsDir:   entry.IsDir(),
-			Size:    info.Size(),
-			ModTime: info.ModTime(),
+			Name:      entry.Name(),
+			IsDir:     entry.IsDir(),
+			Size:      info.Size(),
+			ModTime:   info.ModTime(),
+			sizeKnown: true,
 		})
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	return entries
 }
 
 // PageFingerprint computes the Fingerprint of the directories the index reads.
-// It lists each directory once and reads each entry's size and modification
-// time, with no recursion and no file reads, mirroring what Build lists. A
-// directory that cannot be read contributes nothing: Build reports that failure
-// itself.
-func PageFingerprint(cfg Config) Fingerprint {
+// It lists each directory once and reads each page entry's size and
+// modification time, with no recursion and no file reads, mirroring what Build
+// lists. A directory that cannot be read contributes nothing: Build reports
+// that failure itself. It stops early when ctx is done.
+func PageFingerprint(ctx context.Context, cfg Config) Fingerprint {
 	var fp Fingerprint
 	names := fnv.New64a()
 	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
@@ -98,7 +109,10 @@ func PageFingerprint(cfg Config) Fingerprint {
 		if dir == "" {
 			continue
 		}
-		for _, entry := range scanFingerprintDir(filepath.Join(cfg.VaultPath, dir)) {
+		if ctx.Err() != nil {
+			break
+		}
+		for _, entry := range scanFingerprintDir(ctx, filepath.Join(cfg.VaultPath, dir)) {
 			if entry.IsDir || !strings.HasSuffix(entry.Name, ".md") {
 				continue
 			}

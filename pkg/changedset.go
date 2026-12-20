@@ -335,7 +335,7 @@ func (i *Index) RefreshChanged(
 	// Captured before the diff reads anything: a write that lands while the refresh
 	// applies its pages leaves the next tick's fingerprint different from this one,
 	// so it is applied there instead of being folded into the recorded value.
-	fingerprint := PageFingerprint(i.cfg)
+	fingerprint := PageFingerprint(ctx, i.cfg)
 	pages, err := ChangedSet(
 		ctx,
 		i.cfg.VaultPath,
