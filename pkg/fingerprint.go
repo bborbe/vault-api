@@ -92,15 +92,84 @@ func fingerprintDir(
 	if err := ctx.Err(); err != nil {
 		return fp, err
 	}
-	entries, err := os.ReadDir(filepath.Join(vaultPath, dir))
+	entries, err := scanFingerprintDir(ctx, filepath.Join(vaultPath, dir))
 	if err != nil {
-		return fp, nil
+		return fp, err
 	}
 	for i, entry := range entries {
 		if i%fingerprintCtxCheckInterval == 0 {
 			if err := ctx.Err(); err != nil {
 				return fp, err
 			}
+		}
+		if entry.IsDir || !strings.HasSuffix(entry.Name, ".md") {
+			continue
+		}
+		fp.Count++
+		fp.TotalSize += entry.Size
+		if entry.ModTime.After(fp.MaxModTime) {
+			fp.MaxModTime = entry.ModTime
+		}
+		// The scan returns entries sorted by name, so the digest is stable
+		// across calls for the same set of pages.
+		_, _ = names.Write([]byte(dir))
+		_, _ = names.Write([]byte{0})
+		_, _ = names.Write([]byte(entry.Name))
+		_, _ = names.Write([]byte{0})
+	}
+	return fp, nil
+}
+
+// fingerprintEntry is one direct child of a page directory as the fingerprint
+// scan reports it.
+type fingerprintEntry struct {
+	Name    string
+	IsDir   bool
+	Size    int64
+	ModTime time.Time
+	// sizeKnown is false when the platform bulk scan returned no size for the
+	// entry (e.g. a symlink); the darwin scan fills those few entries with a
+	// single lstat so the result matches a per-entry stat.
+	sizeKnown bool
+}
+
+// bulkScanDir is a variable so a spec can force the per-entry fallback.
+var bulkScanDir = bulkScanFingerprintDir
+
+// scanFingerprintDir lists dir's direct children with their size and
+// modification time. On darwin the metadata is read in bulk with
+// getattrlistbulk (one syscall per buffer instead of one lstat per file);
+// elsewhere, or on any bulk failure, it falls back to os.ReadDir + Info. A
+// context that is already done is returned as its error, never as a silent
+// fallback walk.
+func scanFingerprintDir(ctx context.Context, dir string) ([]fingerprintEntry, error) {
+	entries, err := bulkScanDir(ctx, dir)
+	if err == nil {
+		return entries, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	entries = statFingerprintDir(ctx, dir)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return entries, nil
+}
+
+// statFingerprintDir is the per-entry fallback: os.ReadDir plus one stat per
+// markdown page. It filters non-pages before the stat, as the pre-bulk code
+// did, and keeps os.ReadDir's name order (so no sort is needed). It tolerates
+// entries that vanish between the listing and the stat.
+func statFingerprintDir(ctx context.Context, dir string) []fingerprintEntry {
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	entries := make([]fingerprintEntry, 0, len(dirEntries))
+	for _, entry := range dirEntries {
+		if err := ctx.Err(); err != nil {
+			return entries
 		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			continue
@@ -109,17 +178,13 @@ func fingerprintDir(
 		if err != nil {
 			continue
 		}
-		fp.Count++
-		fp.TotalSize += info.Size()
-		if info.ModTime().After(fp.MaxModTime) {
-			fp.MaxModTime = info.ModTime()
-		}
-		// os.ReadDir returns entries sorted by name, so the digest is stable
-		// across calls for the same set of pages.
-		_, _ = names.Write([]byte(dir))
-		_, _ = names.Write([]byte{0})
-		_, _ = names.Write([]byte(entry.Name()))
-		_, _ = names.Write([]byte{0})
+		entries = append(entries, fingerprintEntry{
+			Name:      entry.Name(),
+			IsDir:     entry.IsDir(),
+			Size:      info.Size(),
+			ModTime:   info.ModTime(),
+			sizeKnown: true,
+		})
 	}
-	return fp, nil
+	return entries
 }
