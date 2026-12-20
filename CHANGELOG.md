@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.92.3
 
 - perf: **the attached refresh tick computes the page-directory fingerprint once instead of twice.** In the busy-fleet 30 s profile of v0.92.2 `PageFingerprintContext` was 3.01 s of 6.01 s (50%): `skipIdleTick` walked the page directories for `IdleContext` (1.44 s) and `attachedTick` walked them again for the pre-scan fingerprint (1.24 s). `skipIdleTick` now returns the fingerprint it computed (`Index.IdleWith(fp)` replaces the internal `Idle` walk there) and `attachedTick` reuses it through a new `tickFingerprint` helper — falling back to its own deadline-bounded walk only when `skipIdleTick` returned before computing one or its walk hit `refreshTickDeadline`. Change set: `main.go`, `pkg/index.go`, `main_internal_test.go`, `pkg/changedset_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
 
