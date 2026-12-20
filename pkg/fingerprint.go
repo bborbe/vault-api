@@ -6,6 +6,7 @@ package vaultapi
 
 import (
 	"context"
+	"hash"
 	"hash/fnv"
 	"os"
 	"path/filepath"
@@ -33,6 +34,92 @@ type Fingerprint struct {
 	NameHash uint64
 }
 
+// fingerprintCtxCheckInterval is how many directory entries the ctx-aware walk
+// reads between context checks. One check per 256 entries keeps a cancelled walk
+// bounded without a select on every stat.
+const fingerprintCtxCheckInterval = 256
+
+// PageFingerprint computes the Fingerprint of the directories the index reads.
+// It lists each directory once and stats each entry, with no recursion and no
+// file reads, mirroring what Build lists. A directory that cannot be read
+// contributes nothing: Build reports that failure itself. An interrupted walk
+// returns a partial fingerprint; callers that need the error use
+// PageFingerprintContext.
+func PageFingerprint(ctx context.Context, cfg Config) Fingerprint {
+	fp, _ := PageFingerprintContext(ctx, cfg)
+	return fp
+}
+
+// PageFingerprintContext is PageFingerprint under a deadline: it checks ctx
+// between page entries and returns ctx.Err() when the caller's deadline expires
+// instead of walking every page. The walk stats every page in the page
+// directories — the dominant cost of a refresh tick on a loaded host — so the
+// refresh tick runs it under a deadline and retries on the next tick.
+func PageFingerprintContext(ctx context.Context, cfg Config) (Fingerprint, error) {
+	var fp Fingerprint
+	names := fnv.New64a()
+	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
+		part, err := fingerprintDir(ctx, cfg.VaultPath, dir, names)
+		if err != nil {
+			return Fingerprint{}, err
+		}
+		fp.Count += part.Count
+		fp.TotalSize += part.TotalSize
+		if part.MaxModTime.After(fp.MaxModTime) {
+			fp.MaxModTime = part.MaxModTime
+		}
+	}
+	if fp.Count > 0 {
+		fp.NameHash = names.Sum64()
+	}
+	return fp, nil
+}
+
+// fingerprintDir is one page directory's contribution to the fingerprint. An
+// unset page directory is not the vault root: filepath.Join(path, "") would
+// read the vault root and fold its markdown files into the digest. A directory
+// that cannot be read contributes nothing: Build reports that failure itself.
+func fingerprintDir(
+	ctx context.Context,
+	vaultPath string,
+	dir string,
+	names hash.Hash64,
+) (Fingerprint, error) {
+	var fp Fingerprint
+	if dir == "" {
+		return fp, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return fp, err
+	}
+	entries, err := scanFingerprintDir(ctx, filepath.Join(vaultPath, dir))
+	if err != nil {
+		return fp, err
+	}
+	for i, entry := range entries {
+		if i%fingerprintCtxCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return fp, err
+			}
+		}
+		if entry.IsDir || !strings.HasSuffix(entry.Name, ".md") {
+			continue
+		}
+		fp.Count++
+		fp.TotalSize += entry.Size
+		if entry.ModTime.After(fp.MaxModTime) {
+			fp.MaxModTime = entry.ModTime
+		}
+		// The scan returns entries sorted by name, so the digest is stable
+		// across calls for the same set of pages.
+		_, _ = names.Write([]byte(dir))
+		_, _ = names.Write([]byte{0})
+		_, _ = names.Write([]byte(entry.Name))
+		_, _ = names.Write([]byte{0})
+	}
+	return fp, nil
+}
+
 // fingerprintEntry is one direct child of a page directory as the fingerprint
 // scan reports it.
 type fingerprintEntry struct {
@@ -49,18 +136,21 @@ type fingerprintEntry struct {
 // bulkScanDir is a variable so a spec can force the per-entry fallback.
 var bulkScanDir = bulkScanFingerprintDir
 
-// scanFingerprintDir lists the markdown page entries directly in dir, with
-// their size and modification time. On darwin the metadata is read in bulk
-// with getattrlistbulk (one syscall per buffer instead of one lstat per file);
-// elsewhere, or on any bulk failure, it falls back to os.ReadDir + Info.
-// Entries are returned sorted by name so the name digest is stable across
-// calls for the same set of pages.
-func scanFingerprintDir(ctx context.Context, dir string) []fingerprintEntry {
+// scanFingerprintDir lists dir's direct children with their size and
+// modification time. On darwin the metadata is read in bulk with
+// getattrlistbulk (one syscall per buffer instead of one lstat per file);
+// elsewhere, or on any bulk failure, it falls back to os.ReadDir + Info. A
+// context that is already done is returned as its error, never as a silent
+// fallback walk.
+func scanFingerprintDir(ctx context.Context, dir string) ([]fingerprintEntry, error) {
 	entries, err := bulkScanDir(ctx, dir)
 	if err == nil {
-		return entries
+		return entries, nil
 	}
-	return statFingerprintDir(ctx, dir)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return statFingerprintDir(ctx, dir), nil
 }
 
 // statFingerprintDir is the per-entry fallback: os.ReadDir plus one stat per
@@ -93,44 +183,4 @@ func statFingerprintDir(ctx context.Context, dir string) []fingerprintEntry {
 		})
 	}
 	return entries
-}
-
-// PageFingerprint computes the Fingerprint of the directories the index reads.
-// It lists each directory once and reads each page entry's size and
-// modification time, with no recursion and no file reads, mirroring what Build
-// lists. A directory that cannot be read contributes nothing: Build reports
-// that failure itself. It stops early when ctx is done.
-func PageFingerprint(ctx context.Context, cfg Config) Fingerprint {
-	var fp Fingerprint
-	names := fnv.New64a()
-	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
-		// An unset page directory is not the vault root: filepath.Join(path, "")
-		// would read the vault root and fold its markdown files into the digest.
-		if dir == "" {
-			continue
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		for _, entry := range scanFingerprintDir(ctx, filepath.Join(cfg.VaultPath, dir)) {
-			if entry.IsDir || !strings.HasSuffix(entry.Name, ".md") {
-				continue
-			}
-			fp.Count++
-			fp.TotalSize += entry.Size
-			if entry.ModTime.After(fp.MaxModTime) {
-				fp.MaxModTime = entry.ModTime
-			}
-			// The scan returns entries sorted by name, so the digest is stable
-			// across calls for the same set of pages.
-			_, _ = names.Write([]byte(dir))
-			_, _ = names.Write([]byte{0})
-			_, _ = names.Write([]byte(entry.Name))
-			_, _ = names.Write([]byte{0})
-		}
-	}
-	if fp.Count > 0 {
-		fp.NameHash = names.Sum64()
-	}
-	return fp
 }

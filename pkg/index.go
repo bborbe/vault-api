@@ -2491,10 +2491,19 @@ func deferDateInvalid(task *domain.Task) bool {
 	if raw, ok := task.Get("defer_date").(string); ok && strings.TrimSpace(raw) == "" {
 		return false
 	}
-	return task.DeferDate() == nil
+	return deferDate(task) == nil
 }
 
+// deferDate projects a task's defer_date to a *time.Time.
+//
+// A zone-less ISO datetime is read in the host zone, not time.Local: inside
+// vault-api time.Local is UTC (bborbe/service's service.Main sets it), while a
+// zone-less value is the operator's wall clock. Every other shape keeps
+// vault-cli's parse.
 func deferDate(task *domain.Task) *time.Time {
+	if raw := rawDeferDate(task); isZoneLessDeferDate(raw) {
+		return parseZoneLessDeferDate(raw, hostLocation())
+	}
 	d := task.DeferDate()
 	if d == nil {
 		return nil
@@ -3091,30 +3100,29 @@ const idleFingerprintBackstop = 10 * time.Minute
 // most ticks and never skips. Comparing the page directories instead asks the
 // question that matters — has anything been written since the last refresh.
 func (i *Index) Idle(ctx context.Context) bool {
+	idle, err := i.IdleContext(ctx)
+	if err != nil {
+		return false
+	}
+	return idle
+}
+
+// IdleContext is Idle under a deadline: the fingerprint walk stops when ctx is
+// done and reports ctx.Err() instead of comparing a partial walk. A caller that
+// hits the deadline knows the tree state is unknown for this tick.
+func (i *Index) IdleContext(ctx context.Context) (bool, error) {
 	i.mu.RLock()
 	fp, at, ok := i.appliedFingerprint, i.appliedFingerprintAt, i.appliedFingerprintSet
 	now := i.clock.Now().Time()
 	i.mu.RUnlock()
 	if !ok || now.Sub(at) >= idleFingerprintBackstop {
-		return false
+		return false, nil
 	}
-	return PageFingerprint(ctx, i.cfg) == fp
-}
-
-// IdleWith is Idle against a fingerprint the caller already computed. The
-// attached refresh tick computes the page-directory fingerprint once and uses
-// it both for the skip decision and, when the tick does not skip, as the
-// pre-scan fingerprint RememberFingerprint records — instead of walking the
-// directories twice per tick.
-func (i *Index) IdleWith(fp Fingerprint) bool {
-	i.mu.RLock()
-	applied, at, ok := i.appliedFingerprint, i.appliedFingerprintAt, i.appliedFingerprintSet
-	now := i.clock.Now().Time()
-	i.mu.RUnlock()
-	if !ok || now.Sub(at) >= idleFingerprintBackstop {
-		return false
+	current, err := PageFingerprintContext(ctx, i.cfg)
+	if err != nil {
+		return false, err
 	}
-	return fp == applied
+	return current == fp, nil
 }
 
 // RememberFingerprint records the fingerprint the index content now corresponds

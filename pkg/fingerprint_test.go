@@ -6,6 +6,8 @@ package vaultapi_test
 
 import (
 	"context"
+	stderrors "errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -109,3 +111,75 @@ var _ = Describe("PageFingerprint", func() {
 		Expect(fp.Count).To(Equal(1))
 	})
 })
+
+var _ = Describe("PageFingerprintContext", func() {
+	var (
+		root string
+		cfg  vaultapi.Config
+	)
+
+	BeforeEach(func() {
+		var err error
+		root, err = os.MkdirTemp("", "vault-api-fp-ctx")
+		Expect(err).NotTo(HaveOccurred())
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		cfg = vaultapi.Config{VaultPath: root, TasksDir: "T", GoalsDir: "G", TopicsDir: "P"}
+	})
+
+	AfterEach(func() { _ = os.RemoveAll(root) })
+
+	It("returns the same fingerprint as PageFingerprint for a live context", func() {
+		Expect(os.WriteFile(filepath.Join(root, "T", "a.md"), []byte("x"), 0o600)).To(Succeed())
+		fp, err := vaultapi.PageFingerprintContext(context.Background(), cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fp).To(Equal(vaultapi.PageFingerprint(context.Background(), cfg)))
+	})
+
+	// The walk stats every page; a tick under a deadline must stop at the
+	// deadline instead of finishing the walk and only then noticing.
+	It("returns the context error when the deadline has already passed", func() {
+		Expect(os.WriteFile(filepath.Join(root, "T", "a.md"), []byte("x"), 0o600)).To(Succeed())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := vaultapi.PageFingerprintContext(ctx, cfg)
+		Expect(err).To(HaveOccurred())
+		Expect(stderrors.Is(err, context.Canceled)).To(BeTrue())
+	})
+
+	// The walk checks ctx every 256 entries, so a deadline that lands mid-walk
+	// stops the walk rather than finishing every stat first.
+	It("returns the context error when the deadline lands mid-walk", func() {
+		for i := 0; i < 300; i++ {
+			Expect(os.WriteFile(
+				filepath.Join(root, "T", fmt.Sprintf("p%03d.md", i)),
+				[]byte("x"), 0o600,
+			)).To(Succeed())
+		}
+		// The walk checks ctx before the directory, at entry 0, and at entry 256.
+		// This context is done on the third check, so the cancellation lands
+		// inside the loop.
+		ctx := &cancelOnCheck{checks: 2}
+		_, err := vaultapi.PageFingerprintContext(ctx, cfg)
+		Expect(err).To(HaveOccurred())
+		Expect(stderrors.Is(err, context.Canceled)).To(BeTrue())
+	})
+})
+
+// cancelOnCheck is a context that answers Err() with context.Canceled after
+// `checks` calls that returned nil, so a test can cancel a walk between two
+// of its periodic ctx checks.
+type cancelOnCheck struct {
+	context.Context
+	checks int
+	calls  int
+}
+
+func (c *cancelOnCheck) Err() error {
+	c.calls++
+	if c.calls > c.checks {
+		return context.Canceled
+	}
+	return nil
+}

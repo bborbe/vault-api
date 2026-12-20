@@ -750,6 +750,8 @@ var _ = Describe("Index", func() {
 		writeFile(tasksDir, "NullDefer", taskFrontmatter("status: next", "defer_date: null"))
 		writeFile(tasksDir, "BareDefer", taskFrontmatter("status: next", "defer_date:"))
 		writeFile(tasksDir, "DateDefer", taskFrontmatter("status: next", "defer_date: 2026-12-01"))
+		writeFile(tasksDir, "ZoneLessDefer", taskFrontmatter("status: next", `defer_date: "2026-12-19T06:00:00"`))
+		writeFile(tasksDir, "ZoneLessDeferCEST", taskFrontmatter("status: next", `defer_date: "2026-07-01T06:00:00"`))
 		writeFile(tasksDir, "NoDefer", taskFrontmatter("status: next"))
 		Expect(index.Build(ctx, store)).To(Succeed())
 
@@ -773,6 +775,22 @@ var _ = Describe("Index", func() {
 		Expect(found).To(BeTrue())
 		Expect(dateDefer.DeferDateRaw).To(Equal("2026-12-01"))
 		Expect(dateDefer.DeferDateInvalid).To(BeFalse())
+
+		zoneLess, found, _ := index.GetTask("ZoneLessDefer")
+		Expect(found).To(BeTrue())
+		Expect(zoneLess.DeferDateRaw).To(Equal("2026-12-19T06:00:00"))
+		Expect(zoneLess.DeferDateInvalid).To(BeFalse())
+		Expect(zoneLess.DeferDate).NotTo(BeNil())
+		Expect(zoneLess.DeferDate.Hour()).To(Equal(6))
+		Expect(zoneLess.DeferDate.Minute()).To(Equal(0))
+
+		zoneLessCEST, found, _ := index.GetTask("ZoneLessDeferCEST")
+		Expect(found).To(BeTrue())
+		Expect(zoneLessCEST.DeferDateRaw).To(Equal("2026-07-01T06:00:00"))
+		Expect(zoneLessCEST.DeferDateInvalid).To(BeFalse())
+		Expect(zoneLessCEST.DeferDate).NotTo(BeNil())
+		Expect(zoneLessCEST.DeferDate.Hour()).To(Equal(6))
+		Expect(zoneLessCEST.DeferDate.Minute()).To(Equal(0))
 
 		noDefer, found, _ := index.GetTask("NoDefer")
 		Expect(found).To(BeTrue())

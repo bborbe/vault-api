@@ -77,6 +77,15 @@ const decisionsDirDefault = "40 Decisions"
 // most one interval. Same value as the attached backstop, for the same reason.
 var rebuildInterval = 10 * time.Minute
 
+// refreshTickDeadline bounds one refresh tick's wall time. A tick's cost is
+// filesystem syscalls — the page-directory fingerprint walk plus the two git
+// subprocesses over the same tree — and on a loaded host those stretch from tens
+// of milliseconds to 10–30 s (measured 2026-12-19: 15 ticks over 10 s, max
+// 31.687 s at load 18–28). A tick that has not finished by the deadline is
+// cancelled and retried on the next tick instead of blocking the refresh loop
+// for the whole walk.
+var refreshTickDeadline = 8 * time.Second
+
 // shouldRebuild reports whether a HEAD move may rebuild now. It is a pure function
 // so the rate-limit decision is testable without running the loop or waiting out
 // a real interval: two moves inside one interval must produce one rebuild.
@@ -482,13 +491,12 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 					continue
 				}
 				head := vaultapi.ResolveHead(extra.cfg.VaultPath)
-				skip, fp, fpSet := a.skipIdleTick(ctx, extra, head, &cursor)
-				if skip {
+				if a.skipIdleTick(ctx, extra, head, &cursor) {
 					lastScan = time.Now()
 					continue
 				}
 				lastScan = time.Now()
-				state = a.attachedTick(ctx, extra, state, &unavailable, &cursor, fp, fpSet)
+				state = a.attachedTick(ctx, extra, state, &unavailable, &cursor)
 			}
 		}
 	}
@@ -503,48 +511,48 @@ func (a *application) attachedRefresh(extra attachedVault) run.Func {
 // failed to apply, or a backstop that is due must still reach attachedTick.
 // Skipping costs no git child: ResolveHead reads .git/HEAD directly, unlike the
 // git-status TreeIdle check this replaces.
-//
-// It returns the fingerprint it computed (when it reached the idle check) so
-// attachedTick can reuse it as the pre-scan fingerprint instead of walking the
-// page directories a second time in the same tick.
 func (a *application) skipIdleTick(
 	ctx context.Context,
 	extra attachedVault,
 	head string,
 	cursor *attachedScanCursor,
-) (bool, vaultapi.Fingerprint, bool) {
+) bool {
 	if head == "" {
-		return false, vaultapi.Fingerprint{}, false
+		return false
 	}
 	// The cheap cadence and state checks come before Idle(): Idle() walks the
 	// page directories (one ReadDir plus a stat per page), and a tick that
 	// cannot skip on a cadence or pending-refresh ground should not pay it.
 	if time.Since(cursor.lastWalk) >= attachedPageStateBackstopInterval {
-		return false, vaultapi.Fingerprint{}, false
+		return false
 	}
 	if cursor.lastWorktreeDiff.IsZero() ||
 		time.Since(cursor.lastWorktreeDiff) >= attachedWorktreeDiffInterval {
-		return false, vaultapi.Fingerprint{}, false
+		return false
 	}
 	if extra.index.PendingRefresh() || time.Since(cursor.lastFull) >= attachedFullRebuildInterval {
-		return false, vaultapi.Fingerprint{}, false
+		return false
 	}
 	if !extra.index.Built() {
-		return false, vaultapi.Fingerprint{}, false
+		return false
 	}
 	// The skip is keyed on the working tree's own fingerprint, not on HEAD: on a
 	// git-ai-sync vault a commit moves HEAD every few seconds while the tree it
 	// committed is already indexed, so a HEAD comparison is false on most ticks
 	// and the skip almost never fires. Idle() compares the page directories'
-	// fingerprint against the one the last refresh applied.
-	fp := vaultapi.PageFingerprint(ctx, extra.cfg)
-	if !extra.index.IdleWith(fp) {
-		return false, fp, true
+	// fingerprint against the one the last refresh applied. The walk is bounded
+	// by refreshTickDeadline: a walk that ran past it answers false (the tree
+	// state is unknown), so the tick falls through to the incremental scan.
+	idleCtx, cancel := context.WithTimeout(ctx, refreshTickDeadline)
+	idle := extra.index.Idle(idleCtx)
+	cancel()
+	if !idle {
+		return false
 	}
 	logIdleSkip(head, extra.index.IndexedHead())
 	extra.index.MarkHeadCurrent(head)
 	extra.index.Verify()
-	return true, fp, true
+	return true
 }
 
 // logIdleSkip records a refresh tick that skipped its diff because the working
@@ -692,17 +700,15 @@ func (a *application) attachedTick(
 	state vaultapi.PageState,
 	unavailable *bool,
 	cursor *attachedScanCursor,
-	fp vaultapi.Fingerprint,
-	fpSet bool,
 ) vaultapi.PageState {
 	// Captured before the scan reads anything: a write that lands while this tick
 	// applies its pages then leaves the next tick's fingerprint different from the
-	// recorded one, so it is applied there instead of being skipped. skipIdleTick
-	// already computed the same fingerprint moments ago; reuse it when it did.
-	fingerprint := fp
-	if !fpSet {
-		fingerprint = vaultapi.PageFingerprint(ctx, extra.cfg)
-	}
+	// recorded one, so it is applied there instead of being skipped. The walk is
+	// bounded by refreshTickDeadline; a walk that ran past it is not recorded, so
+	// the next tick re-walks the whole tree rather than trusting a partial one.
+	fpCtx, cancelFingerprint := context.WithTimeout(ctx, refreshTickDeadline)
+	fingerprint, fingerprintErr := vaultapi.PageFingerprintContext(fpCtx, extra.cfg)
+	cancelFingerprint()
 	next, walked, covered, err := a.scanAttachedPages(ctx, extra, state, cursor)
 	if err != nil {
 		// A permission denial is not a transient read failure: the tree stays
@@ -762,8 +768,16 @@ func (a *application) attachedTick(
 		// corresponds to instead of rebuilding the whole vault: the diff already
 		// lists everything the stat scan could not see, so a page that became
 		// readable or a missed stat is still picked up, at one diff's cost.
-		if _, _, err := extra.index.RefreshChanged(ctx, extra.store); err != nil &&
-			!stderrors.Is(err, vaultapi.ErrPartialRefresh) {
+		tickCtx, cancel := context.WithTimeout(ctx, refreshTickDeadline)
+		_, _, err := extra.index.RefreshChanged(tickCtx, extra.store)
+		cancel()
+		if tickDeadlineExceeded(err) {
+			// A tick cancelled at its deadline is transient: leave lastFull
+			// untouched so the next tick retries the backstop instead of waiting
+			// out the 10-minute interval.
+			return next
+		}
+		if err != nil && !stderrors.Is(err, vaultapi.ErrPartialRefresh) {
 			a.rebuildAttached(ctx, extra, unavailable)
 		}
 		cursor.lastFull = time.Now()
@@ -774,8 +788,9 @@ func (a *application) attachedTick(
 	// actually read the working tree (a full walk or a worktree diff). A no-op
 	// tick or a tree-to-tree diff did not see uncommitted edits, so recording the
 	// pre-scan fingerprint there would let Idle() skip a tree the index has not
-	// caught up with.
-	if covered {
+	// caught up with. A walk cancelled at its deadline is not recorded: it is
+	// partial, so the next tick re-walks the whole tree instead of trusting it.
+	if covered && fingerprintErr == nil {
 		extra.index.RememberFingerprint(fingerprint)
 	}
 	extra.index.Verify()
@@ -1306,16 +1321,12 @@ func rebuildOrVerify(
 		index.Verify()
 		return
 	}
-	// The working tree's own fingerprint gates the diff: when it matches the one
-	// the last refresh applied, nothing has been written since — a git-ai-sync
-	// commit that only moves HEAD re-lists pages the index already holds — so the
-	// diff is skipped. The cadence clock still advances so the fingerprint walk
-	// runs at the diff's interval rather than on every poll tick. PendingRefresh()
-	// is checked first: it is cheap, and a pending retry must never be skipped.
-	if !index.PendingRefresh() && index.Idle(ctx) {
-		logIdleSkip(head, index.IndexedHead())
-		index.MarkHeadCurrent(head)
-		index.Verify()
+	// The tick's work runs under refreshTickDeadline so a loaded host's slow
+	// filesystem walks cannot hold the loop for 10–30 s. The idle check and the
+	// diff share the deadline.
+	tickCtx, cancel := context.WithTimeout(ctx, refreshTickDeadline)
+	defer cancel()
+	if idleOrDeadline(tickCtx, index, head) {
 		*lastDiff = time.Now()
 		return
 	}
@@ -1325,10 +1336,19 @@ func rebuildOrVerify(
 	// so a full archive export here was the whole cost this change removes.
 	// It runs even when HEAD has not moved, because the working tree can change
 	// before anything commits it.
-	_, _, refreshErr := index.RefreshChanged(ctx, store)
+	_, _, refreshErr := index.RefreshChanged(tickCtx, store)
 	if refreshErr == nil || stderrors.Is(refreshErr, vaultapi.ErrPartialRefresh) {
 		// A partial refresh is not a reason to rebuild: the base advanced and the
 		// failed pages are re-read as ghosts on the next tick.
+		return
+	}
+	// A tick that ran past its deadline was cancelled on purpose: the next tick
+	// retries the same diff, so this is transient, not a reason to rebuild the
+	// whole vault (the fallback below would read the vault for tens of seconds
+	// under exactly the load that caused the deadline).
+	if tickDeadlineExceeded(refreshErr) {
+		glog.Warningf("refresh tick exceeded deadline: %v", refreshErr)
+		index.Verify()
 		return
 	}
 	// No base has published yet, or the diff itself failed: a full build is the only
@@ -1346,6 +1366,40 @@ func rebuildOrVerify(
 	// index is still serving.
 	glog.Warningf("changed-set refresh failed: %v", refreshErr)
 	index.Verify()
+}
+
+// idleOrDeadline reports whether this refresh tick has nothing to diff. The
+// working tree's own fingerprint gates the diff: when it matches the one the
+// last refresh applied, nothing has been written since — a git-ai-sync commit
+// that only moves HEAD re-lists pages the index already holds — so the diff is
+// skipped. PendingRefresh() is checked first: it is cheap, and a pending retry
+// must never be skipped. A fingerprint walk that ran past tickCtx's deadline is
+// handled here too: the tree state is unknown for this tick, so the tick is
+// skipped and the next one retries rather than holding the loop for the rest of
+// the walk.
+func idleOrDeadline(tickCtx context.Context, index *vaultapi.Index, head string) bool {
+	if index.PendingRefresh() {
+		return false
+	}
+	idle, idleErr := index.IdleContext(tickCtx)
+	if idleErr != nil {
+		glog.Warningf("refresh tick exceeded deadline before diff: %v", idleErr)
+		index.Verify()
+		return true
+	}
+	if !idle {
+		return false
+	}
+	logIdleSkip(head, index.IndexedHead())
+	index.MarkHeadCurrent(head)
+	index.Verify()
+	return true
+}
+
+// tickDeadlineExceeded reports whether a refresh error is the tick's own
+// deadline (or the parent context ending) rather than a diff failure.
+func tickDeadlineExceeded(err error) bool {
+	return stderrors.Is(err, context.DeadlineExceeded) || stderrors.Is(err, context.Canceled)
 }
 
 // watchRefresh is the local-mode refresh: the filesystem watch drives rebuilds,
