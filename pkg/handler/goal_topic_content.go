@@ -25,6 +25,9 @@ import (
 type GoalDocument struct {
 	Frontmatter map[string]any `json:"frontmatter"`
 	Body        string         `json:"body"`
+	// WikilinkTargets is every `[[target]]` name the frontmatter values carry,
+	// deduplicated.
+	WikilinkTargets []string `json:"wikilink_targets"`
 }
 
 // TopicDocument is one topic page read in full, plus the members its `## Goals`
@@ -38,6 +41,9 @@ type TopicDocument struct {
 	Frontmatter map[string]any `json:"frontmatter"`
 	Body        string         `json:"body"`
 	Members     []string       `json:"members"`
+	// WikilinkTargets is every `[[target]]` name the frontmatter values carry,
+	// deduplicated.
+	WikilinkTargets []string `json:"wikilink_targets"`
 }
 
 // handleGetGoalDocument serves GET /api/v1/goals/{id}/content.
@@ -74,7 +80,11 @@ func handleGetGoalDocument(deps writeDeps) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		writeJSON(w, http.StatusOK, GoalDocument{Frontmatter: frontmatter, Body: body})
+		writeJSON(w, http.StatusOK, GoalDocument{
+			Frontmatter:     frontmatter,
+			Body:            body,
+			WikilinkTargets: frontmatterWikilinkTargets(frontmatter),
+		})
 	}
 }
 
@@ -108,9 +118,10 @@ func handleGetTopicDocument(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, TopicDocument{
-			Frontmatter: frontmatter,
-			Body:        body,
-			Members:     declaredMembers(body),
+			Frontmatter:     frontmatter,
+			Body:            body,
+			Members:         declaredMembers(body),
+			WikilinkTargets: frontmatterWikilinkTargets(frontmatter),
 		})
 	}
 }

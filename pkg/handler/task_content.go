@@ -32,6 +32,10 @@ type TaskDocument struct {
 	Title       string         `json:"title"`
 	Frontmatter map[string]any `json:"frontmatter"`
 	Body        string         `json:"body"`
+	// WikilinkTargets is every `[[target]]` name the frontmatter values carry,
+	// deduplicated. A caller that treats any frontmatter wikilink as a link
+	// reads them here instead of rendering the untyped frontmatter map itself.
+	WikilinkTargets []string `json:"wikilink_targets"`
 	// Reopened marks a create that replaced a terminal occupant rather than
 	// writing a free path. Absent on every ordinary create, so a caller that
 	// ignores it is unaffected and one that logs it can record the reopen.
@@ -120,10 +124,11 @@ func unionFields(sets ...map[string]bool) map[string]bool {
 // view renders the document as the typed read.
 func (d document) view() TaskDocument {
 	return TaskDocument{
-		ID:          d.item.ID,
-		Title:       d.item.Title,
-		Frontmatter: d.frontmatter,
-		Body:        pageBody(string(d.raw)),
+		ID:              d.item.ID,
+		Title:           d.item.Title,
+		Frontmatter:     d.frontmatter,
+		Body:            pageBody(string(d.raw)),
+		WikilinkTargets: frontmatterWikilinkTargets(d.frontmatter),
 	}
 }
 

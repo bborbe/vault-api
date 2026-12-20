@@ -132,6 +132,20 @@ var _ = Describe("Task content endpoints", func() {
 			Expect(frontmatter["priority"]).To(BeNumerically("==", 2))
 		})
 
+		It("serves the frontmatter wikilink targets as a typed field", func() {
+			seed(
+				"task_identifier: task-1\nstatus: in_progress\ngoals: [\"[[Alpha Goal]]\", \"[[Beta Goal]]\"]\n",
+			)
+			recorder := call(http.MethodGet, "/api/v1/tasks/task-1", "")
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+
+			var body struct {
+				WikilinkTargets []string `json:"wikilink_targets"`
+			}
+			Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+			Expect(body.WikilinkTargets).To(Equal([]string{"Alpha Goal", "Beta Goal"}))
+		})
+
 		It("keeps a frontmatter block scalar that contains a delimiter line", func() {
 			// YAML allows a block scalar whose lines begin with dashes. Splitting on
 			// the first "\n---" would cut the real frontmatter in half and move the
