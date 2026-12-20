@@ -116,6 +116,7 @@ func handlePatchTaskAnswers(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		document.raw = []byte(replaced)
+		evictDocument(deps, document)
 		writeJSON(w, http.StatusOK, document.view())
 	}
 }

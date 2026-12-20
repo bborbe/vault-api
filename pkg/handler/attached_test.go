@@ -151,3 +151,81 @@ var _ = Describe("Multi-vault task reads", func() {
 		Expect(recorder.Code).To(Equal(http.StatusNotFound))
 	})
 })
+
+// The document cache is keyed on vault and id, so two vaults holding the same
+// task_identifier must never share an entry.
+var _ = Describe("Task document cache across vaults", func() {
+	const secret = "test-secret"
+
+	var (
+		ctx    context.Context
+		roots  []string
+		router http.Handler
+	)
+
+	newVault := func(name, body string) (*vaultapi.Index, string) {
+		root, err := os.MkdirTemp("", "vault-api-doccache-"+name)
+		Expect(err).To(BeNil())
+		tasks := filepath.Join(root, "25 Tasks")
+		Expect(os.MkdirAll(tasks, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(tasks, "Shared.md"),
+			[]byte("---\ntask_identifier: shared-1\nstatus: in_progress\n---\n\n"+body+"\n"),
+			0o600,
+		)).To(Succeed())
+		config := storage.DefaultConfig()
+		config.TasksDir = "25 Tasks"
+		index := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: root,
+			VaultName: name,
+			TasksDir:  "25 Tasks",
+		}, fakeMetrics{})
+		Expect(index.Build(ctx, storage.NewPageStorage(config))).To(Succeed())
+		return index, root
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		primary, primaryRoot := newVault("private-personal", "primary body")
+		attached, attachedRoot := newVault("seibert-brogrammers", "attached body")
+		roots = []string{primaryRoot, attachedRoot}
+		primary.Attach(attached)
+
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.NewDateTime(2026, 11, 23, 12, 0, 0, 0, time.UTC))
+		router = handler.NewHandler(
+			ctx, primary, newTestStore(), secret, primaryRoot, "25 Tasks", "private-personal",
+			&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+		)
+	})
+
+	AfterEach(func() {
+		for _, root := range roots {
+			Expect(os.RemoveAll(root)).To(Succeed())
+		}
+	})
+
+	get := func(path string) string {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.Header.Set("X-Gateway-Secret", secret)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		Expect(recorder.Code).To(Equal(http.StatusOK), recorder.Body.String())
+		var body struct {
+			Body string `json:"body"`
+		}
+		Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+		return body.Body
+	}
+
+	It("serves each vault its own cached document for the same task id", func() {
+		Expect(get("/api/v1/tasks/shared-1")).To(ContainSubstring("primary body"))
+		Expect(get("/api/v1/tasks/shared-1?vault=seibert-brogrammers")).
+			To(ContainSubstring("attached body"))
+
+		// Both are now cached; the repeat reads must still resolve per vault.
+		Expect(get("/api/v1/tasks/shared-1")).To(ContainSubstring("primary body"))
+		Expect(get("/api/v1/tasks/shared-1?vault=seibert-brogrammers")).
+			To(ContainSubstring("attached body"))
+	})
+})

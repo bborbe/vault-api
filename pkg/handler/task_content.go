@@ -661,6 +661,7 @@ func handlePutTaskContent(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		document.raw = []byte(replaced)
+		evictDocument(deps, document)
 		writeJSON(w, http.StatusOK, document.view())
 	}
 }
@@ -737,6 +738,7 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
+		evictDocumentPath(deps, deps.vaultPath, path)
 		indexCreatedTask(ctx, deps, path, frontmatter, rendered)
 		writeJSON(w, http.StatusCreated, TaskDocument{
 			ID:              fmt.Sprint(frontmatter["task_identifier"]),
@@ -976,6 +978,7 @@ func reopenTerminalTask(
 		})
 		return
 	}
+	evictDocumentPath(deps, deps.vaultPath, path)
 	indexCreatedTask(ctx, deps, path, frontmatter, rendered)
 	writeJSON(w, http.StatusOK, TaskDocument{
 		ID:              fmt.Sprint(frontmatter["task_identifier"]),

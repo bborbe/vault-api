@@ -230,6 +230,94 @@ var _ = Describe("Task content endpoints", func() {
 			Expect(second.Code).To(Equal(http.StatusOK))
 			Expect(decode(second)["body"]).To(Equal("## Notes\n\nchanged on disk\n"))
 		})
+
+		It("serves the new document after a PATCH that leaves size and mtime unchanged", func() {
+			// Eviction on the write path is what invalidates here: the PATCH swaps
+			// one character in place, and the original mtime is restored, so the
+			// cached stat still matches. Only an evicted entry can answer fresh.
+			seed("task_identifier: task-1\nstatus: in_progress\npriority: 1\n")
+			disk := &diskWriter{vaultPath: vaultPath}
+			clock := libtime.NewCurrentDateTime()
+			clock.SetNow(libtime.NewDateTime(2026, 10, 25, 12, 0, 0, 0, time.UTC))
+			withDisk := handler.NewHandler(
+				ctx, index, newTestStore(), secret, vaultPath, "25 Tasks", "test", disk, clock,
+				&recordingPublisher{}, &fakeRefClient{}, nil,
+			)
+			send := func(method, path, body string) *httptest.ResponseRecorder {
+				request := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+				request.Header.Set("X-Gateway-Secret", secret)
+				request.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				withDisk.ServeHTTP(recorder, request)
+				return recorder
+			}
+			pagePath := filepath.Join(tasksDir, "Alpha.md")
+			before, err := os.Stat(pagePath)
+			Expect(err).To(BeNil())
+
+			first := send(http.MethodGet, "/api/v1/tasks/task-1", "")
+			Expect(first.Code).To(Equal(http.StatusOK))
+			firstFrontmatter, ok := decode(first)["frontmatter"].(map[string]any)
+			Expect(ok).To(BeTrue())
+			Expect(firstFrontmatter["priority"]).To(BeNumerically("==", 1))
+
+			patched := send(http.MethodPatch, "/api/v1/tasks/task-1", `{"priority":2}`)
+			Expect(patched.Code).To(Equal(http.StatusOK), patched.Body.String())
+			after, err := os.Stat(pagePath)
+			Expect(err).To(BeNil())
+			Expect(after.Size()).To(Equal(before.Size()))
+			Expect(os.Chtimes(pagePath, before.ModTime(), before.ModTime())).To(Succeed())
+
+			second := send(http.MethodGet, "/api/v1/tasks/task-1", "")
+			Expect(second.Code).To(Equal(http.StatusOK))
+			secondFrontmatter, ok := decode(second)["frontmatter"].(map[string]any)
+			Expect(ok).To(BeTrue())
+			Expect(secondFrontmatter["priority"]).To(BeNumerically("==", 2))
+		})
+
+		It("serves the new document after a body PUT that leaves size and mtime unchanged", func() {
+			seed("task_identifier: task-1\nstatus: in_progress\n")
+			disk := &diskWriter{vaultPath: vaultPath}
+			clock := libtime.NewCurrentDateTime()
+			clock.SetNow(libtime.NewDateTime(2026, 10, 25, 12, 0, 0, 0, time.UTC))
+			withDisk := handler.NewHandler(
+				ctx, index, newTestStore(), secret, vaultPath, "25 Tasks", "test", disk, clock,
+				&recordingPublisher{}, &fakeRefClient{}, nil,
+			)
+			send := func(method, path, body string) *httptest.ResponseRecorder {
+				request := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+				request.Header.Set("X-Gateway-Secret", secret)
+				request.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				withDisk.ServeHTTP(recorder, request)
+				return recorder
+			}
+			pagePath := filepath.Join(tasksDir, "Alpha.md")
+			before, err := os.Stat(pagePath)
+			Expect(err).To(BeNil())
+
+			first := send(http.MethodGet, "/api/v1/tasks/task-1", "")
+			Expect(first.Code).To(Equal(http.StatusOK))
+			Expect(decode(first)["body"]).To(Equal(contentBody))
+
+			// Same byte length as contentBody: "written" -> "changed" keeps the
+			// file size identical, so only eviction invalidates the cached entry.
+			changed := "## Notes\n\nchanged by the API\n"
+			Expect(changed).To(HaveLen(len(contentBody)))
+			put := send(
+				http.MethodPut, "/api/v1/tasks/task-1/content",
+				`{"body":"## Notes\n\nchanged by the API\n"}`,
+			)
+			Expect(put.Code).To(Equal(http.StatusOK), put.Body.String())
+			after, err := os.Stat(pagePath)
+			Expect(err).To(BeNil())
+			Expect(after.Size()).To(Equal(before.Size()))
+			Expect(os.Chtimes(pagePath, before.ModTime(), before.ModTime())).To(Succeed())
+
+			second := send(http.MethodGet, "/api/v1/tasks/task-1", "")
+			Expect(second.Code).To(Equal(http.StatusOK))
+			Expect(decode(second)["body"]).To(Equal(changed))
+		})
 	})
 
 	Describe("PATCH /tasks/{id}", func() {

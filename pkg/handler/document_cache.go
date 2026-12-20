@@ -27,6 +27,24 @@ const (
 	documentCacheMaxTotalBytes = 32 << 20
 )
 
+// documentPageStat is the page's size and modification time, captured no later
+// than the moment its content was read.
+type documentPageStat struct {
+	size    int64
+	modTime time.Time
+	ok      bool
+}
+
+// statDocumentPage stats path when it is a regular file. ok is false for a
+// missing path, a directory, or any stat error.
+func statDocumentPage(path string) documentPageStat {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return documentPageStat{}
+	}
+	return documentPageStat{size: info.Size(), modTime: info.ModTime(), ok: true}
+}
+
 // documentCacheEntry is one rendered working-tree task document and the page
 // stat it was rendered from.
 type documentCacheEntry struct {
@@ -45,9 +63,16 @@ type documentCacheEntry struct {
 // page storage and re-encoded the whole document. A cached entry is served only
 // while the page at the same path still has the cached size and mtime, so any
 // edit — vault-api's own write or an external one — misses the cache and
-// re-reads. A missing or unreadable page never hits the cache. A hit skips the
-// page read, so vault_api_file_reads_total{kind="page_read"} does not move on a
-// repeat read of an unchanged page.
+// re-reads. Every API write also evicts its page's entry, which covers a
+// same-size edit inside the filesystem's timestamp granularity. A missing or
+// unreadable page never hits the cache. A hit skips the page read, so
+// vault_api_file_reads_total{kind="page_read"} does not move on a repeat read of
+// an unchanged page.
+//
+// The stat an entry is tagged with is taken BEFORE the page is read, never
+// after: a body is therefore never paired with a stat newer than itself. If the
+// page changes between the stat and the read, the entry carries the older stat
+// and the next get sees a mismatch (a miss), never a stale hit.
 type documentCache struct {
 	mu            sync.Mutex
 	entries       map[string]documentCacheEntry
@@ -71,30 +96,28 @@ func (c *documentCache) get(key, path string) ([]byte, bool) {
 	if c == nil {
 		return nil, false
 	}
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	stat := statDocumentPage(path)
+	if !stat.ok {
 		return nil, false
 	}
 	c.mu.Lock()
 	entry, ok := c.entries[key]
 	c.mu.Unlock()
-	if !ok || entry.path != path || entry.size != info.Size() ||
-		!entry.modTime.Equal(info.ModTime()) {
+	if !ok || entry.path != path || entry.size != stat.size ||
+		!entry.modTime.Equal(stat.modTime) {
 		return nil, false
 	}
 	return entry.body, true
 }
 
-// put stores the rendered body under key when the page at path is a regular
-// file and the body fits the per-entry and total budgets, replacing any
-// previous entry for key and evicting the oldest entries until both budgets
-// hold.
-func (c *documentCache) put(key, path string, body []byte) {
-	if c == nil || len(body) > c.maxEntryBytes {
-		return
-	}
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+// put stores the rendered body under key tagged with the stat captured before
+// the page was read. The caller supplies the stat; put never stats the page
+// itself, so a change that lands after the read cannot tag the old body with a
+// newer stat. A body without a stat or over the per-entry budget is not stored.
+// Replacing a key charges only the new body, and the oldest entries are evicted
+// until both budgets hold.
+func (c *documentCache) put(key, path string, stat documentPageStat, body []byte) {
+	if c == nil || !stat.ok || len(body) > c.maxEntryBytes {
 		return
 	}
 	c.mu.Lock()
@@ -120,12 +143,70 @@ func (c *documentCache) put(key, path string, body []byte) {
 	}
 	c.entries[key] = documentCacheEntry{
 		path:    path,
-		size:    info.Size(),
-		modTime: info.ModTime(),
+		size:    stat.size,
+		modTime: stat.modTime,
 		body:    body,
 	}
 	c.order = append(c.order, key)
 	c.totalBytes += len(body)
+}
+
+// evict drops the entry stored under key, if any.
+func (c *documentCache) evict(key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, found := c.entries[key]
+	if !found {
+		return
+	}
+	c.totalBytes -= len(entry.body)
+	delete(c.entries, key)
+	c.dropOrderLocked(key)
+}
+
+// evictPath drops every entry rendered from the page at path, whatever key it
+// was stored under — a re-addressed task keeps its path while its id changes,
+// so the old id's key must go too.
+func (c *documentCache) evictPath(path string) {
+	if c == nil || path == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := c.order[:0]
+	for _, key := range c.order {
+		entry, found := c.entries[key]
+		if found && entry.path == path {
+			c.totalBytes -= len(entry.body)
+			delete(c.entries, key)
+			continue
+		}
+		kept = append(kept, key)
+	}
+	c.order = kept
+}
+
+// evictDocument drops the cached working-tree response for a document the API
+// has just written. The stat check would miss it anyway; eviction also covers a
+// same-size write that leaves the page's mtime unchanged.
+func evictDocument(deps writeDeps, document document) {
+	if deps.docCache == nil {
+		return
+	}
+	deps.docCache.evict(workingTreeDocumentKey(document.vault, document.item.ID))
+	deps.docCache.evictPath(document.absPath)
+}
+
+// evictDocumentPath drops the cached working-tree response for a page written
+// at a vault-relative path (a create or reopen, which have no loaded document).
+func evictDocumentPath(deps writeDeps, vaultPath, relPath string) {
+	if deps.docCache == nil {
+		return
+	}
+	deps.docCache.evictPath(workingTreeDocumentAbsPath(vaultPath, relPath))
 }
 
 // dropOrderLocked removes key from the insertion-order list. The caller holds
@@ -177,15 +258,17 @@ func writeCachedDocument(w http.ResponseWriter, body []byte) {
 
 // writeWorkingTreeDocument answers a working-tree task-document read from a
 // freshly loaded document, rendering it once and caching the serialised body
-// for the next read.
+// for the next read. The entry is tagged with the stat captured before the page
+// was read, never a fresh stat of its own.
 func writeWorkingTreeDocument(w http.ResponseWriter, deps writeDeps, document document) {
-	if deps.docCache != nil && document.absPath != "" {
+	if deps.docCache != nil && document.absPath != "" && document.absStat.ok {
 		body, err := json.Marshal(document.view())
 		if err == nil {
 			body = append(body, '\n')
 			deps.docCache.put(
 				workingTreeDocumentKey(document.vault, document.item.ID),
 				document.absPath,
+				document.absStat,
 				body,
 			)
 			writeCachedDocument(w, body)

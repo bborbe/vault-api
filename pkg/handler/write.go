@@ -321,6 +321,10 @@ type document struct {
 	// absPath is the page's absolute filesystem path, used to validate the
 	// document cache. Empty when the path could not be resolved.
 	absPath string
+	// absStat is the page's size and mtime captured BEFORE its content was
+	// read, so a cached response is never tagged with a stat newer than the
+	// bytes it was rendered from.
+	absStat documentPageStat
 	// cleared names keys to remove from the block outright. It is separate from
 	// changed because a removal is not a value: PatchFrontmatter renders a nil
 	// value as `key: null`, which leaves the key present.
@@ -587,6 +591,11 @@ func readDocument(
 	// increments vault_api_file_reads_total{kind="page_read"}. That counter is the
 	// positive control a verification run discriminates on: a handler that read
 	// the file directly would leave the criterion nothing to observe.
+	//
+	// The stat is taken BEFORE the read: if the page changes in between, the
+	// cache entry is tagged with the older stat and the next read misses.
+	absPath := workingTreeDocumentAbsPath(vaultPath, item.Path)
+	absStat := statDocumentPage(absPath)
 	page, err := store.ReadPage(ctx, vaultPath, tasksDir, item.Title)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
@@ -609,7 +618,8 @@ func readDocument(
 		changed:     map[string]any{},
 		vault:       vault,
 		writer:      writer,
-		absPath:     workingTreeDocumentAbsPath(vaultPath, item.Path),
+		absPath:     absPath,
+		absStat:     absStat,
 	}, true
 }
 
@@ -718,6 +728,7 @@ func (d *document) persist(ctx context.Context, w http.ResponseWriter, deps writ
 	// the change event both read raw, so leaving the pre-write copy here would
 	// answer a body PATCH with the body it replaced.
 	d.raw = []byte(rendered)
+	evictDocument(deps, *d)
 	// The file has landed in git, so the response is already decided: a publish
 	// failure must not turn a write that happened into an error the client retries,
 	// because that retry would be refused as an already-applied transition.
