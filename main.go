@@ -540,8 +540,13 @@ func (a *application) skipIdleTick(
 	// git-ai-sync vault a commit moves HEAD every few seconds while the tree it
 	// committed is already indexed, so a HEAD comparison is false on most ticks
 	// and the skip almost never fires. Idle() compares the page directories'
-	// fingerprint against the one the last refresh applied.
-	if !extra.index.Idle(ctx) {
+	// fingerprint against the one the last refresh applied. The walk is bounded
+	// by refreshTickDeadline: a walk that ran past it answers false (the tree
+	// state is unknown), so the tick falls through to the incremental scan.
+	idleCtx, cancel := context.WithTimeout(ctx, refreshTickDeadline)
+	idle := extra.index.Idle(idleCtx)
+	cancel()
+	if !idle {
 		return false
 	}
 	logIdleSkip(head, extra.index.IndexedHead())
@@ -698,8 +703,12 @@ func (a *application) attachedTick(
 ) vaultapi.PageState {
 	// Captured before the scan reads anything: a write that lands while this tick
 	// applies its pages then leaves the next tick's fingerprint different from the
-	// recorded one, so it is applied there instead of being skipped.
-	fingerprint := vaultapi.PageFingerprint(ctx, extra.cfg)
+	// recorded one, so it is applied there instead of being skipped. The walk is
+	// bounded by refreshTickDeadline; a walk that ran past it is not recorded, so
+	// the next tick re-walks the whole tree rather than trusting a partial one.
+	fpCtx, cancelFingerprint := context.WithTimeout(ctx, refreshTickDeadline)
+	fingerprint, fingerprintErr := vaultapi.PageFingerprintContext(fpCtx, extra.cfg)
+	cancelFingerprint()
 	next, walked, covered, err := a.scanAttachedPages(ctx, extra, state, cursor)
 	if err != nil {
 		// A permission denial is not a transient read failure: the tree stays
@@ -779,8 +788,9 @@ func (a *application) attachedTick(
 	// actually read the working tree (a full walk or a worktree diff). A no-op
 	// tick or a tree-to-tree diff did not see uncommitted edits, so recording the
 	// pre-scan fingerprint there would let Idle() skip a tree the index has not
-	// caught up with.
-	if covered {
+	// caught up with. A walk cancelled at its deadline is not recorded: it is
+	// partial, so the next tick re-walks the whole tree instead of trusting it.
+	if covered && fingerprintErr == nil {
 		extra.index.RememberFingerprint(fingerprint)
 	}
 	extra.index.Verify()

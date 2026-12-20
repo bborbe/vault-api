@@ -595,6 +595,43 @@ var _ = Describe("RefreshChanged", func() {
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("next"))
 	})
+
+	// A tick cancelled at its deadline must not drop an unreached ghost page from
+	// refreshSeen: the next tick's diff will not name it, so dropping it would
+	// leave the stale row served forever.
+	It("keeps an unreached ghost in refreshSeen when the apply is interrupted", func() {
+		writeTask("next")
+		commit("base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// Alpha is a ghost: applied from the working tree by an earlier refresh and
+		// no longer named by the diff after the edit was reverted.
+		writeTask("completed")
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		writeTask("next")
+
+		work := index.refreshWork(nil, map[changedPage]struct{}{})
+		Expect(work).To(HaveLen(1))
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		parsed, unapplied, err := index.applyChangedWork(cancelled, store, work)
+		Expect(err).To(HaveOccurred())
+		Expect(stderrors.Is(err, context.Canceled)).To(BeTrue())
+		Expect(parsed).To(BeZero())
+		Expect(unapplied).To(HaveLen(1))
+		index.rememberRefreshSeen(map[changedPage]struct{}{}, unapplied)
+		Expect(index.PendingRefresh()).To(BeTrue())
+
+		// The next tick re-reads the ghost and the row is current again.
+		_, _, err = index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.PendingRefresh()).To(BeFalse())
+		items, _, _ := index.QueryTasks(TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Status).To(Equal("next"))
+	})
 })
 
 // Idle is the fingerprint-keyed skip: it asks whether the working tree's page

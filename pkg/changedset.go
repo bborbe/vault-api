@@ -358,8 +358,8 @@ func (i *Index) RefreshChanged(
 	}
 	work := i.refreshWork(pages, current)
 
-	parsed, failedSet, applyErr := i.applyChangedWork(ctx, store, work)
-	i.rememberRefreshSeen(current, failedSet, len(work)-parsed)
+	parsed, unapplied, applyErr := i.applyChangedWork(ctx, store, work)
+	i.rememberRefreshSeen(current, unapplied)
 	if applyErr != nil {
 		return 0, 0, applyErr
 	}
@@ -372,12 +372,12 @@ func (i *Index) RefreshChanged(
 		parsed,
 		time.Since(start).Round(time.Millisecond),
 	)
-	if len(failedSet) > 0 {
+	if len(unapplied) > 0 {
 		return len(work), parsed, errors.Wrapf(
 			ctx,
 			ErrPartialRefresh,
 			"%d of %d page(s) could not be applied; the base advanced to %s and they are re-read as ghosts",
-			len(failedSet),
+			len(unapplied),
 			len(work),
 			head,
 		)
@@ -385,53 +385,55 @@ func (i *Index) RefreshChanged(
 	return len(work), parsed, nil
 }
 
-// rememberRefreshSeen records the pages this tick's diff covered and the count
-// of pages it did not apply. refreshSeen must keep the pages that failed — and,
-// after a tick cancelled at its deadline, the pages it did not reach: the next
-// tick's diff will not name them (the file is committed and unchanged), so
-// dropping them here would retire the only thing that could ever re-read them.
-// refreshFailed counts every page this tick did not apply, so a deadline-
-// interrupted tick leaves PendingRefresh() true and the next tick retries at
-// once instead of waiting out the idle gate.
+// rememberRefreshSeen records the pages this tick's diff covered and the pages
+// it did not apply. refreshSeen must keep the unapplied pages — failed ones and,
+// after a tick cancelled at its deadline, the unreached ghosts the next tick's
+// diff will not name (the file is committed and unchanged): dropping them here
+// would retire the only thing that could ever re-read them. refreshFailed counts
+// every unapplied page, so a deadline-interrupted tick leaves PendingRefresh()
+// true and the next tick retries at once instead of waiting out the idle gate.
 func (i *Index) rememberRefreshSeen(
 	current map[changedPage]struct{},
-	failedSet map[changedPage]struct{},
-	unapplied int,
+	unapplied map[changedPage]struct{},
 ) {
-	nextSeen := make(map[changedPage]struct{}, len(current)+len(failedSet))
+	nextSeen := make(map[changedPage]struct{}, len(current)+len(unapplied))
 	for page := range current {
 		nextSeen[page] = struct{}{}
 	}
-	for page := range failedSet {
+	for page := range unapplied {
 		nextSeen[page] = struct{}{}
 	}
 	i.mu.Lock()
 	i.refreshSeen = nextSeen
-	i.refreshFailed = unapplied
+	i.refreshFailed = len(unapplied)
 	i.mu.Unlock()
 }
 
 // applyChangedWork applies the tick's work set and returns how many pages were
-// parsed and the set that failed. It stops early when ctx is done so a tick
-// whose deadline expired does not keep reading pages.
+// parsed and the set it did not apply — the failed pages plus, after a tick
+// cancelled at its deadline, the pages it did not reach. It stops early when
+// ctx is done so a tick whose deadline expired does not keep reading pages.
 func (i *Index) applyChangedWork(
 	ctx context.Context,
 	store storage.PageStorage,
 	work []changedPage,
 ) (int, map[changedPage]struct{}, error) {
 	parsed := 0
-	failedSet := make(map[changedPage]struct{})
-	for _, page := range work {
+	unapplied := make(map[changedPage]struct{})
+	for idx, page := range work {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return 0, nil, errors.Wrap(ctx, ctxErr, "refresh apply interrupted")
+			for _, rest := range work[idx:] {
+				unapplied[rest] = struct{}{}
+			}
+			return parsed, unapplied, errors.Wrap(ctx, ctxErr, "refresh apply interrupted")
 		}
 		if i.applyChangedPage(ctx, store, page) {
 			parsed++
 			continue
 		}
-		failedSet[page] = struct{}{}
+		unapplied[page] = struct{}{}
 	}
-	return parsed, failedSet, nil
+	return parsed, unapplied, nil
 }
 
 // refreshWork is the set this tick must apply: the changed pages, plus anything
