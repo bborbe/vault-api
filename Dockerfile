@@ -1,4 +1,4 @@
-FROM golang:1.27.4 AS build
+FROM golang:1.27.5 AS build
 WORKDIR /workspace
 # Module mode, no vendoring. vendor/ is gitignored, so a bare clone has none and a
 # `-mod=vendor` build fails there — which is exactly how the in-cluster release

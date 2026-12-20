@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: bump the Dockerfile build image from `golang:1.27.4` to `golang:1.27.5` to match `go.mod`'s `go 1.27.5`; the image build failed with `go.mod requires go >= 1.27.5 (running go 1.27.4; GOTOOLCHAIN=local)`.
+
 ## v0.92.0
 
 - feat: **`TaskDocument`, `GoalDocument` and `TopicDocument` carry `wikilink_targets`.** Every `[[target]]` name the page's frontmatter values carry, deduplicated in key order (an alias or anchor suffix is dropped), computed by `frontmatterWikilinkTargets` from the parsed frontmatter map. A caller that treats any frontmatter wikilink as a link — claude-supervisor's `VaultAPIPage.WikilinkTargets()` — reads the typed field instead of rendering the untyped frontmatter map itself. Change set: `pkg/handler/wikilink_targets.go`, `pkg/handler/wikilink_targets_internal_test.go`, `pkg/handler/task_content.go`, `pkg/handler/task_content_test.go`, `pkg/handler/goal_topic_content.go`, `pkg/handler/goal_topic_content_test.go`, `CHANGELOG.md`. Task: bdbeede0-9ea4-4492-8eb1-6fc8a9f464d4
