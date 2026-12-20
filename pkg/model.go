@@ -32,6 +32,12 @@ type TaskItem struct {
 	Goals                  []string `json:"goals"`
 	Cluster                *string  `json:"cluster"`
 	Flag                   bool     `json:"flag"`
+	// FlagYAML is whether the page's `flag:` is a strict YAML boolean true — a
+	// quoted `"true"` reads false here, unlike Flag's GetBool which accepts it.
+	// Served so a consumer whose approval rule is the strict YAML-boolean rule
+	// (claude-supervisor's pkg.FlagAdmits(block, "task")) reads the verdict off
+	// the projection instead of parsing the frontmatter block.
+	FlagYAML bool `json:"flag_yaml"`
 	// Running is the page's frontmatter `running:`, "a session should be alive on
 	// this page". Served so the fleet tick can read the positive signal from the
 	// index instead of re-parsing each task page.
@@ -438,6 +444,19 @@ type GoalItem struct {
 	// override the resume path resolves. Served so resolvelauncher reads it off the
 	// projection instead of the page frontmatter map.
 	ManagerLauncher string `json:"manager_launcher,omitempty"`
+	// Objective and Objectives are the goal page's `objective:` and `objectives:`
+	// entries, carried raw as written (a `[[wikilink]]` keeps its brackets, like
+	// Themes/Topics), always non-nil so a page recording none serialises as []
+	// rather than null. Both keys exist in the vault and a page carries at most one
+	// of them. Served so next-focus traces a goal to its objective from the
+	// projection instead of parsing the page's frontmatter.
+	Objective  []string `json:"objective"`
+	Objectives []string `json:"objectives"`
+	// FlagYAML is whether the page's `flag:` is a strict YAML boolean true — a
+	// quoted `"true"` reads false here, unlike Flag's GetBool which accepts it.
+	// Served so a consumer whose approval rule is the strict YAML-boolean rule
+	// reads the verdict off the projection instead of parsing the frontmatter.
+	FlagYAML bool `json:"flag_yaml"`
 }
 
 // TopicItem is the typed projection of one topic page. It is served by
@@ -469,6 +488,9 @@ type TopicItem struct {
 	// what a consumer resolves a subject's liveness from. The enrichment fields
 	// are documented on GoalItem and apply identically here.
 	Flag bool `json:"flag"`
+	// FlagYAML is whether the page's `flag:` is a strict YAML boolean true, on
+	// the same terms as GoalItem.FlagYAML.
+	FlagYAML bool `json:"flag_yaml"`
 	// Running and RunningSet carry the same two fields GoalItem documents, for the
 	// same reason: a topic is held on an explicit `running: false`, and presence is
 	// what tells that apart from a page with no `running` key at all.
@@ -515,6 +537,31 @@ type TopicItem struct {
 	// projection instead of parsing the page frontmatter (manager-predispatch's
 	// subject resolution gates a topic on `page_type == "topic"`).
 	PageType string `json:"page_type,omitempty"`
+}
+
+// ObjectiveItem is the typed projection of one objective page in the vault's
+// objectives directory. It is served by GET /api/v1/objectives.
+type ObjectiveItem struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Path   string `json:"path"`
+	Status string `json:"status"`
+	// Phase is the objective page's frontmatter `phase:` on the same terms as
+	// GoalItem.Phase; empty when the page carries none.
+	Phase string `json:"phase"`
+	// PhaseSet reports whether the page carries a `phase` key at all.
+	PhaseSet bool `json:"phase_set"`
+	// StatedShare is the page's `stated_share:` value as written (e.g. "10.0%"),
+	// empty when the page carries none. Served so next-focus reads an objective's
+	// planned share from the projection instead of parsing the page.
+	StatedShare string `json:"stated_share"`
+	// Flag, FlagYAML and FlagSetBy carry the same fields GoalItem documents, for
+	// the same reason: an objective page can be a ranked candidate, so the
+	// consumer reads its approval state off the projection.
+	Flag      bool   `json:"flag"`
+	FlagYAML  bool   `json:"flag_yaml"`
+	FlagSetBy string `json:"flag_set_by"`
+	Vault     string `json:"vault"`
 }
 
 // ExcludedPage is one page the index dropped from a list set, with the reason it
