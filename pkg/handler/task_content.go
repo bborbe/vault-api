@@ -190,17 +190,21 @@ func serveWorkingTreeDocument(
 	id string,
 	vault string,
 ) {
+	if body, ok := cachedWorkingTreeDocument(deps, id, vault); ok {
+		writeCachedDocument(w, body)
+		return
+	}
 	if vault != "" {
 		document, ok := loadReadDocument(r.Context(), w, deps, id, vault)
 		if !ok {
 			return
 		}
-		writeJSON(w, http.StatusOK, document.view())
+		writeWorkingTreeDocument(w, deps, document)
 		return
 	}
 	if document, handled, ok := loadAttachedDocument(r.Context(), w, deps, id); handled {
 		if ok {
-			writeJSON(w, http.StatusOK, document.view())
+			writeWorkingTreeDocument(w, deps, document)
 		}
 		return
 	}
@@ -208,7 +212,7 @@ func serveWorkingTreeDocument(
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, document.view())
+	writeWorkingTreeDocument(w, deps, document)
 }
 
 // loadCommittedDocument resolves the id through the index and reads the page as
@@ -657,6 +661,7 @@ func handlePutTaskContent(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		document.raw = []byte(replaced)
+		evictDocument(deps, document)
 		writeJSON(w, http.StatusOK, document.view())
 	}
 }
@@ -733,6 +738,7 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
+		evictDocumentPath(deps, deps.vaultPath, path)
 		indexCreatedTask(ctx, deps, path, frontmatter, rendered)
 		writeJSON(w, http.StatusCreated, TaskDocument{
 			ID:              fmt.Sprint(frontmatter["task_identifier"]),
@@ -972,6 +978,7 @@ func reopenTerminalTask(
 		})
 		return
 	}
+	evictDocumentPath(deps, deps.vaultPath, path)
 	indexCreatedTask(ctx, deps, path, frontmatter, rendered)
 	writeJSON(w, http.StatusOK, TaskDocument{
 		ID:              fmt.Sprint(frontmatter["task_identifier"]),
