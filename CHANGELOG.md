@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- perf: **the attached refresh tick computes the page-directory fingerprint once instead of twice.** In the busy-fleet 30 s profile of v0.92.2 `PageFingerprintContext` was 3.01 s of 6.01 s (50%): `skipIdleTick` walked the page directories for `IdleContext` (1.44 s) and `attachedTick` walked them again for the pre-scan fingerprint (1.24 s). `skipIdleTick` now returns the fingerprint it computed (`Index.IdleWith(fp)` replaces the internal `Idle` walk there) and `attachedTick` reuses it through a new `tickFingerprint` helper — falling back to its own deadline-bounded walk only when `skipIdleTick` returned before computing one or its walk hit `refreshTickDeadline`. Change set: `main.go`, `pkg/index.go`, `main_internal_test.go`, `pkg/changedset_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
+
 ## v0.92.2
 
 - perf: **the page-directory fingerprint reads entry metadata in bulk on darwin.** `PageFingerprint` (41% of the 30 s vault-api CPU profile — 1.84 s of 4.46 s, `os.ReadDir` plus one `lstat` per page over ~10 attached vaults) now uses `getattrlistbulk` (`pkg/fingerprint_scan_darwin.go`: one syscall per buffer instead of a per-entry stat, with the per-entry `os.ReadDir`+`Info` path as the non-darwin and fail-soft fallback; the pure record parser lives in untagged `pkg/fingerprint_parse.go` with table tests in `pkg/fingerprint_parse_internal_test.go` and a darwin parity test in `pkg/fingerprint_scan_darwin_test.go`). The fallback filters non-`.md`/directory entries before stat-ing them, as the pre-bulk code did, and `ctx` is threaded through the scan with per-iteration cancel checks. Change set: `pkg/fingerprint.go`, `pkg/fingerprint_parse.go`, `pkg/fingerprint_parse_internal_test.go`, `pkg/fingerprint_scan_darwin.go`, `pkg/fingerprint_scan_darwin_test.go`, `pkg/fingerprint_scan_other.go`, `go.mod`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
