@@ -735,10 +735,11 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 		}
 		indexCreatedTask(ctx, deps, path, frontmatter, rendered)
 		writeJSON(w, http.StatusCreated, TaskDocument{
-			ID:          fmt.Sprint(frontmatter["task_identifier"]),
-			Title:       title,
-			Frontmatter: frontmatter,
-			Body:        request.Body,
+			ID:              fmt.Sprint(frontmatter["task_identifier"]),
+			Title:           title,
+			Frontmatter:     frontmatter,
+			Body:            request.Body,
+			WikilinkTargets: frontmatterWikilinkTargets(frontmatter),
 		})
 	}
 }
@@ -973,11 +974,12 @@ func reopenTerminalTask(
 	}
 	indexCreatedTask(ctx, deps, path, frontmatter, rendered)
 	writeJSON(w, http.StatusOK, TaskDocument{
-		ID:          fmt.Sprint(frontmatter["task_identifier"]),
-		Title:       strings.TrimSpace(request.Title),
-		Frontmatter: frontmatter,
-		Body:        request.Body,
-		Reopened:    true,
+		ID:              fmt.Sprint(frontmatter["task_identifier"]),
+		Title:           strings.TrimSpace(request.Title),
+		Frontmatter:     frontmatter,
+		Body:            request.Body,
+		Reopened:        true,
+		WikilinkTargets: frontmatterWikilinkTargets(frontmatter),
 	})
 }
 

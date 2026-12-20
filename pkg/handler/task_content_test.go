@@ -706,6 +706,20 @@ var _ = Describe("Task content endpoints", func() {
 			Expect(decode(recorder)["id"]).NotTo(BeEmpty())
 		})
 
+		It("serves the frontmatter wikilink targets on the create response", func() {
+			Expect(index.Build(ctx, store())).To(Succeed())
+			recorder := call(
+				http.MethodPost, "/api/v1/tasks",
+				`{"title":"Bravo","frontmatter":{"status":"in_progress","goals":["[[Alpha Goal]]"]},"body":"hello\n"}`,
+			)
+			Expect(recorder.Code).To(Equal(http.StatusCreated))
+			var body struct {
+				WikilinkTargets []string `json:"wikilink_targets"`
+			}
+			Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+			Expect(body.WikilinkTargets).To(Equal([]string{"Alpha Goal"}))
+		})
+
 		// A recurring task's rendered template is a whole document, not a
 		// frontmatter tweak: the rebuild-nuke-cluster schedule's body is ~199 KB.
 		// Under the shared 64 KiB write-endpoint cap every such create was
