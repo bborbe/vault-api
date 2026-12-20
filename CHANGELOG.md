@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.93.0
 
 - feat: **the goal projection carries `objective`/`objectives`, every projection carries a strict-YAML-boolean `flag_yaml`, and `GET /api/v1/objectives` serves objective pages typed.** `GoalItem.Objective` and `GoalItem.Objectives` carry the goal page's `objective:`/`objectives:` entries raw (brackets kept, like `Themes`/`Topics`, always non-nil). `FlagYAML` on `TaskItem`/`GoalItem`/`TopicItem`/`ObjectiveItem` reports the page's `flag:` as a strict YAML boolean — a quoted `"true"` reads false, unlike `Flag`'s `GetBool` — matching claude-supervisor's `pkg.FlagAdmits(block, "task")`. `ObjectiveItem` serves `id`, `title`, `path`, `status`, `phase`, `phase_set`, `stated_share`, `flag`, `flag_yaml`, `flag_set_by`, `vault`, read on demand from the configured `22 Objectives` directory (`OBJECTIVES_DIR`). Change set: `pkg/model.go`, `pkg/index.go`, `pkg/objectives.go`, `pkg/objectives_test.go`, `pkg/handler/objectives.go`, `pkg/handler/objectives_test.go`, `pkg/handler/handler.go`, `pkg/handler/write.go`, `main.go`, `pkg/index_test.go`, `CHANGELOG.md`. Task: 114f8fdf-925d-4cfc-a9eb-cb8fb52739eb
 
