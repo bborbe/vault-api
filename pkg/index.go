@@ -3141,6 +3141,22 @@ func (i *Index) IdleContext(ctx context.Context) (bool, error) {
 	return current == fp, nil
 }
 
+// IdleWith is Idle against a fingerprint the caller already computed. The
+// attached refresh tick computes the page-directory fingerprint once (under
+// refreshTickDeadline) and uses it both for the skip decision and, when the
+// tick does not skip, as the pre-scan fingerprint attachedTick records —
+// instead of walking the directories twice per tick.
+func (i *Index) IdleWith(fp Fingerprint) bool {
+	i.mu.RLock()
+	applied, at, ok := i.appliedFingerprint, i.appliedFingerprintAt, i.appliedFingerprintSet
+	now := i.clock.Now().Time()
+	i.mu.RUnlock()
+	if !ok || now.Sub(at) >= idleFingerprintBackstop {
+		return false
+	}
+	return fp == applied
+}
+
 // RememberFingerprint records the fingerprint the index content now corresponds
 // to, so the next tick's Idle check can tell an unchanged tree from a changed
 // one without spawning git. It must be the fingerprint captured BEFORE the tick
