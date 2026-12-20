@@ -17,7 +17,19 @@ const (
 	// attrRecordHeaderLen is the leading uint32 record length getattrlistbulk
 	// writes at the start of every entry group.
 	attrRecordHeaderLen = 4
-	// attrReturnedSetLen is sizeof(attribute_set_t): five attrgroup_t fields.
+	// attrReturnedSetLen is sizeof(attribute_set_t). macOS <sys/attr.h> lines
+	// 93–99 define:
+	//
+	//	typedef struct attribute_set {
+	//	    attrgroup_t commonattr; // offset 0
+	//	    attrgroup_t volattr;    // offset 4
+	//	    attrgroup_t dirattr;    // offset 8
+	//	    attrgroup_t fileattr;   // offset 12
+	//	    attrgroup_t forkattr;   // offset 16
+	//	} attribute_set_t;
+	//
+	// attrgroup_t is u_int32_t, so the struct is 5 × 4 = 20 bytes; dirattr is
+	// read at [8:12] and fileattr at [12:16] in parseBulkFingerprintRecord.
 	attrReturnedSetLen = 20
 	// attrRefLen is sizeof(attrreference_t): int32 offset + uint32 length.
 	attrRefLen = 8
