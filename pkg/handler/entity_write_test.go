@@ -251,6 +251,22 @@ var _ = Describe("Entity write routes", func() {
 		Expect(writer.calls).To(BeEmpty())
 	})
 
+	It("clears a goal's defer_date", func() {
+		seedGoal("status: in_progress\ndefer_date: \"2026-12-23\"\n")
+		recorder := call(http.MethodDelete, goalPath+"/fields/defer_date", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("defer_date:"))
+	})
+
+	It("clears a topic's due_date", func() {
+		seedTopic("status: in_progress\ndue_date: \"2026-12-31\"\n")
+		recorder := call(http.MethodDelete, topicPath+"/fields/due_date", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("due_date:"))
+	})
+
 	It("clears a topic's flag and its provenance", func() {
 		seedTopic(
 			"status: in_progress\nflag: true\n" +

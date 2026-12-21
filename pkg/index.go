@@ -356,6 +356,13 @@ func (v ListVersion) Equal(other ListVersion) bool {
 	return slices.Equal(v.generations, other.generations)
 }
 
+// NewListVersion builds a version from the given generations, primary first.
+// A per-index cache entry (TaskPart) carries its own single generation so a
+// change in one vault invalidates only that vault's part.
+func NewListVersion(generations ...uint64) ListVersion {
+	return ListVersion{generations: generations}
+}
+
 // ListVersion snapshots the generation of this index and every attached vault,
 // primary first. It reads the attached list under this index's read lock, on the
 // same lock order as unavailableAttached: this index first, then each attached.
@@ -2304,6 +2311,107 @@ func (i *Index) QueryTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 		items = append(items, part...)
 	}
 	return items, warnings, age
+}
+
+// TaskPart is one index's share of a task list query: the rows one vault
+// matched, the generation they were read at, and the index age that vault
+// reported. The list handler caches each part's serialised JSON separately, so
+// an index change in one vault re-encodes only that vault's rows instead of the
+// whole merged list.
+type TaskPart struct {
+	Vault      string
+	Generation uint64
+	Items      []TaskItem
+	AgeSeconds int64
+}
+
+// TaskParts returns one TaskPart per served index — the primary first, then
+// each attached vault in order. Each part's rows and generation are read under
+// that index's own read lock, so the generation a part carries always describes
+// the rows it holds.
+func (i *Index) TaskParts(filter TaskFilter) []TaskPart {
+	extras := i.attachedIndexes()
+	items, age, gen := i.queryOwnTasksWithGeneration(filter)
+	parts := make([]TaskPart, 0, len(extras)+1)
+	parts = append(parts, TaskPart{
+		Vault:      i.cfg.VaultName,
+		Generation: gen,
+		Items:      items,
+		AgeSeconds: age,
+	})
+	for _, extra := range extras {
+		items, age, gen := extra.queryOwnTasksWithGeneration(filter)
+		parts = append(parts, TaskPart{
+			Vault:      extra.cfg.VaultName,
+			Generation: gen,
+			Items:      items,
+			AgeSeconds: age,
+		})
+	}
+	return parts
+}
+
+// queryOwnTasksWithGeneration is queryOwnTasks plus the generation the rows
+// were read at, both under the same read lock so a concurrent change cannot
+// pair old rows with a new generation.
+func (i *Index) queryOwnTasksWithGeneration(filter TaskFilter) ([]TaskItem, int64, uint64) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.filterTasks(filter), ageSeconds(i.verifiedAt), i.generation
+}
+
+// TaskPartVersion names one served index's row-set generation and index age
+// without copying its rows. The list handler checks the per-part cache with
+// these and reads a part's rows only when its entry is missing, so a cache hit
+// costs one lock read instead of copying every matching row.
+type TaskPartVersion struct {
+	Vault      string
+	Generation uint64
+	AgeSeconds int64
+}
+
+// TaskPartVersions returns one TaskPartVersion per served index — the primary
+// first, then each attached vault in order — reading only the generation and
+// age under each index's own read lock.
+func (i *Index) TaskPartVersions() []TaskPartVersion {
+	extras := i.attachedIndexes()
+	versions := make([]TaskPartVersion, 0, len(extras)+1)
+	versions = append(versions, i.ownPartVersion())
+	for _, extra := range extras {
+		versions = append(versions, extra.ownPartVersion())
+	}
+	return versions
+}
+
+// ownPartVersion reads one index's generation and age under its read lock.
+func (i *Index) ownPartVersion() TaskPartVersion {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return TaskPartVersion{
+		Vault:      i.cfg.VaultName,
+		Generation: i.generation,
+		AgeSeconds: ageSeconds(i.verifiedAt),
+	}
+}
+
+// QueryTaskPart returns the matching rows of the served index at position pos
+// in TaskPartVersions order (0 is the primary, then each attached vault), the
+// index age and the generation read under the same read lock. ok is false when
+// pos names no served index.
+func (i *Index) QueryTaskPart(filter TaskFilter, pos int) ([]TaskItem, int64, uint64, bool) {
+	if pos < 0 {
+		return nil, 0, 0, false
+	}
+	target := i
+	if pos > 0 {
+		extras := i.attachedIndexes()
+		if pos > len(extras) {
+			return nil, 0, 0, false
+		}
+		target = extras[pos-1]
+	}
+	items, age, gen := target.queryOwnTasksWithGeneration(filter)
+	return items, age, gen, true
 }
 
 // ExcludedTasks names every page this index dropped from the task set, with the

@@ -56,9 +56,16 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 	}
 }
 
-// clearableField reports whether DELETE may remove this key. Four keys are
-// deletable: the two session fields the cleanup sweep clears, `running`, and
-// `flag`.
+// clearableField reports whether DELETE may remove this key. Seven keys are
+// deletable: the two session fields the cleanup sweep clears, `running`, `flag`,
+// and the three scheduling dates `planned_date`, `defer_date` and `due_date`.
+//
+// The scheduling dates are the row's calendar, not its lifecycle: they say when
+// a row is wanted, never where it stands or who approved it, and a page without
+// them is a valid page. The board removes them as part of ordinary writes —
+// deferring a row past its planned_date drops the now-stale plan, and a
+// recurring completion does the same against the next occurrence — so refusing
+// the clear failed the whole defer or completion, not just the date.
 //
 // `running` is the board's liveness bit, not a transition: a row carries it
 // while a session is expected on it, and the board that wrote it must be able to
@@ -92,6 +99,8 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 func clearableField(key string, frontmatter map[string]any) bool {
 	switch key {
 	case "claude_session_id", "claude_session_started", "running", "flag":
+		return true
+	case "planned_date", "defer_date", "due_date":
 		return true
 	case "flag_set_by", "flag_set_at":
 		return !flagTruthy(frontmatter["flag"])
