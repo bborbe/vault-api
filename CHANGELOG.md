@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.93.2
 
 - perf: **the task-list cache holds one entry per served vault, so an index change in one vault re-encodes only that vault's rows.** After the v0.92.4 cache, two 30 s driven-load profiles (30 `GET /api/v1/tasks` + 30 `GET /api/v1/tasks/{id}` each, 2026-12-20) still put `handleListTasks` at 1.30–1.36 s of 5.85–8.50 s samples — 12.2–12.9% of the pre-fix per-request figure against the 10% bar — because the whole-list cache entry was keyed on every vault's generation (`ListVersion`), so each index change (every ~20 s) re-ran `QueryTasks` + `json.Marshal` over all 68k rows (0.71–0.90 s per window). `Index.TaskParts` now returns one part per index (rows and generation read together under that index's lock), the cache keys each part on its own generation, and `writeTaskListBody` streams the parts into one flat items array without copying them into a combined buffer. Change set: `pkg/index.go`, `pkg/handler/list_cache.go`, `pkg/handler/list_cache_internal_test.go`, `pkg/task_parts_test.go`, `CHANGELOG.md`. Task: 428c4be1-1af8-492b-9487-23035f9d4066
 
