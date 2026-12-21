@@ -56,7 +56,7 @@ var _ = Describe("Attached page watch", func() {
 	// pollOnce diffs the page state and applies every change, the way the
 	// attached refresh loop does on one tick. It returns the number applied.
 	pollOnce := func(state *vaultapi.PageState) int {
-		next, err := vaultapi.ScanPageState(cfg)
+		next, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		changes := vaultapi.DiffPageState(*state, next)
 		*state = next
@@ -71,7 +71,7 @@ var _ = Describe("Attached page watch", func() {
 		defer cancel()
 		Expect(truncated).To(BeFalse())
 
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "tasks"), "New Task", taskFrontmatter(
 			"title: New Task",
@@ -97,7 +97,7 @@ var _ = Describe("Attached page watch", func() {
 	})
 
 	It("re-reads only the edited page and publishes the new value", func() {
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "tasks"), "Edit Me", taskFrontmatter(
 			"title: Edit Me",
@@ -126,7 +126,7 @@ var _ = Describe("Attached page watch", func() {
 	})
 
 	It("removes a deleted page and publishes the delete", func() {
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "tasks"), "Delete Me", taskFrontmatter(
 			"title: Delete Me",
@@ -153,7 +153,7 @@ var _ = Describe("Attached page watch", func() {
 	})
 
 	It("leaves the index untouched when no page moved", func() {
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "tasks"), "Stable", taskFrontmatter(
 			"title: Stable",
@@ -173,7 +173,7 @@ var _ = Describe("Attached page watch", func() {
 	})
 
 	It("applies a rename as a delete of the old path before a create of the new", func() {
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		writeFile(filepath.Join(root, "tasks"), "Old Name", taskFrontmatter(
 			"title: Old Name",
@@ -205,7 +205,7 @@ var _ = Describe("Attached page watch", func() {
 	})
 
 	It("upserts and removes a goal page and a topic page", func() {
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 
 		writeFile(
@@ -234,13 +234,13 @@ var _ = Describe("Attached page watch", func() {
 	})
 
 	It("errors on an unreadable vault path but tolerates a missing page directory", func() {
-		_, err := vaultapi.ScanPageState(vaultapi.Config{
+		_, err := vaultapi.ScanPageState(ctx, vaultapi.Config{
 			VaultPath: filepath.Join(root, "does-not-exist"),
 			TasksDir:  "tasks",
 		})
 		Expect(err).To(HaveOccurred())
 
-		state, err := vaultapi.ScanPageState(vaultapi.Config{
+		state, err := vaultapi.ScanPageState(ctx, vaultapi.Config{
 			VaultPath: root,
 			TasksDir:  "tasks",
 			TopicsDir: "no-such-dir",
@@ -332,7 +332,7 @@ var _ = Describe("ScanPageStateChanged", func() {
 		write("goals/Goal.md", "---\npage_type: goal\n---\n")
 		gitCommitAll(root, "base")
 		indexedAt = gitHead(root)
-		prev, err = vaultapi.ScanPageState(cfg)
+		prev, err = vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 	})
 
@@ -394,7 +394,7 @@ var _ = Describe("ScanPageStateChanged", func() {
 		nonGit := GinkgoT().TempDir()
 		Expect(os.MkdirAll(filepath.Join(nonGit, "tasks"), 0o700)).To(Succeed())
 		nonGitCfg := vaultapi.Config{VaultPath: nonGit, TasksDir: "tasks"}
-		nonGitPrev, err := vaultapi.ScanPageState(nonGitCfg)
+		nonGitPrev, err := vaultapi.ScanPageState(ctx, nonGitCfg)
 		Expect(err).NotTo(HaveOccurred())
 
 		_, err = vaultapi.ScanPageStateChanged(ctx, nonGitCfg, "01234567", nonGitPrev)
@@ -440,7 +440,7 @@ var _ = Describe("ScanPageStateChangedBetween", func() {
 		write("tasks/Old.md", "---\ntitle: Old\n---\n")
 		gitCommitAll(root, "base")
 		baseAt = gitHead(root)
-		prev, err = vaultapi.ScanPageState(cfg)
+		prev, err = vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 	})
 
@@ -506,7 +506,7 @@ var _ = Describe("ScanPageStateChangedBetween", func() {
 		nonGit := GinkgoT().TempDir()
 		Expect(os.MkdirAll(filepath.Join(nonGit, "tasks"), 0o700)).To(Succeed())
 		nonGitCfg := vaultapi.Config{VaultPath: nonGit, TasksDir: "tasks"}
-		nonGitPrev, err := vaultapi.ScanPageState(nonGitCfg)
+		nonGitPrev, err := vaultapi.ScanPageState(ctx, nonGitCfg)
 		Expect(err).NotTo(HaveOccurred())
 
 		_, err = vaultapi.ScanPageStateChangedBetween(
@@ -573,3 +573,68 @@ func gitCommitAll(dir, message string) {
 	out, err := commit.CombinedOutput()
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), string(out))
 }
+
+var _ = Describe("ScanPageStateAndFingerprint", func() {
+	It("returns the page state and the fingerprint from the same walk", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		for _, dir := range []string{"tasks", "goals", "topics"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o700)).To(Succeed())
+		}
+		writeFile(filepath.Join(root, "tasks"), "Alpha", taskFrontmatter(
+			"title: Alpha",
+			"status: in_progress",
+			"phase: execution",
+		))
+		writeFile(filepath.Join(root, "goals"), "Goal One", "---\ntitle: Goal One\n---\n")
+		writeFile(filepath.Join(root, "topics"), "Topic One", "---\ntitle: Topic One\n---\n")
+		Expect(os.WriteFile(filepath.Join(root, "tasks", "notes.txt"), []byte("x"), 0o600)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(root, "tasks", "subdir"), 0o700)).To(Succeed())
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v",
+			TasksDir: "tasks", GoalsDir: "goals", TopicsDir: "topics",
+		}
+
+		state, fp, err := vaultapi.ScanPageStateAndFingerprint(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(state).To(HaveLen(3), "only markdown pages in the three page directories")
+		for _, rel := range []string{
+			filepath.Join("tasks", "Alpha.md"),
+			filepath.Join("goals", "Goal One.md"),
+			filepath.Join("topics", "Topic One.md"),
+		} {
+			info, statErr := os.Stat(filepath.Join(root, rel))
+			Expect(statErr).NotTo(HaveOccurred())
+			Expect(state).To(HaveKey(rel))
+			Expect(state[rel].Size).To(Equal(info.Size()))
+			Expect(state[rel].ModTime).To(Equal(info.ModTime()))
+		}
+		Expect(state).NotTo(HaveKey(filepath.Join("tasks", "notes.txt")))
+		Expect(state).NotTo(HaveKey(filepath.Join("tasks", "subdir")))
+		Expect(fp).To(Equal(vaultapi.PageFingerprint(ctx, cfg)))
+
+		// ScanPageState is the same walk with the fingerprint discarded.
+		plainState, err := vaultapi.ScanPageState(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(plainState).To(Equal(state))
+	})
+
+	It("tolerates a missing page directory", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		Expect(os.MkdirAll(filepath.Join(root, "tasks"), 0o700)).To(Succeed())
+		writeFile(filepath.Join(root, "tasks"), "Alpha", taskFrontmatter(
+			"title: Alpha",
+			"status: next",
+			"phase: todo",
+		))
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v",
+			TasksDir: "tasks", GoalsDir: "missing-goals", TopicsDir: "missing-topics",
+		}
+		state, fp, err := vaultapi.ScanPageStateAndFingerprint(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(state).To(HaveLen(1))
+		Expect(fp.Count).To(Equal(1))
+	})
+})

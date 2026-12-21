@@ -254,7 +254,7 @@ var _ = Describe("attachedRefresh", func() {
 		hub = stream.NewHub(16)
 		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
 		index.SetChangeSink(hub)
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		extra = attachedVault{
 			index: index,
@@ -375,7 +375,7 @@ var _ = Describe("attachedTick", func() {
 		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
 		store = storage.NewPageStorage(storageConfig)
 		index = vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
-		state, err = vaultapi.ScanPageState(cfg)
+		state, err = vaultapi.ScanPageState(context.Background(), cfg)
 		Expect(err).NotTo(HaveOccurred())
 		// Build first so Built() is true: without it the vault reads unavailable for
 		// a reason unrelated to the permission flag, and the test would pass on the
@@ -484,7 +484,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
 		store = storage.NewPageStorage(storageConfig)
 		index = vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
-		state, err = vaultapi.ScanPageState(cfg)
+		state, err = vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(index.Build(ctx, store)).To(Succeed())
 		Expect(index.IndexedHead()).NotTo(BeEmpty())
@@ -725,7 +725,7 @@ var _ = Describe("skipIdleTick", func() {
 		Expect(skipIdle(ctx, app, extra, "01234567", &cursor)).To(BeFalse())
 	})
 
-	It("returns the computed fingerprint and fpSet only after the idle check, and nothing on an early return", func() {
+	It("skips without walking the fingerprint when HEAD has not moved, and returns it after a HEAD move", func() {
 		ctx := context.Background()
 		root := GinkgoT().TempDir()
 		for _, dir := range []string{"T", "G", "P"} {
@@ -751,8 +751,16 @@ var _ = Describe("skipIdleTick", func() {
 			lastHead:         "01234567",
 		}
 
-		// Idle: the tick skips and returns the fingerprint it computed.
+		// HEAD unchanged and every cadence fresh: the tick skips without walking
+		// the page directories and returns no fingerprint.
 		skip, fp, fpSet := app.skipIdleTick(ctx, extra, "01234567", &cursor)
+		Expect(skip).To(BeTrue())
+		Expect(fpSet).To(BeFalse())
+		Expect(fp).To(Equal(vaultapi.Fingerprint{}))
+
+		// HEAD moved: the fingerprint is walked to tell whether the commit
+		// changed anything, and is returned for attachedTick to reuse.
+		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "89abcdef", &cursor)
 		Expect(skip).To(BeTrue())
 		Expect(fpSet).To(BeTrue())
 		Expect(fp).To(Equal(recorded))
@@ -769,14 +777,22 @@ var _ = Describe("skipIdleTick", func() {
 		Expect(fpSet).To(BeFalse())
 		cursor.lastWorktreeDiff = time.Now()
 
-		// Not idle: the tick does not skip but still returns the fresh fingerprint
-		// for attachedTick to reuse.
+		// Not idle after a HEAD move: the tick does not skip but still returns the
+		// fresh fingerprint for attachedTick to reuse.
 		Expect(os.WriteFile(filepath.Join(root, "T", "B.md"), []byte("two"), 0o600)).To(Succeed())
-		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "01234567", &cursor)
+		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "89abcdef", &cursor)
 		Expect(skip).To(BeFalse())
 		Expect(fpSet).To(BeTrue())
 		Expect(fp).To(Equal(vaultapi.PageFingerprint(ctx, cfg)))
 		Expect(fp).NotTo(Equal(recorded))
+
+		// An uncommitted working-tree change with HEAD unchanged skips without a
+		// walk: scanIncremental leaves the state unchanged while HEAD is unchanged
+		// and the worktree diff is not due, so the 60 s worktree diff applies it.
+		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "01234567", &cursor)
+		Expect(skip).To(BeTrue())
+		Expect(fpSet).To(BeFalse())
+		Expect(fp).To(Equal(vaultapi.Fingerprint{}))
 	})
 
 	// The attached loop applies a page change incrementally (ApplyPageChange),
@@ -821,7 +837,7 @@ var _ = Describe("skipIdleTick", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(index.Idle(ctx)).To(BeTrue())
 
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		write("completed")
 		app := &application{}

@@ -406,6 +406,22 @@ func (s indexSet) add(key string, idx int) {
 	m[idx] = struct{}{}
 }
 
+// remove drops idx from key's set and deletes the key's set once it is empty,
+// so a replaced task's old filter value leaves no empty map behind.
+func (s indexSet) remove(key string, idx int) {
+	if key == "" {
+		return
+	}
+	m, ok := s[key]
+	if !ok {
+		return
+	}
+	delete(m, idx)
+	if len(m) == 0 {
+		delete(s, key)
+	}
+}
+
 type taskSets struct {
 	assignee indexSet
 	status   indexSet
@@ -1269,6 +1285,86 @@ func registerTask(byID map[string]int, sets taskSets, item TaskItem, idx int) {
 	}
 }
 
+// unregisterTask removes one task's lookup keys and filter-set memberships at
+// idx — the inverse of registerTask for an incremental upsert. A key the new
+// row also registers is left to registerTask to overwrite; a key only the old
+// row carried is dropped, or re-pointed to the last remaining task carrying it
+// (matching the full build's last-wins order) when another task shares it.
+func unregisterTask(
+	byID map[string]int,
+	sets taskSets,
+	tasks []TaskItem,
+	old TaskItem,
+	next TaskItem,
+	idx int,
+) {
+	kept := map[string]struct{}{
+		next.ID:             {},
+		next.Title:          {},
+		slugify(next.Title): {},
+	}
+	for _, key := range []string{old.ID, old.Title, slugify(old.Title)} {
+		if _, ok := kept[key]; ok {
+			continue
+		}
+		if byID[key] != idx {
+			continue
+		}
+		delete(byID, key)
+		for back := len(tasks) - 1; back >= 0; back-- {
+			if back == idx {
+				continue
+			}
+			if taskOwnsKey(tasks[back], key) {
+				byID[key] = back
+				break
+			}
+		}
+	}
+	sets.assignee.remove(old.Assignee, idx)
+	sets.status.remove(old.Status, idx)
+	sets.phase.remove(old.Phase, idx)
+	sets.vault.remove(old.Vault, idx)
+	if old.Cluster != nil {
+		sets.cluster.remove(*old.Cluster, idx)
+	}
+	if old.TaskType != "" {
+		sets.taskType.remove(old.TaskType, idx)
+	}
+	if old.ShortID != "" {
+		sets.shortID.remove(old.ShortID, idx)
+	}
+	for _, goal := range old.Goals {
+		sets.goal.remove(goalKey(goal), idx)
+	}
+}
+
+// registerTaskKeepingLater records item at idx without stealing a key a later
+// task owns: the full build registers in slice order, so the last task carrying
+// a shared key wins, and an in-place replace at an earlier position must keep
+// that order. A key owned by a later task keeps its later index; every other
+// key is registered at idx.
+func registerTaskKeepingLater(byID map[string]int, sets taskSets, item TaskItem, idx int) {
+	later := make(map[string]int, 3)
+	for _, key := range []string{item.ID, item.Title, slugify(item.Title)} {
+		if existing, ok := byID[key]; ok && existing > idx {
+			later[key] = existing
+		}
+	}
+	registerTask(byID, sets, item, idx)
+	for key, existing := range later {
+		byID[key] = existing
+	}
+}
+
+// taskOwnsKey reports whether task registers key in the lookup map.
+func taskOwnsKey(task TaskItem, key string) bool {
+	if task.ID == key || task.Title == key {
+		return true
+	}
+	return task.Title != "" && slugify(task.Title) == key
+}
+
 // UpsertTask adds or replaces the indexed task for page. The write path calls it
 // after a create or a reopen, so the task it just wrote is readable by
 // identifier immediately.
@@ -1288,10 +1384,11 @@ func registerTask(byID map[string]int, sets taskSets, item TaskItem, idx int) {
 // which is why the create answers with the task it stored rather than the read
 // path being made lenient.
 //
-// The byID map and the filter sets are rebuilt from the slice rather than
-// patched in place: a replace has to drop the old item's keys and set
-// memberships, and rebuilding is O(tasks) over memory already held, with no file
-// read — the cost this index exists to avoid is I/O, not map writes.
+// The byID map and the filter sets are maintained in place under the write lock:
+// the replaced row's keys and set memberships are removed before the new row's
+// are added, so an upsert costs the row's own keys instead of a rebuild over
+// every task. On a busy attached vault the O(tasks) rebuild per changed page was
+// the dominant cost of ApplyPageChange.
 func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 	// The full build reads each body's Open Questions from the page index, which
 	// parses them while reading the file. This path holds the page's body already,
@@ -1344,8 +1441,9 @@ func (i *Index) upsertTaskItem(item TaskItem) {
 			break
 		}
 	}
-	tasks := make([]TaskItem, 0, len(i.tasks)+1)
-	for idx, existing := range i.tasks {
+	old := i.tasks
+	tasks := make([]TaskItem, 0, len(old)+1)
+	for idx, existing := range old {
 		if idx == replaceAt {
 			tasks = append(tasks, item)
 			continue
@@ -1355,15 +1453,32 @@ func (i *Index) upsertTaskItem(item TaskItem) {
 	if replaceAt < 0 {
 		tasks = append(tasks, item)
 	}
-	byID := make(map[string]int, len(tasks))
-	sets := newTaskSets()
-	for idx, task := range tasks {
-		registerTask(byID, sets, task, idx)
+	// The byID map and the filter sets are maintained in place under the write
+	// lock (every reader holds the read lock), instead of being rebuilt over
+	// every task per changed page: on a busy attached vault the O(tasks) rebuild
+	// per upsert was the dominant cost of ApplyPageChange. A replaced row drops
+	// the keys and set memberships the new row does not keep, so a changed
+	// title, assignee or status cannot stay addressable or keep the row in a
+	// filter it no longer matches.
+	byID := i.taskByID
+	sets := i.taskSets
+	if byID == nil {
+		byID = map[string]int{}
+		i.taskByID = byID
 	}
+	if sets.assignee == nil {
+		sets = newTaskSets()
+		i.taskSets = sets
+	}
+	at := replaceAt
+	if replaceAt >= 0 {
+		unregisterTask(byID, sets, old, old[replaceAt], item, replaceAt)
+	} else {
+		at = len(old)
+	}
+	registerTaskKeepingLater(byID, sets, item, at)
 	i.generation++
 	i.tasks = tasks
-	i.taskByID = byID
-	i.taskSets = sets
 	// A page that previously failed to parse is indexed now, so its warning entry
 	// has to go: leaving it would keep a healthy task reported as invalid, and
 	// leaving the count alone would keep /readiness reporting a warning that no
