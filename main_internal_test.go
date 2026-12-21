@@ -764,6 +764,13 @@ var _ = Describe("skipIdleTick", func() {
 		Expect(skip).To(BeTrue())
 		Expect(fpSet).To(BeTrue())
 		Expect(fp).To(Equal(recorded))
+		// The skip advanced the cursor to the head it verified, so the next tick
+		// with the same head skips without walking the page directories again.
+		Expect(cursor.lastHead).To(Equal("89abcdef"))
+		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "89abcdef", &cursor)
+		Expect(skip).To(BeTrue())
+		Expect(fpSet).To(BeFalse())
+		Expect(fp).To(Equal(vaultapi.Fingerprint{}))
 
 		// Early return before the idle check: no fingerprint, fpSet false.
 		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "", &cursor)
@@ -777,19 +784,22 @@ var _ = Describe("skipIdleTick", func() {
 		Expect(fpSet).To(BeFalse())
 		cursor.lastWorktreeDiff = time.Now()
 
-		// Not idle after a HEAD move: the tick does not skip but still returns the
-		// fresh fingerprint for attachedTick to reuse.
+		// Not idle after a HEAD move to a new commit: the tick does not skip but
+		// still returns the fresh fingerprint for attachedTick to reuse.
 		Expect(os.WriteFile(filepath.Join(root, "T", "B.md"), []byte("two"), 0o600)).To(Succeed())
-		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "89abcdef", &cursor)
+		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "fedcba98", &cursor)
 		Expect(skip).To(BeFalse())
 		Expect(fpSet).To(BeTrue())
 		Expect(fp).To(Equal(vaultapi.PageFingerprint(ctx, cfg)))
 		Expect(fp).NotTo(Equal(recorded))
 
-		// An uncommitted working-tree change with HEAD unchanged skips without a
-		// walk: scanIncremental leaves the state unchanged while HEAD is unchanged
-		// and the worktree diff is not due, so the 60 s worktree diff applies it.
-		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "01234567", &cursor)
+		// The tick that applies that head's tree diff advances the cursor to it
+		// (scanTreeDiff); an uncommitted working-tree change with HEAD unchanged
+		// then skips without a walk: scanIncremental leaves the state unchanged
+		// while HEAD is unchanged and the worktree diff is not due, so the 60 s
+		// worktree diff applies it.
+		cursor.lastHead = "fedcba98"
+		skip, fp, fpSet = app.skipIdleTick(ctx, extra, "fedcba98", &cursor)
 		Expect(skip).To(BeTrue())
 		Expect(fpSet).To(BeFalse())
 		Expect(fp).To(Equal(vaultapi.Fingerprint{}))
