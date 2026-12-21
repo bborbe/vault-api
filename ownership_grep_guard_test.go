@@ -19,7 +19,7 @@ import (
 )
 
 // This file is the CI guard for the goal's two ownership-grep patterns that
-// apply to vault-api: PW (`wezterm cli`) and PS (`~/.claude/state` writes). It
+// apply to vault-api: PW (`wezterm cli`) and PS (state-root writes). It
 // fails the build when a non-exempt file matches a pattern, so the zero in
 // [[The Ownership Grep Returns Zero Hits in Every Repo]] cannot be reopened by
 // a new non-owner match. vault-api owns the PF (frontmatter) pattern, so it
@@ -53,8 +53,7 @@ var ogPathspecs = []string{
 
 // ogExemption is a permanent exemption named by the goal's SC3.
 type ogExemption struct {
-	path   string
-	reason string
+	path string
 }
 
 // ogBaseline is a dated baseline entry: a non-exempt hit still present when the
@@ -69,7 +68,7 @@ type ogBaseline struct {
 type ogGuard struct {
 	pattern    string
 	writeProbe bool
-	// ownedFolders are the ~/.claude/state folders this repo owns; vault-api
+	// ownedFolders are the shared-state folders this repo owns; vault-api
 	// owns none, so every resolved state write is a violation.
 	ownedFolders []string
 	exemptions   []ogExemption
@@ -154,7 +153,8 @@ func ogScanRepo(root string, guard ogGuard) ([]ogViolation, error) {
 }
 
 func ogGrep(root, pattern string) ([]ogHit, error) {
-	args := []string{"-C", root, "grep", "-nE", pattern, "--"}
+	args := make([]string, 0, 6+len(ogPathspecs))
+	args = append(args, "-C", root, "grep", "-nE", pattern, "--")
 	args = append(args, ogPathspecs...)
 	out, err := exec.Command("git", args...).Output()
 	if err != nil {
@@ -249,53 +249,56 @@ var ogKeywords = map[string]bool{
 }
 
 // ogStateWriteFolders classifies the write primitives in one file the PS grep
-// named and resolves each to the ~/.claude/state folder it writes. A write
+// named and resolves each to the shared-state folder it writes. A write
 // whose target does not resolve to a state folder is not a write hit.
 func ogStateWriteFolders(dir, path, content string) []string {
 	ext := strings.ToLower(filepath.Ext(path))
 	var folders []string
 	seen := map[string]bool{}
-	add := func(folder string) {
-		if !seen[folder] {
+	for _, line := range strings.Split(content, "\n") {
+		for _, expr := range ogLineWriteExprs(ext, line) {
+			folder, ok := ogResolveFolder(expr, content, dir, 0, map[string]bool{})
+			if !ok || seen[folder] {
+				continue
+			}
 			seen[folder] = true
 			folders = append(folders, folder)
 		}
 	}
-	for _, line := range strings.Split(content, "\n") {
-		var exprs []string
-		if ext == ".go" {
-			for _, loc := range ogGoWriteCall.FindAllStringIndex(line, -1) {
-				if expr, ok := ogFirstArg(line, loc[1]); ok {
-					exprs = append(exprs, expr)
-				}
-			}
-			if strings.Contains(line, "O_WRONLY") || strings.Contains(line, "O_CREATE") {
-				for _, loc := range ogGoOpenFile.FindAllStringIndex(line, -1) {
-					if expr, ok := ogFirstArg(line, loc[1]); ok {
-						exprs = append(exprs, expr)
-					}
-				}
-			}
+	return folders
+}
+
+// ogLineWriteExprs returns the path expressions of every write primitive on one
+// line, by file extension.
+func ogLineWriteExprs(ext, line string) []string {
+	var exprs []string
+	switch ext {
+	case ".go":
+		exprs = append(exprs, ogFirstArgs(line, ogGoWriteCall)...)
+		if strings.Contains(line, "O_WRONLY") || strings.Contains(line, "O_CREATE") {
+			exprs = append(exprs, ogFirstArgs(line, ogGoOpenFile)...)
 		}
-		if ext == ".py" && ogPyWriteMode.MatchString(line) {
-			for _, loc := range ogPyOpenCall.FindAllStringIndex(line, -1) {
-				if expr, ok := ogFirstArg(line, loc[1]); ok {
-					exprs = append(exprs, expr)
-				}
-			}
-		}
-		for _, loc := range ogDotWrite.FindAllStringIndex(line, -1) {
-			if receiver, ok := ogReceiver(line, loc[0]); ok {
-				exprs = append(exprs, receiver)
-			}
-		}
-		for _, expr := range exprs {
-			if folder, ok := ogResolveFolder(expr, content, dir, 0, map[string]bool{}); ok {
-				add(folder)
-			}
+	case ".py":
+		if ogPyWriteMode.MatchString(line) {
+			exprs = append(exprs, ogFirstArgs(line, ogPyOpenCall)...)
 		}
 	}
-	return folders
+	for _, loc := range ogDotWrite.FindAllStringIndex(line, -1) {
+		if receiver, ok := ogReceiver(line, loc[0]); ok {
+			exprs = append(exprs, receiver)
+		}
+	}
+	return exprs
+}
+
+func ogFirstArgs(line string, re *regexp.Regexp) []string {
+	var exprs []string
+	for _, loc := range re.FindAllStringIndex(line, -1) {
+		if expr, ok := ogFirstArg(line, loc[1]); ok {
+			exprs = append(exprs, expr)
+		}
+	}
+	return exprs
 }
 
 func ogFirstArg(line string, open int) (string, bool) {
