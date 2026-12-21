@@ -2,6 +2,9 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- test: **ownership grep CI guard for PW and PS.** `ownership_grep_guard_test.go` fails `make precommit` when a non-exempt tracked file matches the canonical `wezterm cli` (PW) pattern or writes to the shared state root (PS write-primitive probe); vault-api owns no state folder, so every resolved state write is a violation. `Makefile` adds a `test-ownership-guard` target with `-count=1` because the guard shells out to `git grep`, which Go's test cache cannot see. Change set: `ownership_grep_guard_test.go`, `Makefile`, `CHANGELOG.md`. Task: a2615f02-52fa-42ab-bd72-802ca0d7d02a
 ## v0.93.4
 
 - perf: **the per-vault task-list cache checks each vault's generation without copying its rows.** In the two 2026-12-21 post-fix driven-load profiles on v0.93.2 (30 `GET /api/v1/tasks` + 30 `GET /api/v1/tasks/{id}` each), `Index.TaskParts` cost 0.40–1.59 s of the 30 s window because it copied every matching row of every vault on every request, even when the part's cache entry hit. `Index.TaskPartVersions` now returns each served index's generation and age without rows, `writeCachedTaskList` checks the cache with those and calls `Index.QueryTaskPart(filter, pos)` (rows + generation under that index's read lock) only for a part whose entry is missing. Change set: `pkg/index.go`, `pkg/handler/list_cache.go`, `pkg/task_parts_test.go`, `CHANGELOG.md`. Task: 428c4be1-1af8-492b-9487-23035f9d4066

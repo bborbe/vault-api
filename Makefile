@@ -61,8 +61,15 @@ ifdef ENABLE_RACE
 	TESTFLAGS_RACE = -race=true
 endif
 
+# The ownership grep guard shells out to `git grep`, which Go's test cache
+# cannot see: a cached pass would survive a new non-owner match in another
+# file, so the guard's own run must carry -count=1.
+.PHONY: test-ownership-guard
+test-ownership-guard:
+	go test -mod=mod -count=1 -run TestVaultApiMain . -args -ginkgo.focus "ownership grep guard"
+
 .PHONY: test
-test:
+test: test-ownership-guard
 	go test -mod=mod -p=$${GO_TEST_PARALLEL:-1} -cover $(TESTFLAGS_RACE) $(shell go list -mod=mod ./... | grep -v /vendor/)
 
 .PHONY: check
