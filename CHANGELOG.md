@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.93.3
 
 - fix: **`DELETE …/fields/{planned_date,defer_date,due_date}` is accepted, so the board's Defer no longer fails.** vault-ui's defer drops a `planned_date` that precedes the new `defer_date` and sends the clear as `DELETE /api/v1/tasks/{id}/fields/planned_date`; `clearableField` admitted only the session fields, `running` and `flag`, so the whole defer was refused `400 {"error":"field_not_clearable","field":"planned_date"}` (observed on the board for `Pump Water - 2026W52`). The three scheduling dates are now clearable on the task, goal and topic delete routes: they are the row's calendar, not its lifecycle, approval or TDR record, and a page without them is valid. `status`, `phase`, `task_identifier`, the approval record, standalone flag provenance under a truthy flag and the TDR decision fields stay refused. Tests: `delete_field_internal_test.go`, `patch_guards_test.go`, `entity_write_test.go`. Task: 8bd654c6-4e6a-4e5f-be64-3a8cd48c6438
 
