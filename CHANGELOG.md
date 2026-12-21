@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.93.5
 
 - test: **ownership grep CI guard for PW and PS.** `ownership_grep_guard_test.go` fails `make precommit` when a non-exempt tracked file matches the canonical `wezterm cli` (PW) pattern or writes to the shared state root (PS write-primitive probe); vault-api owns no state folder, so every resolved state write is a violation. `Makefile` adds a `test-ownership-guard` target with `-count=1` because the guard shells out to `git grep`, which Go's test cache cannot see. Change set: `ownership_grep_guard_test.go`, `Makefile`, `CHANGELOG.md`. Task: a2615f02-52fa-42ab-bd72-802ca0d7d02a
 ## v0.93.4
