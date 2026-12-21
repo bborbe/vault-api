@@ -375,4 +375,32 @@ var _ = Describe("Index.UpsertTask", func() {
 		Expect(found).To(BeTrue())
 		Expect(final.Title).To(Equal("Alpha"))
 	})
+
+	It("keeps a shared identifier on a later task when an earlier owner is replaced", func() {
+		// The full build registers tasks in slice order, so the last task carrying a
+		// shared key owns it. Replacing an earlier owner with a row that still
+		// carries the same key must not steal the key from the later owner.
+		pageFor := func(name, id string) *domain.Page {
+			return domain.NewPage(
+				map[string]any{"task_identifier": id, "status": "in_progress"},
+				domain.FileMetadata{
+					Name:     name,
+					FilePath: filepath.Join(vaultPath, "25 Tasks", name+".md"),
+				},
+				domain.Content("---\ntask_identifier: "+id+
+					"\nstatus: in_progress\n---\nbody\n"),
+			)
+		}
+		index.UpsertTask(ctx, pageFor("Alpha", "shared-id"))
+		index.UpsertTask(ctx, pageFor("Bravo", "shared-id"))
+		task, found, _ := index.GetTask("shared-id")
+		Expect(found).To(BeTrue())
+		Expect(task.Title).To(Equal("Bravo"))
+
+		index.UpsertTask(ctx, pageFor("Alpha", "shared-id"))
+		task, found, _ = index.GetTask("shared-id")
+		Expect(found).To(BeTrue())
+		Expect(task.Title).To(Equal("Bravo"),
+			"replacing the earlier owner must not steal the shared key from the later one")
+	})
 })

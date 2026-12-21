@@ -597,12 +597,26 @@ var _ = Describe("ScanPageStateAndFingerprint", func() {
 
 		state, fp, err := vaultapi.ScanPageStateAndFingerprint(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
-		expectedState, err := vaultapi.ScanPageState(ctx, cfg)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(state).To(Equal(expectedState))
 		Expect(state).To(HaveLen(3), "only markdown pages in the three page directories")
-		Expect(state).To(HaveKey(filepath.Join("tasks", "Alpha.md")))
+		for _, rel := range []string{
+			filepath.Join("tasks", "Alpha.md"),
+			filepath.Join("goals", "Goal One.md"),
+			filepath.Join("topics", "Topic One.md"),
+		} {
+			info, statErr := os.Stat(filepath.Join(root, rel))
+			Expect(statErr).NotTo(HaveOccurred())
+			Expect(state).To(HaveKey(rel))
+			Expect(state[rel].Size).To(Equal(info.Size()))
+			Expect(state[rel].ModTime).To(Equal(info.ModTime()))
+		}
+		Expect(state).NotTo(HaveKey(filepath.Join("tasks", "notes.txt")))
+		Expect(state).NotTo(HaveKey(filepath.Join("tasks", "subdir")))
 		Expect(fp).To(Equal(vaultapi.PageFingerprint(ctx, cfg)))
+
+		// ScanPageState is the same walk with the fingerprint discarded.
+		plainState, err := vaultapi.ScanPageState(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(plainState).To(Equal(state))
 	})
 
 	It("tolerates a missing page directory", func() {

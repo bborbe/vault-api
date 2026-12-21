@@ -56,4 +56,18 @@ var _ = Describe("scanPageDir fallback", func() {
 		Expect(state).To(BeEmpty())
 		Expect(fp).To(Equal(Fingerprint{}))
 	})
+
+	It("returns the context error when the walk's context is already cancelled", func() {
+		root := GinkgoT().TempDir()
+		tasks := filepath.Join(root, "T")
+		Expect(os.MkdirAll(tasks, 0o750)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(tasks, "a.md"), []byte("one"), 0o600)).To(Succeed())
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		state, fp, err := ScanPageStateAndFingerprint(cancelled, Config{VaultPath: root, TasksDir: "T"})
+		Expect(err).To(MatchError(context.Canceled))
+		Expect(state).To(BeNil())
+		Expect(fp).To(Equal(Fingerprint{}))
+	})
 })

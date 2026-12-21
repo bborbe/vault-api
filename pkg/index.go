@@ -1458,7 +1458,21 @@ func (i *Index) upsertTaskItem(item TaskItem) {
 	} else {
 		at = len(old)
 	}
+	// A key a later task also carries stays on that later task: the full build
+	// registers in slice order, so the last task with a shared key wins, and an
+	// in-place replace at an earlier position must not steal it. Captured before
+	// registerTask overwrites the key with at.
+	keys := []string{item.ID, item.Title, slugify(item.Title)}
+	later := make(map[string]int, len(keys))
+	for _, key := range keys {
+		if idx, ok := byID[key]; ok && idx > at {
+			later[key] = idx
+		}
+	}
 	registerTask(byID, sets, item, at)
+	for key, idx := range later {
+		byID[key] = idx
+	}
 	i.generation++
 	i.tasks = tasks
 	// A page that previously failed to parse is indexed now, so its warning entry
