@@ -207,6 +207,20 @@ var _ = Describe("Patch and delete guards", func() {
 		Expect(writer.calls[0].content).ToNot(ContainSubstring("running:"))
 	})
 
+	It("clears a stale planned_date on defer", func() {
+		seed(
+			"status: in_progress\nphase: todo\nplanned_date: \"2026-12-21\"\n"+
+				"defer_date: \"2026-12-23\"\n",
+			taskBody,
+		)
+		recorder := call(http.MethodDelete, taskPath+"/fields/planned_date", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).ToNot(ContainSubstring("planned_date:"))
+		Expect(writer.calls[0].content).To(ContainSubstring("defer_date:"))
+		Expect(writer.calls[0].content).To(ContainSubstring("status: in_progress"))
+	})
+
 	It("clears the flag and its provenance in one write", func() {
 		seed(
 			"status: completed\nphase: done\nflag: true\n"+
