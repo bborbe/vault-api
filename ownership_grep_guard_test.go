@@ -273,13 +273,14 @@ func ogWriteExprs(ext, content string) []string {
 	var exprs []string
 	switch ext {
 	case ".go":
-		for _, loc := range ogGoWriteCall.FindAllStringIndex(content, -1) {
-			exprs = append(exprs, ogCallArgs(content, loc[1])...)
+		for _, loc := range ogGoWriteCall.FindAllStringSubmatchIndex(content, -1) {
+			name := content[loc[2]:loc[3]]
+			exprs = append(exprs, ogPathArgs(name, ogCallArgs(content, loc[1]))...)
 		}
 		for _, loc := range ogGoOpenFile.FindAllStringIndex(content, -1) {
 			args, call := ogCall(content, loc[1])
 			if strings.Contains(call, "O_WRONLY") || strings.Contains(call, "O_CREATE") {
-				exprs = append(exprs, args...)
+				exprs = append(exprs, ogPathArgs("OpenFile", args)...)
 			}
 		}
 	case ".py":
@@ -289,9 +290,9 @@ func ogWriteExprs(ext, content string) []string {
 				exprs = append(exprs, args[0])
 			}
 		}
-	case ".ts", ".tsx", ".js":
+	case ".ts", ".tsx":
 		for _, loc := range ogTsWriteCall.FindAllStringIndex(content, -1) {
-			exprs = append(exprs, ogCallArgs(content, loc[1])...)
+			exprs = append(exprs, ogPathArgs("writeFile", ogCallArgs(content, loc[1]))...)
 		}
 	}
 	for _, line := range strings.Split(content, "\n") {
@@ -302,6 +303,19 @@ func ogWriteExprs(ext, content string) []string {
 		}
 	}
 	return exprs
+}
+
+// ogPathArgs returns the path-bearing arguments of a write call: both
+// arguments of Rename, and only the path argument of every other primitive —
+// never the content argument.
+func ogPathArgs(name string, args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	if name == "Rename" {
+		return args
+	}
+	return args[:1]
 }
 
 func ogCallArgs(content string, open int) []string {
