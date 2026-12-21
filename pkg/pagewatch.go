@@ -7,6 +7,8 @@ package vaultapi
 import (
 	"context"
 	stderrors "errors"
+	"hash"
+	"hash/fnv"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -87,7 +89,8 @@ func TreeIdle(ctx context.Context, cfg Config) bool {
 	return true
 }
 
-// ScanPageState walks the three page directories once (ReadDir + stat, no file
+// ScanPageState walks the three page directories once (one directory read per
+// directory — getattrlistbulk on darwin, ReadDir + stat elsewhere — no file
 // reads, no recursion) and returns every markdown page's state keyed by its
 // vault-relative path.
 //
@@ -98,19 +101,40 @@ func TreeIdle(ctx context.Context, cfg Config) bool {
 // a transient I/O error. A genuinely missing optional directory (a vault with no
 // topics dir) is tolerated and contributes nothing.
 func ScanPageState(cfg Config) (PageState, error) {
+	state, _, err := ScanPageStateAndFingerprint(cfg)
+	return state, err
+}
+
+// ScanPageStateAndFingerprint walks the three page directories once and returns
+// both the page state and the page-directory fingerprint computed from the same
+// entries. The fingerprint is the one PageFingerprintContext computes; the
+// attached refresh tick's full-walk backstop uses this so a tick that reads
+// every page directory does not walk them a second time for the fingerprint.
+func ScanPageStateAndFingerprint(cfg Config) (PageState, Fingerprint, error) {
 	if _, err := os.Stat(cfg.VaultPath); err != nil {
-		return nil, err
+		return nil, Fingerprint{}, err
 	}
 	state := PageState{}
+	var fp Fingerprint
+	names := fnv.New64a()
 	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
 		if dir == "" {
 			continue
 		}
-		if err := scanPageDir(state, cfg.VaultPath, dir); err != nil {
-			return nil, err
+		part, err := scanPageDir(state, cfg.VaultPath, dir, names)
+		if err != nil {
+			return nil, Fingerprint{}, err
+		}
+		fp.Count += part.Count
+		fp.TotalSize += part.TotalSize
+		if part.MaxModTime.After(fp.MaxModTime) {
+			fp.MaxModTime = part.MaxModTime
 		}
 	}
-	return state, nil
+	if fp.Count > 0 {
+		fp.NameHash = names.Sum64()
+	}
+	return state, fp, nil
 }
 
 // ScanPageStateChanged returns a copy of prev updated for the pages that differ
@@ -196,18 +220,93 @@ func pageDirs(cfg Config) []string {
 	return dirs
 }
 
-// scanPageDir records every markdown page in one directory into state. A missing
-// directory contributes nothing; any other read failure is returned, so the
-// caller keeps the previous state instead of diffing a partial scan as deletes.
-func scanPageDir(state PageState, vaultPath, dir string) error {
-	entries, err := os.ReadDir(filepath.Join(vaultPath, dir))
+// scanPageDir records every markdown page in one directory into state and
+// returns that directory's contribution to the page-directory fingerprint. It
+// reads the directory in bulk (getattrlistbulk on darwin, os.ReadDir + one stat
+// per page elsewhere): the per-entry lstat walk was the dominant cost of the
+// 60 s backstop scan on a large attached vault. The entries come back sorted by
+// name, so the fingerprint digest matches the one fingerprintDir computes. A
+// missing directory contributes nothing; any other read failure is returned, so
+// the caller keeps the previous state instead of diffing a partial scan as
+// deletes.
+func scanPageDir(
+	state PageState,
+	vaultPath string,
+	dir string,
+	names hash.Hash64,
+) (Fingerprint, error) {
+	var fp Fingerprint
+	entries, err := scanPageDirEntries(context.Background(), filepath.Join(vaultPath, dir))
 	if err != nil {
-		if stderrors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
+		return fp, err
 	}
 	for _, entry := range entries {
+		state[filepath.Join(dir, entry.Name)] = PageFileState{
+			Size:    entry.Size,
+			ModTime: entry.ModTime,
+		}
+		fp.Count++
+		fp.TotalSize += entry.Size
+		if entry.ModTime.After(fp.MaxModTime) {
+			fp.MaxModTime = entry.ModTime
+		}
+		// The scan returns entries sorted by name, so the digest is stable across
+		// calls for the same set of pages (the same writes fingerprintDir makes).
+		_, _ = names.Write([]byte(dir))
+		_, _ = names.Write([]byte{0})
+		_, _ = names.Write([]byte(entry.Name))
+		_, _ = names.Write([]byte{0})
+	}
+	return fp, nil
+}
+
+// scanPageDirEntries lists one page directory's markdown pages sorted by name.
+// On darwin the metadata is read in bulk with getattrlistbulk (one syscall per
+// buffer instead of one lstat per file); on any bulk failure it falls back to
+// os.ReadDir + one stat per page, keeping the error semantics ScanPageState
+// relies on: a missing directory contributes nothing, any other read failure is
+// returned so the caller never diffs a partial scan as deletes.
+func scanPageDirEntries(ctx context.Context, dirPath string) ([]fingerprintEntry, error) {
+	entries, err := bulkScanDir(ctx, dirPath)
+	if err == nil {
+		return markdownPageEntries(entries), nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return readPageDirEntries(ctx, dirPath)
+}
+
+// markdownPageEntries keeps the markdown page files from a directory listing,
+// preserving its name order.
+func markdownPageEntries(entries []fingerprintEntry) []fingerprintEntry {
+	pages := entries[:0]
+	for _, entry := range entries {
+		if entry.IsDir || !strings.HasSuffix(entry.Name, ".md") {
+			continue
+		}
+		pages = append(pages, entry)
+	}
+	return pages
+}
+
+// readPageDirEntries is the per-entry fallback: os.ReadDir plus one stat per
+// markdown page. A missing directory contributes nothing; any other read failure
+// is returned, so the caller never treats a transient read error as "every page
+// was deleted".
+func readPageDirEntries(ctx context.Context, dirPath string) ([]fingerprintEntry, error) {
+	dirEntries, err := os.ReadDir(dirPath)
+	if err != nil {
+		if stderrors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	entries := make([]fingerprintEntry, 0, len(dirEntries))
+	for _, entry := range dirEntries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			continue
 		}
@@ -219,14 +318,16 @@ func scanPageDir(state PageState, vaultPath, dir string) error {
 			if stderrors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			return err
+			return nil, err
 		}
-		state[filepath.Join(dir, entry.Name())] = PageFileState{
-			Size:    info.Size(),
-			ModTime: info.ModTime(),
-		}
+		entries = append(entries, fingerprintEntry{
+			Name:      entry.Name(),
+			Size:      info.Size(),
+			ModTime:   info.ModTime(),
+			sizeKnown: true,
+		})
 	}
-	return nil
+	return entries, nil
 }
 
 // DiffPageState returns the pages that differ between prev and next: a page

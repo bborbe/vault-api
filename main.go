@@ -545,13 +545,26 @@ func (a *application) skipIdleTick(
 	if !extra.index.Built() {
 		return false, vaultapi.Fingerprint{}, false
 	}
-	// The skip is keyed on the working tree's own fingerprint, not on HEAD: on a
-	// git-ai-sync vault a commit moves HEAD every few seconds while the tree it
-	// committed is already indexed, so a HEAD comparison is false on most ticks
-	// and the skip almost never fires. The fingerprint is compared against the
-	// one the last refresh applied. The walk is bounded by refreshTickDeadline:
-	// a walk that ran past it leaves the tree state unknown, so the tick falls
-	// through to the incremental scan and attachedTick re-walks it.
+	// HEAD has not moved since the last scan, and the worktree-diff cadence and
+	// the backstop are not due (checked above): nothing can have changed that
+	// this tick would apply, so skip without walking the page directories. An
+	// uncommitted working-tree edit is only applied by the worktree diff anyway
+	// (scanIncremental returns the state unchanged while HEAD is unchanged and
+	// the worktree diff is not due), so the fingerprint walk is only needed to
+	// tell whether a HEAD move committed a tree the index already holds.
+	if head == cursor.lastHead {
+		logIdleSkip(head, extra.index.IndexedHead())
+		extra.index.MarkHeadCurrent(head)
+		extra.index.Verify()
+		return true, vaultapi.Fingerprint{}, false
+	}
+	// HEAD moved: the working tree's own fingerprint decides whether the commit
+	// changed anything the index does not already hold — on a git-ai-sync vault
+	// a commit moves HEAD while the tree it committed is already indexed. The
+	// fingerprint is compared against the one the last refresh applied. The walk
+	// is bounded by refreshTickDeadline: a walk that ran past it leaves the tree
+	// state unknown, so the tick falls through to the incremental scan and
+	// attachedTick re-walks it.
 	idleCtx, cancel := context.WithTimeout(ctx, refreshTickDeadline)
 	fp, fpErr := vaultapi.PageFingerprintContext(idleCtx, extra.cfg)
 	cancel()
@@ -594,16 +607,16 @@ func (a *application) scanAttachedPages(
 	extra attachedVault,
 	state vaultapi.PageState,
 	cursor *attachedScanCursor,
-) (vaultapi.PageState, bool, bool, error) {
+) (vaultapi.PageState, bool, bool, vaultapi.Fingerprint, bool, error) {
 	head := vaultapi.ResolveHead(extra.cfg.VaultPath)
-	if state != nil && time.Since(cursor.lastWalk) < attachedPageStateBackstopInterval {
+	if !fullWalkDue(state, cursor) {
 		if next, handled, covered := scanIncremental(ctx, extra, state, head, cursor); handled {
-			return next, false, covered, nil
+			return next, false, covered, vaultapi.Fingerprint{}, false, nil
 		}
 	}
-	next, err := vaultapi.ScanPageState(extra.cfg)
+	next, fp, err := vaultapi.ScanPageStateAndFingerprint(extra.cfg)
 	if err != nil {
-		return nil, false, false, err
+		return nil, false, false, vaultapi.Fingerprint{}, false, err
 	}
 	if head != "" {
 		cursor.lastHead = head
@@ -611,7 +624,14 @@ func (a *application) scanAttachedPages(
 	// The full walk already read every page, so it supersedes a due worktree
 	// diff; the next one is owed a full cadence from here.
 	cursor.lastWorktreeDiff = time.Now()
-	return next, true, true, nil
+	return next, true, true, fp, true, nil
+}
+
+// fullWalkDue reports whether the next scanAttachedPages call runs the full
+// page-state walk instead of the incremental changed-set path: there is no
+// previous state yet, or the backstop interval is due.
+func fullWalkDue(state vaultapi.PageState, cursor *attachedScanCursor) bool {
+	return state == nil || time.Since(cursor.lastWalk) >= attachedPageStateBackstopInterval
 }
 
 // scanIncremental handles a tick from the cheap changed-set paths and reports
@@ -722,6 +742,40 @@ func (a *application) tickFingerprint(
 	return vaultapi.PageFingerprintContext(fpCtx, extra.cfg)
 }
 
+// preScanFingerprint returns the tick's pre-scan fingerprint. A full-walk tick
+// takes it from the walk itself (ScanPageStateAndFingerprint) and so walks the
+// page directories once instead of twice. Every other tick takes the
+// fingerprint before the scan reads anything: a write that lands while this tick
+// applies its pages then leaves the next tick's fingerprint different from the
+// recorded one, so it is applied there instead of being skipped.
+func (a *application) preScanFingerprint(
+	ctx context.Context,
+	extra attachedVault,
+	state vaultapi.PageState,
+	cursor *attachedScanCursor,
+	fp vaultapi.Fingerprint,
+	fpSet bool,
+) (vaultapi.Fingerprint, error) {
+	if fullWalkDue(state, cursor) {
+		return vaultapi.Fingerprint{}, nil
+	}
+	return a.tickFingerprint(ctx, extra, fp, fpSet)
+}
+
+// walkFingerprint prefers the fingerprint a full page-state walk computed from
+// the entries it read over the pre-scan one.
+func walkFingerprint(
+	fp vaultapi.Fingerprint,
+	fpErr error,
+	walkFP vaultapi.Fingerprint,
+	walkFPSet bool,
+) (vaultapi.Fingerprint, error) {
+	if !walkFPSet {
+		return fp, fpErr
+	}
+	return walkFP, nil
+}
+
 // attachedTick applies one poll's page diff to the attached index and returns
 // the state to diff against next tick. It falls back to a full rebuild when a
 // change could not be applied incrementally or the backstop interval is due.
@@ -734,15 +788,16 @@ func (a *application) attachedTick(
 	fp vaultapi.Fingerprint,
 	fpSet bool,
 ) vaultapi.PageState {
-	// Captured before the scan reads anything: a write that lands while this tick
-	// applies its pages then leaves the next tick's fingerprint different from the
-	// recorded one, so it is applied there instead of being skipped. skipIdleTick
-	// already computed the same fingerprint moments ago; reuse it when it did, so
-	// the page directories are walked once per tick instead of twice. A walk that
-	// ran past refreshTickDeadline is not recorded, so the next tick re-walks the
-	// whole tree rather than trusting a partial one.
-	fingerprint, fingerprintErr := a.tickFingerprint(ctx, extra, fp, fpSet)
-	next, walked, covered, err := a.scanAttachedPages(ctx, extra, state, cursor)
+	// A full-walk tick takes its fingerprint from the walk itself
+	// (ScanPageStateAndFingerprint): one pass over the page directories yields
+	// both the page state and the fingerprint, so the tick does not walk them a
+	// second time. Every other tick takes the pre-scan fingerprint before the
+	// scan reads anything. skipIdleTick already computed the same fingerprint
+	// moments ago; reuse it when it did (fpSet). A walk that ran past
+	// refreshTickDeadline is not recorded, so the next tick re-walks the whole
+	// tree rather than trusting a partial one.
+	fingerprint, fingerprintErr := a.preScanFingerprint(ctx, extra, state, cursor, fp, fpSet)
+	next, walked, covered, walkFP, walkFPSet, err := a.scanAttachedPages(ctx, extra, state, cursor)
 	if err != nil {
 		// A permission denial is not a transient read failure: the tree stays
 		// unreachable for as long as the grant is missing, so the index will never
@@ -767,6 +822,7 @@ func (a *application) attachedTick(
 	if walked {
 		cursor.lastWalk = time.Now()
 	}
+	fingerprint, fingerprintErr = walkFingerprint(fingerprint, fingerprintErr, walkFP, walkFPSet)
 	if extra.index.SetScanUnavailable(false) {
 		glog.V(1).Infof("vault=%s rows_source=available", extra.cfg.VaultName)
 	}

@@ -573,3 +573,53 @@ func gitCommitAll(dir, message string) {
 	out, err := commit.CombinedOutput()
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), string(out))
 }
+
+var _ = Describe("ScanPageStateAndFingerprint", func() {
+	It("returns the page state and the fingerprint from the same walk", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		for _, dir := range []string{"tasks", "goals", "topics"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o700)).To(Succeed())
+		}
+		writeFile(filepath.Join(root, "tasks"), "Alpha", taskFrontmatter(
+			"title: Alpha",
+			"status: in_progress",
+			"phase: execution",
+		))
+		writeFile(filepath.Join(root, "goals"), "Goal One", "---\ntitle: Goal One\n---\n")
+		writeFile(filepath.Join(root, "topics"), "Topic One", "---\ntitle: Topic One\n---\n")
+		Expect(os.WriteFile(filepath.Join(root, "tasks", "notes.txt"), []byte("x"), 0o600)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(root, "tasks", "subdir"), 0o700)).To(Succeed())
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v",
+			TasksDir: "tasks", GoalsDir: "goals", TopicsDir: "topics",
+		}
+
+		state, fp, err := vaultapi.ScanPageStateAndFingerprint(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		expectedState, err := vaultapi.ScanPageState(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(state).To(Equal(expectedState))
+		Expect(state).To(HaveLen(3), "only markdown pages in the three page directories")
+		Expect(state).To(HaveKey(filepath.Join("tasks", "Alpha.md")))
+		Expect(fp).To(Equal(vaultapi.PageFingerprint(ctx, cfg)))
+	})
+
+	It("tolerates a missing page directory", func() {
+		root := GinkgoT().TempDir()
+		Expect(os.MkdirAll(filepath.Join(root, "tasks"), 0o700)).To(Succeed())
+		writeFile(filepath.Join(root, "tasks"), "Alpha", taskFrontmatter(
+			"title: Alpha",
+			"status: next",
+			"phase: todo",
+		))
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v",
+			TasksDir: "tasks", GoalsDir: "missing-goals", TopicsDir: "missing-topics",
+		}
+		state, fp, err := vaultapi.ScanPageStateAndFingerprint(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(state).To(HaveLen(1))
+		Expect(fp.Count).To(Equal(1))
+	})
+})
