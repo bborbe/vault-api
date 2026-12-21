@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.93.4
 
 - perf: **the per-vault task-list cache checks each vault's generation without copying its rows.** In the two 2026-12-21 post-fix driven-load profiles on v0.93.2 (30 `GET /api/v1/tasks` + 30 `GET /api/v1/tasks/{id}` each), `Index.TaskParts` cost 0.40–1.59 s of the 30 s window because it copied every matching row of every vault on every request, even when the part's cache entry hit. `Index.TaskPartVersions` now returns each served index's generation and age without rows, `writeCachedTaskList` checks the cache with those and calls `Index.QueryTaskPart(filter, pos)` (rows + generation under that index's read lock) only for a part whose entry is missing. Change set: `pkg/index.go`, `pkg/handler/list_cache.go`, `pkg/task_parts_test.go`, `CHANGELOG.md`. Task: 428c4be1-1af8-492b-9487-23035f9d4066
 
