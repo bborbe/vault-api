@@ -2360,6 +2360,60 @@ func (i *Index) queryOwnTasksWithGeneration(filter TaskFilter) ([]TaskItem, int6
 	return i.filterTasks(filter), ageSeconds(i.verifiedAt), i.generation
 }
 
+// TaskPartVersion names one served index's row-set generation and index age
+// without copying its rows. The list handler checks the per-part cache with
+// these and reads a part's rows only when its entry is missing, so a cache hit
+// costs one lock read instead of copying every matching row.
+type TaskPartVersion struct {
+	Vault      string
+	Generation uint64
+	AgeSeconds int64
+}
+
+// TaskPartVersions returns one TaskPartVersion per served index — the primary
+// first, then each attached vault in order — reading only the generation and
+// age under each index's own read lock.
+func (i *Index) TaskPartVersions() []TaskPartVersion {
+	extras := i.attachedIndexes()
+	versions := make([]TaskPartVersion, 0, len(extras)+1)
+	versions = append(versions, i.ownPartVersion())
+	for _, extra := range extras {
+		versions = append(versions, extra.ownPartVersion())
+	}
+	return versions
+}
+
+// ownPartVersion reads one index's generation and age under its read lock.
+func (i *Index) ownPartVersion() TaskPartVersion {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return TaskPartVersion{
+		Vault:      i.cfg.VaultName,
+		Generation: i.generation,
+		AgeSeconds: ageSeconds(i.verifiedAt),
+	}
+}
+
+// QueryTaskPart returns the matching rows of the served index at position pos
+// in TaskPartVersions order (0 is the primary, then each attached vault), the
+// index age and the generation read under the same read lock. ok is false when
+// pos names no served index.
+func (i *Index) QueryTaskPart(filter TaskFilter, pos int) ([]TaskItem, int64, uint64, bool) {
+	if pos < 0 {
+		return nil, 0, 0, false
+	}
+	target := i
+	if pos > 0 {
+		extras := i.attachedIndexes()
+		if pos > len(extras) {
+			return nil, 0, 0, false
+		}
+		target = extras[pos-1]
+	}
+	items, age, gen := target.queryOwnTasksWithGeneration(filter)
+	return items, age, gen, true
+}
+
 // ExcludedTasks names every page this index dropped from the task set, with the
 // reason it was dropped, narrowed to the given vaults. An empty vaults means
 // every vault this index serves — the primary first, then each attached one.

@@ -71,4 +71,37 @@ var _ = Describe("TaskParts", func() {
 		Expect(final[0].Items).To(HaveLen(2))
 		Expect(final[1].Items).To(HaveLen(2))
 	})
+
+	It("reads per-index versions without rows and queries one part by position", func() {
+		metrics := &testMetrics{reads: map[string]int64{}}
+		primary, _ := newVaultIndex(ctx, "private-personal", metrics)
+		attached, _ := newVaultIndex(ctx, "seibert-brogrammers", metrics)
+		primary.Attach(attached)
+
+		versions := primary.TaskPartVersions()
+		Expect(versions).To(HaveLen(2))
+		Expect(versions[0].Vault).To(Equal("private-personal"))
+		Expect(versions[1].Vault).To(Equal("seibert-brogrammers"))
+
+		parts := primary.TaskParts(vaultapi.TaskFilter{})
+		Expect(versions[0].Generation).To(Equal(parts[0].Generation))
+		Expect(versions[1].Generation).To(Equal(parts[1].Generation))
+
+		items, _, gen, ok := primary.QueryTaskPart(vaultapi.TaskFilter{}, 0)
+		Expect(ok).To(BeTrue())
+		Expect(gen).To(Equal(versions[0].Generation))
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Vault).To(Equal("private-personal"))
+
+		items, _, gen, ok = primary.QueryTaskPart(vaultapi.TaskFilter{}, 1)
+		Expect(ok).To(BeTrue())
+		Expect(gen).To(Equal(versions[1].Generation))
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Vault).To(Equal("seibert-brogrammers"))
+
+		_, _, _, ok = primary.QueryTaskPart(vaultapi.TaskFilter{}, 2)
+		Expect(ok).To(BeFalse())
+		_, _, _, ok = primary.QueryTaskPart(vaultapi.TaskFilter{}, -1)
+		Expect(ok).To(BeFalse())
+	})
 })

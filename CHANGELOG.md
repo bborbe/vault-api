@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- perf: **the per-vault task-list cache checks each vault's generation without copying its rows.** In the two 2026-12-21 post-fix driven-load profiles on v0.93.2 (30 `GET /api/v1/tasks` + 30 `GET /api/v1/tasks/{id}` each), `Index.TaskParts` cost 0.40–1.59 s of the 30 s window because it copied every matching row of every vault on every request, even when the part's cache entry hit. `Index.TaskPartVersions` now returns each served index's generation and age without rows, `writeCachedTaskList` checks the cache with those and calls `Index.QueryTaskPart(filter, pos)` (rows + generation under that index's read lock) only for a part whose entry is missing. Change set: `pkg/index.go`, `pkg/handler/list_cache.go`, `pkg/task_parts_test.go`, `CHANGELOG.md`. Task: 428c4be1-1af8-492b-9487-23035f9d4066
+
 ## v0.93.3
 
 - fix: **`DELETE …/fields/{planned_date,defer_date,due_date}` is accepted, so the board's Defer no longer fails.** vault-ui's defer drops a `planned_date` that precedes the new `defer_date` and sends the clear as `DELETE /api/v1/tasks/{id}/fields/planned_date`; `clearableField` admitted only the session fields, `running` and `flag`, so the whole defer was refused `400 {"error":"field_not_clearable","field":"planned_date"}` (observed on the board for `Pump Water - 2026W52`). The three scheduling dates are now clearable on the task, goal and topic delete routes: they are the row's calendar, not its lifecycle, approval or TDR record, and a page without them is valid. `status`, `phase`, `task_identifier`, the approval record, standalone flag provenance under a truthy flag and the TDR decision fields stay refused. Tests: `delete_field_internal_test.go`, `patch_guards_test.go`, `entity_write_test.go`. Task: 8bd654c6-4e6a-4e5f-be64-3a8cd48c6438
