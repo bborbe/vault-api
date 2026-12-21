@@ -1339,6 +1339,24 @@ func unregisterTask(
 	}
 }
 
+// registerTaskKeepingLater records item at idx without stealing a key a later
+// task owns: the full build registers in slice order, so the last task carrying
+// a shared key wins, and an in-place replace at an earlier position must keep
+// that order. A key owned by a later task keeps its later index; every other
+// key is registered at idx.
+func registerTaskKeepingLater(byID map[string]int, sets taskSets, item TaskItem, idx int) {
+	later := make(map[string]int, 3)
+	for _, key := range []string{item.ID, item.Title, slugify(item.Title)} {
+		if existing, ok := byID[key]; ok && existing > idx {
+			later[key] = existing
+		}
+	}
+	registerTask(byID, sets, item, idx)
+	for key, existing := range later {
+		byID[key] = existing
+	}
+}
+
 // taskOwnsKey reports whether task registers key in the lookup map.
 func taskOwnsKey(task TaskItem, key string) bool {
 	if task.ID == key || task.Title == key {
@@ -1458,21 +1476,7 @@ func (i *Index) upsertTaskItem(item TaskItem) {
 	} else {
 		at = len(old)
 	}
-	// A key a later task also carries stays on that later task: the full build
-	// registers in slice order, so the last task with a shared key wins, and an
-	// in-place replace at an earlier position must not steal it. Captured before
-	// registerTask overwrites the key with at.
-	keys := []string{item.ID, item.Title, slugify(item.Title)}
-	later := make(map[string]int, len(keys))
-	for _, key := range keys {
-		if idx, ok := byID[key]; ok && idx > at {
-			later[key] = idx
-		}
-	}
-	registerTask(byID, sets, item, at)
-	for key, idx := range later {
-		byID[key] = idx
-	}
+	registerTaskKeepingLater(byID, sets, item, at)
 	i.generation++
 	i.tasks = tasks
 	// A page that previously failed to parse is indexed now, so its warning entry
