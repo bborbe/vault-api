@@ -3396,18 +3396,29 @@ func (i *Index) Idle(ctx context.Context) bool {
 // done and reports ctx.Err() instead of comparing a partial walk. A caller that
 // hits the deadline knows the tree state is unknown for this tick.
 func (i *Index) IdleContext(ctx context.Context) (bool, error) {
+	idle, _, _, err := i.IdleContextFingerprint(ctx)
+	return idle, err
+}
+
+// IdleContextFingerprint is IdleContext returning the fingerprint it walked
+// (fpSet true) so a caller that goes on to RefreshChanged reuses it instead of
+// walking the page directories a second time in the same tick. fpSet is false
+// when the check returned without walking (no recorded fingerprint, or the
+// recorded one is past idleFingerprintBackstop): the caller must then walk
+// itself.
+func (i *Index) IdleContextFingerprint(ctx context.Context) (bool, Fingerprint, bool, error) {
 	i.mu.RLock()
 	fp, at, ok := i.appliedFingerprint, i.appliedFingerprintAt, i.appliedFingerprintSet
 	now := i.clock.Now().Time()
 	i.mu.RUnlock()
 	if !ok || now.Sub(at) >= idleFingerprintBackstop {
-		return false, nil
+		return false, Fingerprint{}, false, nil
 	}
 	current, err := PageFingerprintContext(ctx, i.cfg)
 	if err != nil {
-		return false, err
+		return false, Fingerprint{}, false, err
 	}
-	return current == fp, nil
+	return current == fp, current, true, nil
 }
 
 // IdleWith is Idle against a fingerprint the caller already computed. The

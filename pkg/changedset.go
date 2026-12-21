@@ -319,6 +319,23 @@ func (i *Index) RefreshChanged(
 	ctx context.Context,
 	store storage.PageStorage,
 ) (int, int, error) {
+	return i.RefreshChangedWithFingerprint(ctx, store, Fingerprint{}, false)
+}
+
+// RefreshChangedWithFingerprint is RefreshChanged reusing a fingerprint the
+// caller already walked this tick (fpSet). The refresh loop's idle check walks
+// the page directories moments before the diff runs, so a second walk inside
+// this call is the same tree twice — the dominant cost of a changed tick on a
+// large vault. A caller's fingerprint was captured earlier in the same tick,
+// before this call reads anything, so it is at least as conservative as one
+// taken here: a write landing in between leaves the next tick's fingerprint
+// different and is applied there.
+func (i *Index) RefreshChangedWithFingerprint(
+	ctx context.Context,
+	store storage.PageStorage,
+	fp Fingerprint,
+	fpSet bool,
+) (int, int, error) {
 	i.buildMu.Lock()
 	defer i.buildMu.Unlock()
 
@@ -335,9 +352,13 @@ func (i *Index) RefreshChanged(
 	// Captured before the diff reads anything: a write that lands while the refresh
 	// applies its pages leaves the next tick's fingerprint different from this one,
 	// so it is applied there instead of being folded into the recorded value.
-	fingerprint, err := PageFingerprintContext(ctx, i.cfg)
-	if err != nil {
-		return 0, 0, errors.Wrap(ctx, err, "refresh fingerprint")
+	fingerprint := fp
+	if !fpSet {
+		var err error
+		fingerprint, err = PageFingerprintContext(ctx, i.cfg)
+		if err != nil {
+			return 0, 0, errors.Wrap(ctx, err, "refresh fingerprint")
+		}
 	}
 	pages, err := ChangedSet(
 		ctx,
