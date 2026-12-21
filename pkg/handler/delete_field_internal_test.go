@@ -30,6 +30,11 @@ var _ = Describe("clearableField", func() {
 		// take it back, and the clear cascades its provenance.
 		Entry("flag", "flag", map[string]any{"flag": true}, true),
 		Entry("flag on an unflagged page", "flag", nil, true),
+		// The scheduling dates: the board's defer drops a stale planned_date, and
+		// none of the three carries lifecycle, approval or TDR meaning.
+		Entry("planned_date", "planned_date", nil, true),
+		Entry("defer_date", "defer_date", nil, true),
+		Entry("due_date", "due_date", nil, true),
 
 		// Provenance goes only with the flag: a standalone clear under a truthy
 		// flag would leave a flag no reader can attribute.
