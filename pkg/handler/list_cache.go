@@ -124,9 +124,13 @@ func (c *listCache) dropOrderLocked(key string) {
 // writeCachedTaskList answers a task list read through the cache, one cached
 // entry per served index: each vault's serialised rows are keyed on that
 // vault's own generation, so an index change in one vault re-encodes only that
-// vault's rows instead of the whole merged list. Each part's rows and
-// generation are read together under that index's read lock (TaskParts), so a
-// hit can never serve a row set older than the version it reports.
+// vault's rows instead of the whole merged list.
+//
+// The per-index versions are read first (TaskPartVersions — generations only,
+// no row copy), so a cache hit costs no row copy at all; a part's rows are
+// queried (QueryTaskPart) only when its entry is missing, and the rows are
+// stored under the generation read with them, so a hit can never serve a row
+// set older than the version it reports.
 func writeCachedTaskList(
 	w http.ResponseWriter,
 	index *vaultapi.Index,
@@ -137,50 +141,63 @@ func writeCachedTaskList(
 ) {
 	key := taskListCacheKey(query, filter)
 	excluded := index.ExcludedTasks(vaultValues(query))
-	parts := index.TaskParts(filter)
-	fragments := make([][]byte, 0, len(parts))
+	versions := index.TaskPartVersions()
+	fragments := make([][]byte, 0, len(versions))
 	total := 0
 	var age int64
-	for pos, part := range parts {
-		total += len(part.Items)
-		age = max(age, part.AgeSeconds)
-		body, ok := cachedTaskPartJSON(cache, part, pos, key, fields)
+	for pos, version := range versions {
+		age = max(age, version.AgeSeconds)
+		partKey := taskPartCacheKey(key, pos)
+		if body, count, hit := cache.get(partKey, vaultapi.NewListVersion(version.Generation)); hit {
+			fragments = append(fragments, body)
+			total += count
+			continue
+		}
+		items, partAge, gen, ok := index.QueryTaskPart(filter, pos)
+		if !ok {
+			items, _, queryAge := index.QueryTasks(filter)
+			writeTaskList(w, index, items, excluded, queryAge, fields)
+			return
+		}
+		age = max(age, partAge)
+		body, ok := marshalTaskPart(cache, items, gen, partKey, fields)
 		if !ok {
 			items, _, queryAge := index.QueryTasks(filter)
 			writeTaskList(w, index, items, excluded, queryAge, fields)
 			return
 		}
 		fragments = append(fragments, body)
+		total += len(items)
 	}
 	writeTaskListBody(w, index, fragments, total, excluded, age)
 }
 
-// cachedTaskPartJSON returns the serialised JSON array of one index's rows for
-// the query: from the cache when that index's generation is unchanged, freshly
-// marshaled otherwise. The cache key carries the part's position because two
-// indexes may share a VaultName and the position is the only stable identity.
-func cachedTaskPartJSON(
+// taskPartCacheKey is the cache key of one index's part of a query. The key
+// carries the part's position because two indexes may share a VaultName and
+// the position is the only stable identity.
+func taskPartCacheKey(key string, pos int) string {
+	return key + "\x00" + strconv.Itoa(pos)
+}
+
+// marshalTaskPart serialises one index's rows for the query and stores the
+// fragment under the generation the rows were read at.
+func marshalTaskPart(
 	cache *listCache,
-	part vaultapi.TaskPart,
-	pos int,
-	key string,
+	items []vaultapi.TaskItem,
+	generation uint64,
+	partKey string,
 	fields map[string]struct{},
 ) ([]byte, bool) {
-	partKey := key + "\x00" + strconv.Itoa(pos)
-	version := vaultapi.NewListVersion(part.Generation)
-	if body, _, hit := cache.get(partKey, version); hit {
-		return body, true
-	}
-	var rows any = part.Items
+	var rows any = items
 	if fields != nil {
-		rows = projectRows(part.Items, fields)
+		rows = projectRows(items, fields)
 	}
 	body, err := json.Marshal(rows)
 	if err != nil {
 		glog.Warningf("task list cache marshal failed: %v", err)
 		return nil, false
 	}
-	cache.put(partKey, version, body, len(part.Items))
+	cache.put(partKey, vaultapi.NewListVersion(generation), body, len(items))
 	return body, true
 }
 
