@@ -100,8 +100,8 @@ func TreeIdle(ctx context.Context, cfg Config) bool {
 // it against the previous state as a delete of every page and empty the index on
 // a transient I/O error. A genuinely missing optional directory (a vault with no
 // topics dir) is tolerated and contributes nothing.
-func ScanPageState(cfg Config) (PageState, error) {
-	state, _, err := ScanPageStateAndFingerprint(cfg)
+func ScanPageState(ctx context.Context, cfg Config) (PageState, error) {
+	state, _, err := ScanPageStateAndFingerprint(ctx, cfg)
 	return state, err
 }
 
@@ -110,7 +110,12 @@ func ScanPageState(cfg Config) (PageState, error) {
 // entries. The fingerprint is the one PageFingerprintContext computes; the
 // attached refresh tick's full-walk backstop uses this so a tick that reads
 // every page directory does not walk them a second time for the fingerprint.
-func ScanPageStateAndFingerprint(cfg Config) (PageState, Fingerprint, error) {
+// ctx bounds the walk: a cancelled context stops it between entries and returns
+// ctx.Err() instead of a partial state.
+func ScanPageStateAndFingerprint(
+	ctx context.Context,
+	cfg Config,
+) (PageState, Fingerprint, error) {
 	if _, err := os.Stat(cfg.VaultPath); err != nil {
 		return nil, Fingerprint{}, err
 	}
@@ -121,7 +126,7 @@ func ScanPageStateAndFingerprint(cfg Config) (PageState, Fingerprint, error) {
 		if dir == "" {
 			continue
 		}
-		part, err := scanPageDir(state, cfg.VaultPath, dir, names)
+		part, err := scanPageDir(ctx, state, cfg.VaultPath, dir, names)
 		if err != nil {
 			return nil, Fingerprint{}, err
 		}
@@ -230,17 +235,23 @@ func pageDirs(cfg Config) []string {
 // the caller keeps the previous state instead of diffing a partial scan as
 // deletes.
 func scanPageDir(
+	ctx context.Context,
 	state PageState,
 	vaultPath string,
 	dir string,
 	names hash.Hash64,
 ) (Fingerprint, error) {
 	var fp Fingerprint
-	entries, err := scanPageDirEntries(context.Background(), filepath.Join(vaultPath, dir))
+	entries, err := scanPageDirEntries(ctx, filepath.Join(vaultPath, dir))
 	if err != nil {
 		return fp, err
 	}
-	for _, entry := range entries {
+	for i, entry := range entries {
+		if i%fingerprintCtxCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return fp, err
+			}
+		}
 		state[filepath.Join(dir, entry.Name)] = PageFileState{
 			Size:    entry.Size,
 			ModTime: entry.ModTime,
@@ -269,7 +280,7 @@ func scanPageDir(
 func scanPageDirEntries(ctx context.Context, dirPath string) ([]fingerprintEntry, error) {
 	entries, err := bulkScanDir(ctx, dirPath)
 	if err == nil {
-		return markdownPageEntries(entries), nil
+		return markdownPageEntries(ctx, entries)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
@@ -278,16 +289,25 @@ func scanPageDirEntries(ctx context.Context, dirPath string) ([]fingerprintEntry
 }
 
 // markdownPageEntries keeps the markdown page files from a directory listing,
-// preserving its name order.
-func markdownPageEntries(entries []fingerprintEntry) []fingerprintEntry {
+// preserving its name order. It checks ctx between entries, like fingerprintDir,
+// so a cancelled walk stops instead of finishing a large directory.
+func markdownPageEntries(
+	ctx context.Context,
+	entries []fingerprintEntry,
+) ([]fingerprintEntry, error) {
 	pages := entries[:0]
-	for _, entry := range entries {
+	for i, entry := range entries {
+		if i%fingerprintCtxCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if entry.IsDir || !strings.HasSuffix(entry.Name, ".md") {
 			continue
 		}
 		pages = append(pages, entry)
 	}
-	return pages
+	return pages, nil
 }
 
 // readPageDirEntries is the per-entry fallback: os.ReadDir plus one stat per

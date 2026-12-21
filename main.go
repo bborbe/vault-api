@@ -339,7 +339,7 @@ func (a *application) attachedWarmAndRefresh(
 	warmSem chan struct{},
 ) run.Func {
 	return func(ctx context.Context) error {
-		state, stateErr := vaultapi.ScanPageState(extra.cfg)
+		state, stateErr := vaultapi.ScanPageState(ctx, extra.cfg)
 		if stateErr != nil {
 			// A failed initial scan leaves the state nil; the first successful tick
 			// rebuilds in full instead of diffing against nothing and emitting a row
@@ -614,7 +614,7 @@ func (a *application) scanAttachedPages(
 			return next, false, covered, vaultapi.Fingerprint{}, false, nil
 		}
 	}
-	next, fp, err := vaultapi.ScanPageStateAndFingerprint(extra.cfg)
+	next, fp, err := vaultapi.ScanPageStateAndFingerprint(ctx, extra.cfg)
 	if err != nil {
 		return nil, false, false, vaultapi.Fingerprint{}, false, err
 	}

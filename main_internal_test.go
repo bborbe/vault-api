@@ -254,7 +254,7 @@ var _ = Describe("attachedRefresh", func() {
 		hub = stream.NewHub(16)
 		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
 		index.SetChangeSink(hub)
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		extra = attachedVault{
 			index: index,
@@ -375,7 +375,7 @@ var _ = Describe("attachedTick", func() {
 		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
 		store = storage.NewPageStorage(storageConfig)
 		index = vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
-		state, err = vaultapi.ScanPageState(cfg)
+		state, err = vaultapi.ScanPageState(context.Background(), cfg)
 		Expect(err).NotTo(HaveOccurred())
 		// Build first so Built() is true: without it the vault reads unavailable for
 		// a reason unrelated to the permission flag, and the test would pass on the
@@ -484,7 +484,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
 		store = storage.NewPageStorage(storageConfig)
 		index = vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
-		state, err = vaultapi.ScanPageState(cfg)
+		state, err = vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(index.Build(ctx, store)).To(Succeed())
 		Expect(index.IndexedHead()).NotTo(BeEmpty())
@@ -837,7 +837,7 @@ var _ = Describe("skipIdleTick", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(index.Idle(ctx)).To(BeTrue())
 
-		state, err := vaultapi.ScanPageState(cfg)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
 		write("completed")
 		app := &application{}
