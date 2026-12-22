@@ -88,6 +88,11 @@ func applyFlagRule(
 		request["flag_set_at"] = now
 	}
 	setRunningIfOperatorFlagged(request, pageStatus)
+	if resultingStatusTerminal(request, pageStatus) {
+		// The page may still carry `running: true` from before it finished.
+		delete(request, "running")
+		clearFn("running")
+	}
 }
 
 // setRunningIfOperatorFlagged sets `running: true` on fields that carry an
@@ -107,18 +112,24 @@ func setRunningIfOperatorFlagged(fields map[string]any, pageStatus any) {
 	if setBy := fields["flag_set_by"]; setBy != "operator" && setBy != "legacy" {
 		return
 	}
-	status := pageStatus
-	if changed, ok := fields["status"]; ok {
-		status = changed
-	}
-	if normalized, ok := domain.NormalizeTaskStatus(fmt.Sprint(status)); ok &&
-		isTerminalTaskStatus(normalized) {
+	if resultingStatusTerminal(fields, pageStatus) {
 		if written.GetBool("running") {
 			delete(fields, "running")
 		}
 		return
 	}
 	fields["running"] = true
+}
+
+// resultingStatusTerminal reports whether the page is completed or aborted after
+// this write: the status in fields decides, else pageStatus.
+func resultingStatusTerminal(fields map[string]any, pageStatus any) bool {
+	status := pageStatus
+	if changed, ok := fields["status"]; ok {
+		status = changed
+	}
+	normalized, ok := domain.NormalizeTaskStatus(fmt.Sprint(status))
+	return ok && isTerminalTaskStatus(normalized)
 }
 
 // guardTDRDecisionFields refuses a write to a decision field on a page the vault

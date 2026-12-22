@@ -163,14 +163,21 @@ var _ = Describe("Flag sets running", func() {
 					Expect(content).NotTo(ContainSubstring("running:"))
 				})
 
+				It("removes a leftover running: true when flagging a "+status+" page", func() {
+					seedStatus(status, "running: true\n")
+					content := patch(`{"flag":true}`)
+					Expect(content).To(ContainSubstring("flag_set_by: operator"))
+					Expect(content).NotTo(ContainSubstring("running:"))
+				})
+
 				It("drops running: true sent with a flag on a "+status+" page", func() {
 					seedStatus(status, "")
 					Expect(patch(`{"flag":true,"running":true}`)).
 						NotTo(ContainSubstring("running:"))
 				})
 
-				It("writes no running when the same write sets "+status, func() {
-					seed("")
+				It("removes running when the same write sets "+status, func() {
+					seed("running: true\n")
 					// A task reaches completed only through the Success Criteria gate.
 					body := `{"flag":true,"status":"` + status + `"}`
 					if kind.name == "task" {

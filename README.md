@@ -48,7 +48,7 @@ Task projections also carry the sweep gate's three fields: `progress_hash` — t
 - `PATCH {"flag": false}` removes `flag_set_by` and `flag_set_at` and leaves `running` untouched. `{"flag": false, "running": false}` unflags and stops in one write.
 - `DELETE …/fields/flag` removes the flag and its provenance and leaves `running` untouched.
 - `POST /api/v1/tasks` (create or terminal reopen) with a set `flag` and `flag_set_by` `operator` or `legacy` also writes `running: true`; any other or missing `flag_set_by` leaves `running` as sent.
-- A page whose resulting status is `completed` or `aborted` gets only the flag and provenance, never `running: true`. `hold` does get `running: true`.
+- A page whose resulting status is `completed` or `aborted` gets only the flag and provenance; a `running` key still on it is removed. `hold` does get `running: true`.
 
 Every task write accepts `?vault=<name>`, which names the vault the id must be resolved in. It is what lets a multi-vault instance write a task held by an attached vault: the id is resolved inside that ONE vault, so a write can never land in another vault that happens to hold the same identifier, and an id the named vault does not hold answers `404` rather than falling back to the primary. An omitted `vault` means the primary vault — the only vault a single-vault deployment serves.
 
