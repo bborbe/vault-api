@@ -45,12 +45,16 @@ var _ = Describe("classifyExportEntry", func() {
 var _ = Describe("taskPageSet", func() {
 	It("orders names like os.ReadDir lists the files, .md suffix included", func() {
 		set := newTaskPageSet(time.Now())
-		set.add("a", []byte("a"))
-		set.add("a!", []byte("a!"))
-		set.add("a b", []byte("a b"))
+		set.addParsed(parsedExportPage{name: "a"})
+		set.addParsed(parsedExportPage{name: "a!"})
+		set.addParsed(parsedExportPage{name: "a b"})
 		set.finish()
 		// os.ReadDir sorts full file names: "a b.md" (space) < "a!.md" (!) <
 		// "a.md" (.). Sorting the bare names instead would put "a" first.
-		Expect(set.names).To(Equal([]string{"a b", "a!", "a"}))
+		names := make([]string, 0, len(set.pages))
+		for _, page := range set.pages {
+			names = append(names, page.name)
+		}
+		Expect(names).To(Equal([]string{"a b", "a!", "a"}))
 	})
 })

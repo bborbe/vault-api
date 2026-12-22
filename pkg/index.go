@@ -861,7 +861,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	// through this stream — so without the delta the board keeps serving the
 	// pre-rebuild card and a task write can go unannounced entirely.
 	if hadPublishedSet {
-		events := rebuildDeltaEvents(
+		events, resync := rebuildDeltaEvents(
 			previousTasks,
 			result.tasks,
 			previousGoals,
@@ -873,7 +873,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 		// mtime, which is the row's UpdatedAt, so the delta would announce the whole
 		// vault. One resync is the same information at a bounded cost, and it keeps
 		// the stream from flushing every consumer's replay buffer.
-		if len(events) > maxRebuildDeltaEvents {
+		if resync {
 			i.PublishResync()
 		} else {
 			for _, ev := range events {
@@ -1001,7 +1001,7 @@ func (i *Index) buildTasks(
 	taskPages *taskPageSet,
 ) ([]TaskItem, map[string]string, int, map[string]int, taskSets, error) {
 	if taskPages != nil {
-		return i.buildTasksFromExport(ctx, root, taskPages)
+		return i.buildTasksFromExport(taskPages)
 	}
 	dir := filepath.Join(root, i.cfg.TasksDir)
 	files, err := listMarkdownFiles(dir)
@@ -1075,105 +1075,81 @@ func (i *Index) buildTasks(
 	return tasks, invalid, warnings, byID, sets, nil
 }
 
-// exportedTaskOutcome is one exported task page's parse outcome. degraded marks
+// exportedTaskState is one exported task page's parse outcome: degraded marks
 // a page served in the degraded shape after its frontmatter failed to parse;
-// ok false is an excluded page that counts toward warnings.
-type exportedTaskOutcome struct {
-	name     string
-	item     TaskItem
-	reason   string
-	ok       bool
-	degraded bool
-}
+// excluded is a page that counts toward warnings.
+type exportedTaskState uint8
 
-// buildTasksFromExport builds the task index from the pages captured in memory
-// during the export: one parallel parse per page, no disk read per page. The
+const (
+	exportedTaskExcluded exportedTaskState = iota
+	exportedTaskOK
+	exportedTaskDegraded
+)
+
+// buildTasksFromExport builds the task index from the pages parsed while the
+// export streamed past: no disk read per page and no whole-vault body map. The
 // outcome matches the page-index path: a page whose frontmatter does not parse
 // is served degraded when its status line is readable, an unknown status is
 // excluded with its reason, and degraded rows precede the parsed ones.
+//
+// The parsed rows are copied once into the final slice, not into an intermediate
+// outcome slice that copies every TaskItem a second time: TaskItem is a large
+// struct and a rebuild holds the old index beside the new one, so the duplicate
+// copy is a real share of peak rebuild memory.
 func (i *Index) buildTasksFromExport(
-	ctx context.Context,
-	root string,
 	taskPages *taskPageSet,
 ) ([]TaskItem, map[string]string, int, map[string]int, taskSets, error) {
-	names := taskPages.names
-	outcomes := make([]exportedTaskOutcome, len(names))
-	if err := i.parseExportedTasks(ctx, root, taskPages, outcomes); err != nil {
-		return nil, nil, 0, nil, taskSets{}, err
-	}
-
-	tasks := make([]TaskItem, 0, len(names))
+	pages := taskPages.pages
 	invalid := make(map[string]string)
-	byID := make(map[string]int, len(names))
+	byID := make(map[string]int, len(pages))
 	sets := newTaskSets()
 	warnings := 0
-	for _, outcome := range outcomes {
-		if !outcome.degraded {
-			continue
+	degraded := 0
+	for _, page := range pages {
+		if page.state == exportedTaskDegraded {
+			degraded++
 		}
-		idx := len(tasks)
-		tasks = append(tasks, outcome.item)
-		registerTask(byID, sets, outcome.item, idx)
 	}
-	for _, outcome := range outcomes {
-		if outcome.degraded {
+	if degraded == 0 {
+		tasks := make([]TaskItem, 0, len(pages))
+		for _, page := range pages {
+			if page.state != exportedTaskOK {
+				warnings++
+				invalid[slugify(page.name)] = page.reason
+				invalid[page.name] = page.reason
+				continue
+			}
+			taskIdx := len(tasks)
+			tasks = append(tasks, page.item)
+			registerTask(byID, sets, page.item, taskIdx)
+		}
+		return tasks, invalid, warnings, byID, sets, nil
+	}
+
+	tasks := make([]TaskItem, 0, len(pages))
+	for _, page := range pages {
+		if page.state != exportedTaskDegraded {
 			continue
 		}
-		if !outcome.ok {
+		taskIdx := len(tasks)
+		tasks = append(tasks, page.item)
+		registerTask(byID, sets, page.item, taskIdx)
+	}
+	for _, page := range pages {
+		if page.state == exportedTaskDegraded {
+			continue
+		}
+		if page.state != exportedTaskOK {
 			warnings++
-			invalid[slugify(outcome.name)] = outcome.reason
-			invalid[outcome.name] = outcome.reason
+			invalid[slugify(page.name)] = page.reason
+			invalid[page.name] = page.reason
 			continue
 		}
-		idx := len(tasks)
-		tasks = append(tasks, outcome.item)
-		registerTask(byID, sets, outcome.item, idx)
+		taskIdx := len(tasks)
+		tasks = append(tasks, page.item)
+		registerTask(byID, sets, page.item, taskIdx)
 	}
 	return tasks, invalid, warnings, byID, sets, nil
-}
-
-// parseExportedTasks parses every captured task page with a bounded worker pool
-// sized to GOMAXPROCS. Each worker writes only its own index of outcomes, so no
-// lock is needed; the first error cancels the remaining workers.
-func (i *Index) parseExportedTasks(
-	ctx context.Context,
-	root string,
-	taskPages *taskPageSet,
-	outcomes []exportedTaskOutcome,
-) error {
-	if len(taskPages.names) == 0 {
-		return nil
-	}
-	jobs := make(chan int, len(taskPages.names))
-	for idx := range taskPages.names {
-		jobs <- idx
-	}
-	close(jobs)
-	workers := parseWorkers(len(taskPages.names))
-	funcs := make([]run.Func, 0, workers)
-	for w := 0; w < workers; w++ {
-		funcs = append(funcs, func(ctx context.Context) error {
-			for {
-				select {
-				case <-ctx.Done():
-					return errors.Wrap(ctx, ctx.Err(), "parse exported task pages cancelled")
-				case idx, ok := <-jobs:
-					if !ok {
-						return nil
-					}
-					name := taskPages.names[idx]
-					outcomes[idx] = i.parseExportedTaskPage(
-						ctx,
-						root,
-						name,
-						taskPages.bodies[name],
-						taskPages.modified,
-					)
-				}
-			}
-		})
-	}
-	return run.CancelOnFirstErrorWait(ctx, funcs...)
 }
 
 // parseExportedTaskPage parses one in-memory task page into its projection. A
@@ -1185,7 +1161,7 @@ func (i *Index) parseExportedTaskPage(
 	root, name string,
 	content []byte,
 	modified time.Time,
-) exportedTaskOutcome {
+) (TaskItem, string, exportedTaskState) {
 	page, questions, err := parseExportedTaskPageContent(
 		ctx,
 		root,
@@ -1203,15 +1179,15 @@ func (i *Index) parseExportedTaskPage(
 			err,
 		)
 		if item, ok := i.degradedTaskItemFromContent(name, root, content, &modified); ok {
-			return exportedTaskOutcome{name: name, item: item, ok: true, degraded: true}
+			return item, "", exportedTaskDegraded
 		}
-		return exportedTaskOutcome{name: name, reason: "unparseable frontmatter"}
+		return TaskItem{}, "unparseable frontmatter", exportedTaskExcluded
 	}
 	item, reason, ok := i.taskItem(page, string(content), questions, root)
 	if !ok {
-		return exportedTaskOutcome{name: name, reason: reason}
+		return TaskItem{}, reason, exportedTaskExcluded
 	}
-	return exportedTaskOutcome{name: name, item: item, ok: true}
+	return item, "", exportedTaskOK
 }
 
 // parsedTask is one task page's parse outcome, held by listing position so the

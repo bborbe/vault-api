@@ -8,6 +8,7 @@ import (
 	"context"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/bborbe/errors"
@@ -15,34 +16,55 @@ import (
 	"github.com/bborbe/vault-cli/pkg/storage"
 )
 
-// taskPageSet holds a commit's top-level task pages as read from the export
-// stream instead of being written to disk. names are bare page names (no ".md"
-// suffix) in the order os.ReadDir lists the directory; bodies maps a bare name
-// to the file's bytes; modified is the export's extraction time, which stands in
-// for the file modification time the disk export would have stamped.
+// parsedExportPage is one exported task page's parse result, produced while the
+// export streams past and held until the build assembles the task rows.
+type parsedExportPage struct {
+	name   string
+	item   TaskItem
+	reason string
+	state  exportedTaskState
+}
+
+// captureParseFunc parses one captured task page's bytes into its projection.
+// exportCommit calls it on each top-level task page as the tar stream delivers
+// it, so the build never holds the vault's whole task text in memory at once.
+type captureParseFunc func(
+	ctx context.Context,
+	root, name string,
+	content []byte,
+	modified time.Time,
+) (TaskItem, string, exportedTaskState)
+
+// taskPageSet holds the parsed results of a commit's top-level task pages, read
+// from the export stream instead of being written to disk. pages are ordered the
+// way os.ReadDir lists the directory (byte-wise on the full file name, the ".md"
+// suffix included) once finish returns; modified is the export's extraction time,
+// which stands in for the file modification time the disk export would have
+// stamped.
 type taskPageSet struct {
-	names    []string
-	bodies   map[string][]byte
+	mu       sync.Mutex
+	pages    []parsedExportPage
 	modified time.Time
 }
 
 // newTaskPageSet returns an empty set carrying the export's extraction time.
 func newTaskPageSet(modified time.Time) *taskPageSet {
-	return &taskPageSet{bodies: make(map[string][]byte), modified: modified}
+	return &taskPageSet{modified: modified}
 }
 
-// add records one captured page file. It is called from the tar reader's single
-// goroutine only, so no lock is needed.
-func (s *taskPageSet) add(name string, body []byte) {
-	s.names = append(s.names, name)
-	s.bodies[name] = body
+// addParsed records one parsed page. Parse workers call it concurrently, so it
+// takes the set's lock.
+func (s *taskPageSet) addParsed(page parsedExportPage) {
+	s.mu.Lock()
+	s.pages = append(s.pages, page)
+	s.mu.Unlock()
 }
 
-// finish orders the captured names the way os.ReadDir lists the directory:
-// byte-wise on the full file name, the ".md" suffix included.
+// finish orders the pages the way os.ReadDir lists the directory: byte-wise on
+// the full file name, the ".md" suffix included.
 func (s *taskPageSet) finish() {
-	sort.Slice(s.names, func(i, j int) bool {
-		return s.names[i]+".md" < s.names[j]+".md"
+	sort.Slice(s.pages, func(i, j int) bool {
+		return s.pages[i].name+".md" < s.pages[j].name+".md"
 	})
 }
 
