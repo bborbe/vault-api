@@ -1146,7 +1146,7 @@ var _ = Describe("Index", func() {
 				"topics:\n  - '[[Some Topic]]'\n  - '[[Other Topic]]'\n"+
 				"reapproved_at: \"2026-12-18T08:00:00+01:00\"\n"+
 				"manager_at_approval: some-goal--goal\n"+
-				"repo: ~/code/some-repo\n---\n\nBody\n",
+				"repo: $HOME/code/some-repo\n---\n\nBody\n",
 		)
 		writeFile(
 			tasksDir,
@@ -1160,7 +1160,7 @@ var _ = Describe("Index", func() {
 		Expect(task.Topics).To(Equal([]string{"[[Some Topic]]", "[[Other Topic]]"}))
 		Expect(task.ReapprovedAt).To(Equal("2026-12-18T08:00:00+01:00"))
 		Expect(task.ManagerAtApproval).To(Equal("some-goal--goal"))
-		Expect(task.Repo).To(Equal("~/code/some-repo"))
+		Expect(task.Repo).To(Equal("$HOME/code/some-repo"))
 
 		plain, found, _ := index.GetTask("plain-task")
 		Expect(found).To(BeTrue())
