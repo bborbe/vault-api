@@ -53,7 +53,7 @@ type exportFailure struct {
 
 // buildRoot is what a build reads: the root directory, the cleanup that removes
 // it (nil when the build reads the live working tree), and — for an export —
-// the task pages already read into memory from the export stream.
+// the task pages already parsed from the export stream.
 type buildRoot struct {
 	path      string
 	cleanup   func()
@@ -142,7 +142,7 @@ func ExportFailureLine(vault string) string {
 }
 
 // exportCommit writes the named paths of the given commit into a new temporary
-// directory and returns it, plus the pages of captureDir read into memory. The
+// directory and returns it, plus the pages of captureDir parsed as they streamed. The
 // export goes through the tar format rather than `git archive | tar -x` so the
 // service needs no tar binary: git is already in the image, and one process is
 // easier to bound and to fail.
@@ -491,7 +491,7 @@ func readTarPayload(reader *tar.Reader, size int64) ([]byte, error) {
 }
 
 // classifyExportEntry reports whether an export entry (its cleaned, leading-slash
-// path) is a top-level markdown page file of captureDir (captured into memory),
+// path) is a top-level markdown page file of captureDir (parsed as it streams),
 // or a nested file under captureDir (skipped). Both are false when captureDir is
 // empty or the entry belongs to another directory.
 func classifyExportEntry(rel, captureDir string) (name string, isCapture, isNested bool) {
