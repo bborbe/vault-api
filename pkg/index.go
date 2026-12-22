@@ -247,6 +247,18 @@ type Index struct {
 	// SetChangeSink is called, which keeps every test and every attached index
 	// that does not serve a stream free of it.
 	sink stream.Sink
+	// writeHealth reports whether the git-rest write/claim path is currently
+	// stalled. It is nil on an instance with no git-rest write path (local mode,
+	// tests), in which case Readiness ignores it.
+	writeHealth *gitrest.Health
+}
+
+// SetWriteHealth installs the git-rest write-path health signal Readiness
+// reports. It is called once at startup, before the readiness probe is served.
+func (i *Index) SetWriteHealth(health *gitrest.Health) {
+	i.mu.Lock()
+	i.writeHealth = health
+	i.mu.Unlock()
 }
 
 // SetConfiguredVaults records the vault list GET /api/v1/vaults serves. It is
@@ -3101,6 +3113,7 @@ func (i *Index) Readiness() Readiness {
 		readiness.Ready = readiness.Ready && i.fresh(treeAge)
 	}
 	readiness.UnavailableVaults = i.unavailableAttached()
+	writeHealth := i.writeHealth
 	i.mu.RUnlock()
 
 	// Resolved after the lock is released on purpose: this shells out to git, and
@@ -3111,6 +3124,16 @@ func (i *Index) Readiness() Readiness {
 	readiness.IndexLagging = readiness.RepoHead != "" &&
 		readiness.Head != "" &&
 		readiness.RepoHead != readiness.Head
+	// A stalled git-rest write path is its own not-ready condition: the tree is
+	// fresh and the index verified while every claim and write blocks, so without
+	// this check the readiness probe stays green through the stall.
+	if writeHealth != nil {
+		if stalled, reason := writeHealth.Stalled(); stalled {
+			readiness.Ready = false
+			readiness.WriteStall = true
+			readiness.WriteStallReason = reason
+		}
+	}
 	return readiness
 }
 

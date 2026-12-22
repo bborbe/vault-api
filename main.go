@@ -223,6 +223,10 @@ type application struct {
 	// It exists so a test or a probe can name a broken vault without touching the
 	// live config, which vault-cli, vault-ui and both wrappers also read.
 	VaultCLIConfig string `required:"false" arg:"vault-cli-config"        env:"VAULT_CLI_CONFIG"        usage:"path to vault-cli's config.yaml for -multi-vault; empty = vault-cli's default (~/.config/vault-cli/config.yaml)"`
+	// writeHealth is the git-rest round-trip tracker the clients feed and
+	// /readiness reports. It is built at boot so both clients and the index share
+	// one signal; nil until then.
+	writeHealth *gitrest.Health
 }
 
 // attachedVault is one secondary vault served in multi-vault mode: its own index
@@ -881,6 +885,21 @@ func (a *application) gitRestSecret() string {
 	return a.GatewaySecret
 }
 
+// gitRestTimeout bounds one git-rest round-trip. It sits below the executor's
+// 30-second claim timeout on purpose: a claim handled here can make two
+// git-rest calls (a claim-ref listing, then a claim-ref push), so a 10-second
+// per-call cap keeps the whole handler inside the executor's budget and turns a
+// saturated git-rest into a clean error instead of a hanging request. The
+// timeout also feeds the write-stall signal: a call that hits it is recorded as
+// a timeout and turns /readiness not-ready.
+const gitRestTimeout = 10 * time.Second
+
+// gitRestHTTPClient is the HTTP client every git-rest call uses. It is a
+// dedicated client because http.DefaultClient carries no timeout.
+func gitRestHTTPClient() *http.Client {
+	return &http.Client{Timeout: gitRestTimeout}
+}
+
 // fileWriter returns the writer every file write lands through: the vault's
 // working tree itself in local-write mode, git-rest otherwise.
 func (a *application) fileWriter() vaultapi.FileWriter {
@@ -898,7 +917,41 @@ func (a *application) fileWriter() vaultapi.FileWriter {
 		}
 		return vaultapi.NewLocalFileWriter(a.VaultPath)
 	}
-	return gitrest.NewClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient)
+	return gitrest.NewClient(
+		a.GitRestURL,
+		a.gitRestSecret(),
+		gitRestHTTPClient(),
+		a.gitRestOptions()...,
+	)
+}
+
+// gitRestOptions returns the client options every git-rest client carries: the
+// shared write-stall tracker when one is installed.
+func (a *application) gitRestOptions() []gitrest.Option {
+	if a.writeHealth == nil {
+		return nil
+	}
+	return []gitrest.Option{gitrest.WithHealth(a.writeHealth)}
+}
+
+// refClient returns the claim-ref client, sharing the write-stall tracker with
+// the file writer.
+func (a *application) refClient() gitrest.RefClient {
+	return gitrest.NewRefClient(
+		a.GitRestURL,
+		a.gitRestSecret(),
+		gitRestHTTPClient(),
+		a.gitRestOptions()...,
+	)
+}
+
+// installWriteHealth builds the shared git-rest round-trip tracker and installs
+// it on the index, so both clients and /readiness report one signal: a claim or
+// write that hangs or times out on a saturated git-rest turns the readiness
+// probe not-ready while the tree and index still look fresh.
+func (a *application) installWriteHealth(index *vaultapi.Index) {
+	a.writeHealth = gitrest.NewHealth()
+	index.SetWriteHealth(a.writeHealth)
 }
 
 // inboundSecret is the secret the inbound gate requires. It is GATEWAY_SECRET
@@ -1001,20 +1054,19 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	feed := vaultapi.NewFeedWithBaseline(factory, publisher.IsPermanent, initialBaseline)
 	defer feed.Close()
 
+	// One write-stall tracker shared by both git-rest clients and /readiness.
+	a.installWriteHealth(index)
+
 	// Wrapped so every file this service lands is applied to the index in the same
 	// call. The alternative — an upsert added to each write handler — is what left
 	// every path but create and reopen serving stale rows for up to one rebuild
 	// interval, because a forgotten call site looks exactly like a path that never
 	// needed one.
-	writer := vaultapi.NewIndexingWriter(
-		a.fileWriter(),
-		index,
-		libtime.NewCurrentDateTime(),
-	)
+	writer := vaultapi.NewIndexingWriter(a.fileWriter(), index, libtime.NewCurrentDateTime())
 	// The ref client talks to the same git-rest instance on a different route.
 	// It is separate from the writer because a claim write has a third outcome —
 	// it lost the compare-and-swap — that a file write cannot report.
-	refs := gitrest.NewRefClient(a.GitRestURL, a.gitRestSecret(), http.DefaultClient)
+	refs := a.refClient()
 
 	// The per-vault writers live on the index, beside the attached vaults they
 	// belong to: it is the same registry that resolves an attached id, so a write
