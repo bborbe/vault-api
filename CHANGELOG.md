@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **`/readiness` reports a git-rest write stall, and every git-rest round-trip is bounded below the executor's 30 s claim timeout.** `pkg/gitrest/health.go` adds `Health`, which records each git-rest round-trip's duration and outcome; a call still in flight at 8 s, one that ends at or above 8 s, or one that ends with a timeout marks the write path stalled for 60 s (`DefaultWriteStallThreshold` / `DefaultWriteStallWindow`). Both clients (`gitrest.NewClient`, `gitrest.NewRefClient`, via `gitrest.WithHealth`) feed it, and `Index.SetWriteHealth` makes `Index.Readiness()` fail `Ready` and set `write_stall` / `write_stall_reason` while it holds — the index and tree freshness checks cannot see a saturated git-rest, so the probe stayed green through the stall. Both clients are now built on a 10 s `http.Client` (`gitRestTimeout`) instead of `http.DefaultClient`, which carries no timeout: a claim handled here makes up to two git-rest calls, so 10 s per call keeps the handler inside the executor's 30 s budget and turns a stalled call into a recorded timeout. Change set: `pkg/gitrest/health.go`, `pkg/gitrest/health_test.go`, `pkg/gitrest/client.go`, `pkg/gitrest/refs.go`, `pkg/writehealth.go`, `pkg/index.go`, `pkg/model.go`, `pkg/writehealth_test.go`, `pkg/handler/readiness_write_stall_test.go`, `main.go`, `CHANGELOG.md`. Task: 7b5b9218-1577-456f-937c-c4314a4aac9b
+
 ## v0.94.0
 
 - feat: **setting an operator flag also sets `running: true` in the same page write, for tasks, goals and topics.** A `PATCH` with a set `flag`, and a task create or reopen carrying `flag_set_by: operator` or `legacy`, write both keys at once; the flag wins over a `running: false` in the same request. A page whose resulting status is `completed` or `aborted` gets no `running: true`. A `PATCH` that unsets `flag` now removes `flag_set_by` / `flag_set_at` instead of re-stamping them and leaves `running` alone unless the request sets it.
