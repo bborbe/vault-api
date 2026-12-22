@@ -101,6 +101,7 @@ func (i *Index) buildRootFor(ctx context.Context, head string) (buildRoot, *expo
 			i.cfg.VaultPath,
 			attemptHead,
 			i.cfg.TasksDir,
+			i.parseExportedTaskPage,
 			i.cfg.TasksDir,
 			i.cfg.GoalsDir,
 			i.cfg.TopicsDir,
@@ -148,6 +149,7 @@ func ExportFailureLine(vault string) string {
 func exportCommit(
 	ctx context.Context,
 	vaultPath, head, captureDir string,
+	parse captureParseFunc,
 	dirs ...string,
 ) (string, *taskPageSet, error) {
 	// git archive refuses the whole call when one pathspec matches nothing, so the
@@ -185,10 +187,10 @@ func exportCommit(
 	// held in memory, and git's archive pass overlaps the file writes instead of
 	// running before them.
 	var taskPages *taskPageSet
-	if captureDir != "" {
+	if captureDir != "" && parse != nil {
 		taskPages = newTaskPageSet(time.Now().UTC())
 	}
-	if err := untar(ctx, stdout, dir, captureDir, taskPages); err != nil {
+	if err := untar(ctx, stdout, dir, captureDir, taskPages, parse); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		_ = removeExportTree(context.WithoutCancel(ctx), dir)
@@ -288,35 +290,95 @@ type untarJob struct {
 // The stream is read on the calling goroutine (tar.Reader is sequential) and
 // each entry's bytes are written by a bounded worker pool, so a full-vault
 // export no longer serializes ~16k open/write/close cycles. Top-level page files
-// under captureDir are kept in memory in taskPages instead of being written to
-// disk: the task directory holds the bulk of a vault's files, and materializing
-// and deleting them was the dominant cold-start cost.
-func untar(ctx context.Context, r io.Reader, dir, captureDir string, taskPages *taskPageSet) error {
+// under captureDir are parsed by a second worker pool as they arrive and their
+// parsed results kept in taskPages instead of being written to disk: the task
+// directory holds the bulk of a vault's files, materializing and deleting them
+// was the dominant cold-start cost, and holding every page's bytes in memory
+// until the whole export finished was the bulk of a rebuild's peak memory.
+func untar(
+	ctx context.Context,
+	r io.Reader,
+	dir, captureDir string,
+	taskPages *taskPageSet,
+	parse captureParseFunc,
+) error {
 	workers := untarWorkers()
 	jobs := make(chan untarJob, workers*4)
-	funcs := make([]run.Func, 0, workers+1)
+	var captureJobs chan captureJob
+	if taskPages != nil && parse != nil {
+		captureJobs = make(chan captureJob, workers*4)
+	}
+	funcs := make([]run.Func, 0, workers*2+1)
 	funcs = append(funcs, func(ctx context.Context) error {
 		defer close(jobs)
-		return readTarEntries(ctx, r, dir, captureDir, taskPages, jobs)
+		if captureJobs != nil {
+			defer close(captureJobs)
+		}
+		return readTarEntries(ctx, r, dir, captureDir, taskPages, parse, jobs, captureJobs)
 	})
 	for w := 0; w < workers; w++ {
-		funcs = append(funcs, func(ctx context.Context) error {
-			for {
-				select {
-				case <-ctx.Done():
-					return errors.Wrap(ctx, ctx.Err(), "untar cancelled")
-				case job, ok := <-jobs:
-					if !ok {
-						return nil
-					}
-					if err := writeTarEntry(job); err != nil {
-						return err
-					}
-				}
-			}
-		})
+		funcs = append(funcs, writeWorker(jobs))
+	}
+	if captureJobs != nil {
+		for w := 0; w < workers; w++ {
+			funcs = append(funcs, captureWorker(dir, taskPages, parse, captureJobs))
+		}
 	}
 	return run.CancelOnFirstErrorWait(ctx, funcs...)
+}
+
+// writeWorker returns the run.Func that writes extracted files from jobs.
+func writeWorker(jobs <-chan untarJob) run.Func {
+	return func(ctx context.Context) error {
+		for {
+			select {
+			case <-ctx.Done():
+				return errors.Wrap(ctx, ctx.Err(), "untar cancelled")
+			case job, ok := <-jobs:
+				if !ok {
+					return nil
+				}
+				if err := writeTarEntry(job); err != nil {
+					return err
+				}
+			}
+		}
+	}
+}
+
+// captureWorker returns the run.Func that parses captured task pages from
+// captureJobs and records each result in taskPages.
+func captureWorker(
+	dir string,
+	taskPages *taskPageSet,
+	parse captureParseFunc,
+	captureJobs <-chan captureJob,
+) run.Func {
+	return func(ctx context.Context) error {
+		for {
+			select {
+			case <-ctx.Done():
+				return errors.Wrap(ctx, ctx.Err(), "untar cancelled")
+			case job, ok := <-captureJobs:
+				if !ok {
+					return nil
+				}
+				item, reason, state := parse(ctx, dir, job.name, job.content, taskPages.modified)
+				taskPages.addParsed(parsedExportPage{
+					name:   job.name,
+					item:   item,
+					reason: reason,
+					state:  state,
+				})
+			}
+		}
+	}
+}
+
+// captureJob is one captured task page waiting for a parse worker.
+type captureJob struct {
+	name    string
+	content []byte
 }
 
 // readTarEntries walks the tar stream, validates every entry's target and
@@ -327,7 +389,9 @@ func readTarEntries(
 	r io.Reader,
 	dir, captureDir string,
 	taskPages *taskPageSet,
+	parse captureParseFunc,
 	jobs chan<- untarJob,
+	captureJobs chan<- captureJob,
 ) error {
 	reader := tar.NewReader(r)
 	for {
@@ -338,7 +402,17 @@ func readTarEntries(
 		if err != nil {
 			return err
 		}
-		if err := handleTarEntry(ctx, reader, header, dir, captureDir, taskPages, jobs); err != nil {
+		if err := handleTarEntry(
+			ctx,
+			reader,
+			header,
+			dir,
+			captureDir,
+			taskPages,
+			parse,
+			jobs,
+			captureJobs,
+		); err != nil {
 			return err
 		}
 	}
@@ -353,7 +427,9 @@ func handleTarEntry(
 	header *tar.Header,
 	dir, captureDir string,
 	taskPages *taskPageSet,
+	parse captureParseFunc,
 	jobs chan<- untarJob,
+	captureJobs chan<- captureJob,
 ) error {
 	rel := filepath.Clean("/" + header.Name)
 	target := filepath.Join(dir, rel)
@@ -368,7 +444,7 @@ func handleTarEntry(
 	}
 	if name, isCapture, isNested := classifyExportEntry(rel, captureDir); isCapture ||
 		isNested {
-		if !isCapture || taskPages == nil {
+		if !isCapture || taskPages == nil || parse == nil {
 			// Nested files under the captured directory are never listed by
 			// the task build, so they are neither written nor retained.
 			return nil
@@ -377,7 +453,11 @@ func handleTarEntry(
 		if err != nil {
 			return err
 		}
-		taskPages.add(name, data)
+		select {
+		case <-ctx.Done():
+			return errors.Wrap(ctx, ctx.Err(), "untar cancelled")
+		case captureJobs <- captureJob{name: name, content: data}:
+		}
 		return nil
 	}
 	// The payload is read into a buffer before a worker opens the file, so a

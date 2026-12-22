@@ -16,7 +16,13 @@ import (
 // vault would otherwise announce every row at once.
 const maxRebuildDeltaEvents = 100
 
-// rebuildDeltaEvents returns the row-change events a full rebuild must publish.
+// rebuildDeltaEvents returns the row-change events a full rebuild must publish,
+// or resync=true when the change exceeds maxRebuildDeltaEvents and the caller
+// should announce one resync instead. The cap is enforced while diffing rather
+// than after materializing every event: a bulk change (a checkout or merge that
+// moves every page's mtime, which is a row's UpdatedAt) would otherwise allocate
+// one event per row — each carrying a copy of a large TaskItem — only to throw
+// them away for the resync. Peak rebuild memory is the reason.
 //
 // The incremental paths already announce their own writes — UpsertGoal,
 // UpsertTopic, UpsertTask and their removals each call publishChange — but a
@@ -39,76 +45,94 @@ func rebuildDeltaEvents(
 	oldTasks, newTasks []TaskItem,
 	oldGoals, newGoals []GoalItem,
 	oldTopics, newTopics []TopicItem,
-) []stream.Event {
-	events := make(
-		[]stream.Event,
-		0,
-		len(oldTasks)+len(oldGoals)+len(oldTopics),
-	)
-	events = append(events, taskDeltaEvents(oldTasks, newTasks)...)
-	events = append(events, goalDeltaEvents(oldGoals, newGoals)...)
-	events = append(events, topicDeltaEvents(oldTopics, newTopics)...)
-	return events
+) (events []stream.Event, resync bool) {
+	tasks, bulk := taskDeltaEvents(oldTasks, newTasks, maxRebuildDeltaEvents)
+	if bulk {
+		return nil, true
+	}
+	events = append(events, tasks...)
+	goals, bulk := goalDeltaEvents(oldGoals, newGoals, maxRebuildDeltaEvents-len(events))
+	if bulk {
+		return nil, true
+	}
+	events = append(events, goals...)
+	topics, bulk := topicDeltaEvents(oldTopics, newTopics, maxRebuildDeltaEvents-len(events))
+	if bulk {
+		return nil, true
+	}
+	events = append(events, topics...)
+	return events, false
 }
 
 // taskDeltaEvents returns the task rows a rebuild changed. Deletes come before
 // upserts: a task whose identifier moved is a delete of the old row plus a create
 // of the new one, and a consumer keyed by identifier drops the row when it applies
 // the delete, so an upsert applied first would be erased by the delete after it.
-func taskDeltaEvents(oldTasks, newTasks []TaskItem) []stream.Event {
+func taskDeltaEvents(oldTasks, newTasks []TaskItem, limit int) ([]stream.Event, bool) {
 	return rowDeltaEvents(
 		oldTasks,
 		newTasks,
 		"task",
+		limit,
 		func(task TaskItem) string { return task.ID },
 		func(task TaskItem) string { return task.Path },
 	)
 }
 
 // goalDeltaEvents returns the goal rows a rebuild changed.
-func goalDeltaEvents(oldGoals, newGoals []GoalItem) []stream.Event {
+func goalDeltaEvents(oldGoals, newGoals []GoalItem, limit int) ([]stream.Event, bool) {
 	return rowDeltaEvents(
 		oldGoals,
 		newGoals,
 		"goal",
+		limit,
 		func(goal GoalItem) string { return goal.ID },
 		func(goal GoalItem) string { return goal.Path },
 	)
 }
 
 // topicDeltaEvents returns the topic rows a rebuild changed.
-func topicDeltaEvents(oldTopics, newTopics []TopicItem) []stream.Event {
+func topicDeltaEvents(oldTopics, newTopics []TopicItem, limit int) ([]stream.Event, bool) {
 	return rowDeltaEvents(
 		oldTopics,
 		newTopics,
 		"topic",
+		limit,
 		func(topic TopicItem) string { return topic.ID },
 		func(topic TopicItem) string { return topic.Path },
 	)
 }
 
-// rowDeltaEvents diffs one row type's previous and current set. Deletes come
-// before upserts: a row whose identifier moved is a delete of the old row plus a
-// create of the new one, and a consumer keyed by identifier drops the row when it
+// rowDeltaEvents diffs one row type's previous and current set, stopping and
+// reporting bulk=true as soon as the changes exceed limit. Deletes come before
+// upserts: a row whose identifier moved is a delete of the old row plus a create
+// of the new one, and a consumer keyed by identifier drops the row when it
 // applies the delete, so an upsert applied first would be erased by the delete
 // after it.
 func rowDeltaEvents[T any](
 	oldRows, newRows []T,
 	kind string,
+	limit int,
 	idOf func(T) string,
 	pathOf func(T) string,
-) []stream.Event {
-	events := make([]stream.Event, 0, len(oldRows))
-	previousByID := make(map[string]T, len(oldRows))
-	for _, row := range oldRows {
-		previousByID[idOf(row)] = row
+) ([]stream.Event, bool) {
+	// The previous set is indexed by position rather than copied by value: a
+	// TaskItem is a large struct, and a map[string]T would hold a second full
+	// copy of the old rows for the whole diff, inflating a rebuild's peak memory.
+	events := make([]stream.Event, 0, min(len(oldRows), limit+1))
+	previousByID := make(map[string]int, len(oldRows))
+	for idx, row := range oldRows {
+		previousByID[idOf(row)] = idx
 	}
-	upserts := make([]stream.Event, 0, len(newRows))
+	upserts := make([]stream.Event, 0, min(len(newRows), limit+1))
 	for _, row := range newRows {
-		previous, ok := previousByID[idOf(row)]
+		previousIdx, ok := previousByID[idOf(row)]
 		delete(previousByID, idOf(row))
-		if ok && reflect.DeepEqual(previous, row) {
+		if ok && reflect.DeepEqual(oldRows[previousIdx], row) {
 			continue
+		}
+		if len(events)+len(upserts) >= limit {
+			return nil, true
 		}
 		upserts = append(
 			upserts,
@@ -116,7 +140,11 @@ func rowDeltaEvents[T any](
 		)
 	}
 	for _, row := range oldRows {
-		if removed, ok := previousByID[idOf(row)]; ok {
+		if removedIdx, ok := previousByID[idOf(row)]; ok {
+			if len(events)+len(upserts) >= limit {
+				return nil, true
+			}
+			removed := oldRows[removedIdx]
 			events = append(
 				events,
 				stream.Event{
@@ -128,5 +156,5 @@ func rowDeltaEvents[T any](
 			)
 		}
 	}
-	return append(events, upserts...)
+	return append(events, upserts...), false
 }
