@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.93.8
 
 - perf: **concurrent misses of the same task-list cache part share one encode, and a waiter never receives rows older than the generation it asked for.** After v0.93.7, a page change invalidated a vault's part and every request arriving before the first encode finished encoded the same rows again (7 concurrent requests were in `writeCachedTaskList` → `marshalTaskPart` at once in the 2026-12-22 16:03 goroutine dump). `listCache.getOrBuild` now publishes a `listFlight` per part key under `flightsMu`: a caller that misses on the same part key and generation joins the running flight instead of building; the encode runs on its own goroutine so a cancelled request cannot fail the requests sharing its flight; the flight records the generation its rows were read at and a waiter whose requested generation is newer, or whose flight failed or returned older rows, builds for itself; `put` refuses to replace a newer generation with an older one. A panic in the detached encode goroutine is recovered as a failed flight (logged, `flight.done` closed, flight removed) so it cannot crash the process or strand waiters; the waiters build for themselves in their handler goroutines, where net/http recovers. Change set: `pkg/index.go`, `pkg/handler/list_cache.go`, `pkg/handler/handler.go`, `pkg/handler/list_cache_internal_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
 
