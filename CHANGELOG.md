@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.93.7
 
 - perf: **a changed tick walks the page directories once instead of twice, and an attached skip advances the cursor to the head it verified.** In the 2026-12-22 00:01:40 CET 30 s profile of v0.93.6 (pid 20932, 4.03 s CPU = 13.43% of one core, 2.69 s samples) `PageFingerprintContext` was 1.70 s (63.20% of samples): `IdleContext` 0.58 s (21.56%) from `idleOrDeadline`, `RefreshChanged` 0.54 s (23.05%) from `rebuildOrVerify` 0.56 s and `attachedTick` 0.06 s, `skipIdleTick` 0.53 s (20.07%), `preScanFingerprint` 0.05 s; in the 00:03:02 profile `attachedTick` was 2.15 s (61.08%) with `PageFingerprintContext` 1.98 s (56.25%). `Index.IdleContextFingerprint` returns the fingerprint the idle check walked, `idleOrDeadline` hands it to `rebuildOrVerify`, and `Index.RefreshChangedWithFingerprint` reuses it (the `RefreshChanged` path walks only when no caller fingerprint is supplied) — the primary refresh tick walked the 17k-page directories in `IdleContext` and again in `RefreshChanged` moments later; the attached tick's backstop `RefreshChanged` now reuses its pre-scan fingerprint the same way. `skipIdleTick` sets `cursor.lastHead = head` when a HEAD move's fingerprint proves the tree idle, so a git-ai-sync commit that moved HEAD without changing the tree no longer makes every later 10 s scan tick walk the directories again until the 60 s worktree diff is due. Intervals and freshness are unchanged (1 s poll, 10 s scan, 12 s committed / 70 s uncommitted). Change set: `pkg/index.go`, `pkg/changedset.go`, `pkg/fingerprint_reuse_internal_test.go`, `main.go`, `main_internal_test.go`, `CHANGELOG.md`. Task: f72b4082-8992-4c53-8f50-2a8fe14991b7
 
