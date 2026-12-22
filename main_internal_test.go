@@ -902,6 +902,74 @@ var _ = Describe("skipIdleTick", func() {
 		Expect(items[0].Status).To(Equal("completed"))
 		Expect(app.skipIdleTick(extra, head, &cursor)).To(BeTrue())
 	})
+
+	It("retries the tree diff next tick when the deadline cuts it off", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		for _, dir := range []string{"T", "G", "P"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+		}
+		git := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			Expect(err).NotTo(HaveOccurred(), string(out))
+		}
+		git("init", "-q")
+		write := func(status string) {
+			Expect(os.WriteFile(
+				filepath.Join(root, "T", "A.md"),
+				[]byte("---\ntitle: A\nstatus: "+status+"\nphase: execution\n---\n"),
+				0o600,
+			)).To(Succeed())
+		}
+		write("next")
+		git("add", "-A")
+		git("commit", "-q", "-m", "base")
+		cfg := vaultapi.Config{
+			VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+		store := storage.NewPageStorage(storageConfig)
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		_, _, err := index.RefreshChangedNoFingerprint(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		base := vaultapi.ResolveHead(root)
+		state, err := vaultapi.ScanPageState(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+		write("completed")
+		git("add", "-A")
+		git("commit", "-q", "-m", "edit")
+		head := vaultapi.ResolveHead(root)
+		Expect(head).NotTo(Equal(base))
+
+		previous := refreshTickDeadline
+		refreshTickDeadline = time.Nanosecond
+		DeferCleanup(func() { refreshTickDeadline = previous })
+
+		app := &application{}
+		extra := attachedVault{index: index, store: store, cfg: cfg}
+		unavail := false
+		cursor := attachedScanCursor{
+			lastFull:         time.Now(),
+			lastWalk:         time.Now(),
+			lastWorktreeDiff: time.Now(),
+			lastHead:         base,
+		}
+		savedWalk := cursor.lastWalk
+		next := app.attachedTick(ctx, extra, state, &unavail, &cursor)
+		// The tree diff was cut off at the deadline: the tick keeps its state and
+		// cursor.lastHead so the next tick retries the same diff, instead of
+		// advancing the head or falling back to a full walk.
+		Expect(next).To(Equal(state))
+		Expect(cursor.lastHead).To(Equal(base))
+		Expect(cursor.lastWalk).To(BeTemporally("==", savedWalk))
+	})
 })
 
 var _ = Describe("attachedWarmAndRefresh", func() {

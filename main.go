@@ -684,7 +684,11 @@ func scanTreeDiff(
 		state,
 	)
 	if err != nil {
-		if tickDeadlineExceeded(err) {
+		// The git subprocess is killed by CommandContext when the deadline fires, so
+		// its error is an exec.ExitError rather than the context error: check
+		// tickCtx.Err() too so a deadline-killed tree diff is retried next tick
+		// instead of falling back to a full walk under the load that caused it.
+		if tickDeadlineExceeded(err) || tickCtx.Err() != nil {
 			// A tree diff cut off at the deadline is transient: keep the state and
 			// cursor.lastHead so the next tick retries the same diff instead of
 			// escalating to a full walk under the load that caused the deadline.
@@ -744,14 +748,6 @@ func (a *application) attachedTick(
 	if extra.index.SetScanUnavailable(false) {
 		glog.V(1).Infof("vault=%s rows_source=available", extra.cfg.VaultName)
 	}
-	// The scan brought the page state current with the head it read (a tree diff,
-	// worktree diff or full walk advanced cursor.lastHead): record that head for
-	// readiness without moving the diff base. Without this, a vault whose HEAD
-	// moves faster than the scan interval never reaches the head==lastHead skip
-	// branch and /readiness reports index_lagging continuously.
-	if cursor.lastHead != "" {
-		extra.index.MarkHeadCurrent(cursor.lastHead)
-	}
 	if state == nil {
 		// First successful scan after a failed startup scan: rebuild rather than
 		// diff against nothing and publish a row per page.
@@ -794,6 +790,16 @@ func (a *application) attachedTick(
 		}
 		cursor.lastFull = time.Now()
 		return next
+	}
+	// The changes the scan found are applied, and the page state is current with
+	// cursor.lastHead: record that head for readiness without moving the diff base.
+	// Without this, a vault whose HEAD moves faster than the scan interval never
+	// reaches the head==lastHead skip branch and /readiness reports index_lagging
+	// continuously. It runs only after every change applied — a failed apply went
+	// through the backstop above (markRefreshed), and the rebuild paths above own
+	// the head themselves.
+	if cursor.lastHead != "" {
+		extra.index.MarkHeadCurrent(cursor.lastHead)
 	}
 	extra.index.Verify()
 	return next
