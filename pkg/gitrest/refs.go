@@ -70,14 +70,24 @@ type RefClient interface {
 // NewRefClient returns a RefClient that talks to baseURL. It shares the gateway
 // headers with NewClient: git-rest refuses a request that carries no initiator,
 // and checks the secret only when one is configured.
-func NewRefClient(baseURL string, gatewaySecret string, httpClient *http.Client) RefClient {
+func NewRefClient(
+	baseURL string,
+	gatewaySecret string,
+	httpClient *http.Client,
+	options ...Option,
+) RefClient {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
+	}
+	opts := clientOptions{}
+	for _, option := range options {
+		option(&opts)
 	}
 	return &client{
 		baseURL:       strings.TrimSuffix(baseURL, "/"),
 		gatewaySecret: gatewaySecret,
 		httpClient:    httpClient,
+		health:        opts.health,
 	}
 }
 
@@ -168,7 +178,11 @@ func (c *client) do(
 	request *http.Request,
 	answer interface{},
 	message string,
-) error {
+) (err error) {
+	if c.health != nil {
+		finish := c.health.Start(message)
+		defer func() { finish(err) }()
+	}
 	response, err := c.httpClient.Do(request)
 	if err != nil {
 		return errors.Wrap(ctx, err, message)

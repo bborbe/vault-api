@@ -681,4 +681,15 @@ type Readiness struct {
 	// vault's rows reads exactly like "that vault has nothing", so the gap is
 	// named here as well as in the log.
 	UnavailableVaults []string `json:"unavailable_vaults,omitempty"`
+	// WriteStall is true when a git-rest write or claim round-trip is currently
+	// stalled: a call still in flight past the stall threshold, or one that ended
+	// slow or timed out inside the stall window. Ready is false while it holds.
+	// It exists because the index and tree freshness checks cannot see this
+	// failure: the tree stays fresh and the index verified while every claim and
+	// write blocks on a saturated git-rest.
+	WriteStall bool `json:"write_stall"`
+	// WriteStallReason names the stalled operation and its duration, so an
+	// operator diagnosing a red pod can tell which hop blocked. Empty when
+	// WriteStall is false.
+	WriteStallReason string `json:"write_stall_reason,omitempty"`
 }

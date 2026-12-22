@@ -55,17 +55,42 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("git-rest answered %d: %s", e.StatusCode, e.Body)
 }
 
+// Option configures a git-rest client.
+type Option func(*clientOptions)
+
+type clientOptions struct {
+	health *Health
+}
+
+// WithHealth attaches a Health tracker to a client, so every git-rest
+// round-trip it makes feeds the readiness write-stall signal.
+func WithHealth(health *Health) Option {
+	return func(options *clientOptions) {
+		options.health = health
+	}
+}
+
 // NewClient returns a Client that posts to baseURL. gatewaySecret is sent as
 // X-Gateway-Secret; an empty secret sends no header, matching a git-rest
 // instance started without one.
-func NewClient(baseURL string, gatewaySecret string, httpClient *http.Client) Client {
+func NewClient(
+	baseURL string,
+	gatewaySecret string,
+	httpClient *http.Client,
+	options ...Option,
+) Client {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
+	}
+	opts := clientOptions{}
+	for _, option := range options {
+		option(&opts)
 	}
 	return &client{
 		baseURL:       strings.TrimSuffix(baseURL, "/"),
 		gatewaySecret: gatewaySecret,
 		httpClient:    httpClient,
+		health:        opts.health,
 	}
 }
 
@@ -73,10 +98,15 @@ type client struct {
 	baseURL       string
 	gatewaySecret string
 	httpClient    *http.Client
+	health        *Health
 }
 
 // WriteFile posts the complete file to git-rest.
-func (c *client) WriteFile(ctx context.Context, path string, content []byte) error {
+func (c *client) WriteFile(ctx context.Context, path string, content []byte) (err error) {
+	if c.health != nil {
+		finish := c.health.Start("write file")
+		defer func() { finish(err) }()
+	}
 	request, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
