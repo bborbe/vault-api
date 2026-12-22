@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -113,6 +112,16 @@ var _ = Describe("listCache shared encode", func() {
 		ok    bool
 	}
 
+	flightWaiters := func(cache *listCache, key string) int {
+		cache.flightsMu.Lock()
+		defer cache.flightsMu.Unlock()
+		flight, ok := cache.flights[key]
+		if !ok {
+			return -1
+		}
+		return flight.waiters
+	}
+
 	It("shares one encode across concurrent misses of the same part key and generation", func() {
 		cache := newListCache()
 		version := vaultapi.NewListVersion(7)
@@ -137,7 +146,7 @@ var _ = Describe("listCache shared encode", func() {
 		for i := 0; i < waiters; i++ {
 			go call()
 		}
-		time.Sleep(100 * time.Millisecond)
+		Eventually(func() int { return flightWaiters(cache, "k\x000") }).Should(Equal(waiters))
 		close(release)
 
 		for i := 0; i < waiters+1; i++ {
@@ -166,6 +175,49 @@ var _ = Describe("listCache shared encode", func() {
 		Expect(builds.Load()).To(BeNumerically(">=", int32(1)))
 		_, _, hit := cache.get("k\x000", vaultapi.NewListVersion(4))
 		Expect(hit).To(BeFalse())
+	})
+
+	It("builds for itself when the shared flight returns an older generation", func() {
+		cache := newListCache()
+		version := vaultapi.NewListVersion(5)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var builds atomic.Int32
+		build := func() ([]byte, int, uint64, int64, bool) {
+			if builds.Add(1) == 1 {
+				close(started)
+				<-release
+				return []byte(`[{"id":"old"}]`), 1, 4, 1, true
+			}
+			return []byte(`[{"id":"new"}]`), 1, 5, 2, true
+		}
+
+		leaderResult := make(chan partResult, 1)
+		go func() {
+			body, total, age, ok := cache.getOrBuild(context.Background(), "k\x000", version, build)
+			leaderResult <- partResult{body: body, total: total, age: age, ok: ok}
+		}()
+		<-started
+		waiterResult := make(chan partResult, 1)
+		go func() {
+			body, total, age, ok := cache.getOrBuild(context.Background(), "k\x000", version, build)
+			waiterResult <- partResult{body: body, total: total, age: age, ok: ok}
+		}()
+		Eventually(func() int { return flightWaiters(cache, "k\x000") }).Should(Equal(1))
+		close(release)
+
+		Eventually(leaderResult).Should(Receive(Equal(partResult{
+			body:  []byte(`[{"id":"new"}]`),
+			total: 1,
+			age:   2,
+			ok:    true,
+		})))
+		Eventually(waiterResult).Should(Receive(Equal(partResult{
+			body:  []byte(`[{"id":"new"}]`),
+			total: 1,
+			age:   2,
+			ok:    true,
+		})))
 	})
 
 	It("does not join an older flight when a newer generation is requested", func() {
@@ -235,7 +287,7 @@ var _ = Describe("listCache shared encode", func() {
 			body, total, age, ok := cache.getOrBuild(context.Background(), "k\x000", version, build)
 			waiterResult <- partResult{body: body, total: total, age: age, ok: ok}
 		}()
-		time.Sleep(100 * time.Millisecond)
+		Eventually(func() int { return flightWaiters(cache, "k\x000") }).Should(Equal(1))
 
 		cancelLeader()
 		Eventually(leaderResult).Should(Receive(Equal(partResult{ok: false})))
@@ -248,6 +300,57 @@ var _ = Describe("listCache shared encode", func() {
 			ok:    true,
 		})))
 		Expect(builds.Load()).To(Equal(int32(1)))
+	})
+
+	It("recovers a panic in the flight encode and lets the caller build for itself", func() {
+		cache := newListCache()
+		version := vaultapi.NewListVersion(7)
+		var builds atomic.Int32
+		build := func() ([]byte, int, uint64, int64, bool) {
+			if builds.Add(1) == 1 {
+				panic("encode exploded")
+			}
+			return []byte(`[{"id":"recovered"}]`), 1, 7, 2, true
+		}
+
+		body, total, age, ok := cache.getOrBuild(context.Background(), "k\x000", version, build)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal([]byte(`[{"id":"recovered"}]`)))
+		Expect(total).To(Equal(1))
+		Expect(age).To(Equal(int64(2)))
+		Expect(builds.Load()).To(Equal(int32(2)))
+		_, _, hit := cache.get("k\x000", version)
+		Expect(hit).To(BeTrue())
+		Expect(flightWaiters(cache, "k\x000")).To(Equal(-1))
+	})
+
+	It("falls back to its own build when the shared flight fails", func() {
+		cache := newListCache()
+		version := vaultapi.NewListVersion(7)
+		var builds atomic.Int32
+		build := func() ([]byte, int, uint64, int64, bool) {
+			if builds.Add(1) == 1 {
+				return nil, 0, 0, 0, false
+			}
+			return []byte(`[{"id":"own"}]`), 1, 7, 2, true
+		}
+
+		body, _, _, ok := cache.getOrBuild(context.Background(), "k\x000", version, build)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal([]byte(`[{"id":"own"}]`)))
+		Expect(builds.Load()).To(Equal(int32(2)))
+	})
+
+	It("does not let an older generation overwrite a newer cached entry", func() {
+		cache := newListCache()
+		cache.put("k", vaultapi.NewListVersion(5), []byte(`[{"id":"new"}]`), 1)
+		cache.put("k", vaultapi.NewListVersion(4), []byte(`[{"id":"old"}]`), 1)
+
+		body, _, ok := cache.get("k", vaultapi.NewListVersion(5))
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal([]byte(`[{"id":"new"}]`)))
+		_, _, ok = cache.get("k", vaultapi.NewListVersion(4))
+		Expect(ok).To(BeFalse())
 	})
 })
 

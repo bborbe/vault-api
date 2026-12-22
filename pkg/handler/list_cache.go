@@ -64,6 +64,9 @@ type listFlight struct {
 	// requested is the generation the callers waiting on this flight asked for.
 	// It is set before the flight is published and never changes.
 	requested uint64
+	// waiters counts the callers that joined this flight instead of building.
+	// The caller holds c.flightsMu for every read and write.
+	waiters int
 	// done is closed once the result fields below are written.
 	done chan struct{}
 	// generation is the generation the rows were actually read at; total, body,
@@ -176,6 +179,7 @@ func (c *listCache) getOrBuild(
 	}
 	c.flightsMu.Lock()
 	if flight, running := c.flights[key]; running && flight.requested >= requested {
+		flight.waiters++
 		c.flightsMu.Unlock()
 		return c.awaitFlight(ctx, flight, requested, key, build)
 	}
@@ -189,18 +193,34 @@ func (c *listCache) getOrBuild(
 	c.flights[key] = flight
 	c.flightsMu.Unlock()
 	go func() {
+		// ⚠️ A detached goroutine is outside net/http's panic recovery: a panic in
+		// build would crash the whole server process and leave flight.done unclosed,
+		// stranding every waiter. Recover it as a failed flight so the waiters build
+		// for themselves in their own (handler) goroutines, where net/http recovers.
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				glog.Errorf("task list cache encode panicked: %v", recovered)
+				flight.ok = false
+			}
+			// Remove the flight before closing done: a caller arriving after this
+			// point must not join a finished flight (and race waiters).
+			c.flightsMu.Lock()
+			if c.flights[key] == flight {
+				delete(c.flights, key)
+			}
+			waiters := flight.waiters
+			c.flightsMu.Unlock()
+			if waiters > 0 {
+				glog.V(2).Infof("task list cache flight %q shared by %d waiter(s)", key, waiters)
+			}
+			close(flight.done)
+		}()
 		body, total, generation, partAge, ok := build()
 		if ok && generation >= requested {
 			c.put(key, vaultapi.NewListVersion(generation), body, total)
 		}
 		flight.body, flight.total = body, total
 		flight.generation, flight.partAge, flight.ok = generation, partAge, ok
-		close(flight.done)
-		c.flightsMu.Lock()
-		if c.flights[key] == flight {
-			delete(c.flights, key)
-		}
-		c.flightsMu.Unlock()
 	}()
 	return c.awaitFlight(ctx, flight, requested, key, build)
 }
