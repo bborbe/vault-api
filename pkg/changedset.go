@@ -322,6 +322,18 @@ func (i *Index) RefreshChanged(
 	return i.RefreshChangedWithFingerprint(ctx, store, Fingerprint{}, false)
 }
 
+// RefreshChangedNoFingerprint is RefreshChanged without the page-directory
+// fingerprint: it neither walks the page directories before the diff nor
+// records an applied fingerprint. A caller that does not gate its ticks on a
+// fingerprint would otherwise pay a full stat of every page for a value
+// nothing reads.
+func (i *Index) RefreshChangedNoFingerprint(
+	ctx context.Context,
+	store storage.PageStorage,
+) (int, int, error) {
+	return i.refreshChanged(ctx, store, Fingerprint{}, true, false)
+}
+
 // RefreshChangedWithFingerprint is RefreshChanged reusing a fingerprint the
 // caller already walked this tick (fpSet). The refresh loop's idle check walks
 // the page directories moments before the diff runs, so a second walk inside
@@ -335,6 +347,18 @@ func (i *Index) RefreshChangedWithFingerprint(
 	store storage.PageStorage,
 	fp Fingerprint,
 	fpSet bool,
+) (int, int, error) {
+	return i.refreshChanged(ctx, store, fp, fpSet, true)
+}
+
+// refreshChanged applies the changed set and, when recordFingerprint is true,
+// walks (unless fpSet) and records the page-directory fingerprint.
+func (i *Index) refreshChanged(
+	ctx context.Context,
+	store storage.PageStorage,
+	fp Fingerprint,
+	fpSet bool,
+	recordFingerprint bool,
 ) (int, int, error) {
 	i.buildMu.Lock()
 	defer i.buildMu.Unlock()
@@ -352,12 +376,15 @@ func (i *Index) RefreshChangedWithFingerprint(
 	// Captured before the diff reads anything: a write that lands while the refresh
 	// applies its pages leaves the next tick's fingerprint different from this one,
 	// so it is applied there instead of being folded into the recorded value.
-	fingerprint := fp
-	if !fpSet {
-		var err error
-		fingerprint, err = PageFingerprintContext(ctx, i.cfg)
-		if err != nil {
-			return 0, 0, errors.Wrap(ctx, err, "refresh fingerprint")
+	var fingerprint Fingerprint
+	if recordFingerprint {
+		fingerprint = fp
+		if !fpSet {
+			var err error
+			fingerprint, err = PageFingerprintContext(ctx, i.cfg)
+			if err != nil {
+				return 0, 0, errors.Wrap(ctx, err, "refresh fingerprint")
+			}
 		}
 	}
 	pages, err := ChangedSet(
@@ -385,7 +412,9 @@ func (i *Index) RefreshChangedWithFingerprint(
 		return 0, 0, applyErr
 	}
 	i.markRefreshed(head)
-	i.RememberFingerprint(fingerprint)
+	if recordFingerprint {
+		i.RememberFingerprint(fingerprint)
+	}
 
 	glog.Infof(
 		"refresh: %d changed, %d parsed, took=%s, source=diff",
