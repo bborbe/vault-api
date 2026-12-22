@@ -232,7 +232,7 @@ func handlePatchEntity(deps writeDeps, kind entityKind) http.HandlerFunc {
 		if !entityEnumValidation(ctx, w, request, document.path) {
 			return
 		}
-		if !applyEntityGuards(w, request, document, deps.clock.Now().Time()) {
+		if !applyEntityGuards(w, request, &document, deps.clock.Now().Time()) {
 			return
 		}
 		for key, value := range request {
@@ -411,12 +411,12 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 }
 
 // applyEntityGuards runs the goal/topic guard set: session immutability, the
-// defer rule (including hold+defer resolved across request and file), and flag
-// provenance. It mirrors the task guards minus the task-only complete gate.
+// defer rule (including hold+defer resolved across request and file), and the
+// flag rule. It mirrors the task guards minus the task-only complete gate.
 func applyEntityGuards(
 	w http.ResponseWriter,
 	request map[string]any,
-	doc entityDocument,
+	doc *entityDocument,
 	now time.Time,
 ) bool {
 	if raw, present := request["claude_session_id"]; present {
@@ -427,11 +427,11 @@ func applyEntityGuards(
 			return false
 		}
 	}
-	if _, present := request["flag"]; present {
-		doc.set("flag_set_by", "operator")
-		doc.set("flag_set_at", now)
-	}
 	// Validate a defer_date supplied by the request. A hold status alongside a
 	// defer_date is allowed (hold means paused; defer_date is a hide-until gate).
-	return resolveDeferHold(w, request, doc.path, now)
+	if !resolveDeferHold(w, request, doc.path, now) {
+		return false
+	}
+	applyFlagRule(request, doc.frontmatter["status"], doc.clear, now)
+	return true
 }
