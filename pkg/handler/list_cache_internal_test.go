@@ -5,10 +5,13 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -99,6 +102,152 @@ var _ = Describe("listCache", func() {
 
 		_, _, ok = cache.get("k\x000", vaultapi.NewListVersion(4))
 		Expect(ok).To(BeFalse())
+	})
+})
+
+var _ = Describe("listCache shared encode", func() {
+	type partResult struct {
+		body  []byte
+		total int
+		age   int64
+		ok    bool
+	}
+
+	It("shares one encode across concurrent misses of the same part key and generation", func() {
+		cache := newListCache()
+		version := vaultapi.NewListVersion(7)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var builds atomic.Int32
+		build := func() ([]byte, int, uint64, int64, bool) {
+			builds.Add(1)
+			close(started)
+			<-release
+			return []byte(`[{"id":"a"}]`), 1, 7, 3, true
+		}
+
+		const waiters = 4
+		results := make(chan partResult, waiters+1)
+		call := func() {
+			body, total, age, ok := cache.getOrBuild(context.Background(), "k\x000", version, build)
+			results <- partResult{body: body, total: total, age: age, ok: ok}
+		}
+		go call()
+		<-started
+		for i := 0; i < waiters; i++ {
+			go call()
+		}
+		time.Sleep(100 * time.Millisecond)
+		close(release)
+
+		for i := 0; i < waiters+1; i++ {
+			Eventually(results).Should(Receive(Equal(partResult{
+				body:  []byte(`[{"id":"a"}]`),
+				total: 1,
+				age:   3,
+				ok:    true,
+			})))
+		}
+		Expect(builds.Load()).To(Equal(int32(1)))
+	})
+
+	It("never serves a waiter rows older than the generation it asked for", func() {
+		cache := newListCache()
+		version := vaultapi.NewListVersion(5)
+		var builds atomic.Int32
+		staleBuild := func() ([]byte, int, uint64, int64, bool) {
+			builds.Add(1)
+			return []byte(`[{"id":"old"}]`), 1, 4, 1, true
+		}
+
+		body, _, _, ok := cache.getOrBuild(context.Background(), "k\x000", version, staleBuild)
+		Expect(ok).To(BeFalse())
+		Expect(body).To(BeNil())
+		Expect(builds.Load()).To(BeNumerically(">=", int32(1)))
+		_, _, hit := cache.get("k\x000", vaultapi.NewListVersion(4))
+		Expect(hit).To(BeFalse())
+	})
+
+	It("does not join an older flight when a newer generation is requested", func() {
+		cache := newListCache()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		oldResult := make(chan partResult, 1)
+		go func() {
+			body, total, age, ok := cache.getOrBuild(
+				context.Background(),
+				"k\x000",
+				vaultapi.NewListVersion(4),
+				func() ([]byte, int, uint64, int64, bool) {
+					close(started)
+					<-release
+					return []byte(`[{"id":"old"}]`), 1, 4, 1, true
+				},
+			)
+			oldResult <- partResult{body: body, total: total, age: age, ok: ok}
+		}()
+		<-started
+
+		body, total, _, ok := cache.getOrBuild(
+			context.Background(),
+			"k\x000",
+			vaultapi.NewListVersion(5),
+			func() ([]byte, int, uint64, int64, bool) {
+				return []byte(`[{"id":"new"}]`), 1, 5, 2, true
+			},
+		)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal([]byte(`[{"id":"new"}]`)))
+		Expect(total).To(Equal(1))
+
+		close(release)
+		Eventually(oldResult).Should(Receive(Equal(partResult{
+			body:  []byte(`[{"id":"old"}]`),
+			total: 1,
+			age:   1,
+			ok:    true,
+		})))
+	})
+
+	It("keeps serving waiters when the leading request is cancelled", func() {
+		cache := newListCache()
+		version := vaultapi.NewListVersion(9)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var builds atomic.Int32
+		build := func() ([]byte, int, uint64, int64, bool) {
+			builds.Add(1)
+			close(started)
+			<-release
+			return []byte(`[{"id":"shared"}]`), 1, 9, 4, true
+		}
+
+		leaderCtx, cancelLeader := context.WithCancel(context.Background())
+		leaderResult := make(chan partResult, 1)
+		go func() {
+			body, total, age, ok := cache.getOrBuild(leaderCtx, "k\x000", version, build)
+			leaderResult <- partResult{body: body, total: total, age: age, ok: ok}
+		}()
+		<-started
+
+		waiterResult := make(chan partResult, 1)
+		go func() {
+			body, total, age, ok := cache.getOrBuild(context.Background(), "k\x000", version, build)
+			waiterResult <- partResult{body: body, total: total, age: age, ok: ok}
+		}()
+		time.Sleep(100 * time.Millisecond)
+
+		cancelLeader()
+		Eventually(leaderResult).Should(Receive(Equal(partResult{ok: false})))
+		close(release)
+
+		Eventually(waiterResult).Should(Receive(Equal(partResult{
+			body:  []byte(`[{"id":"shared"}]`),
+			total: 1,
+			age:   4,
+			ok:    true,
+		})))
+		Expect(builds.Load()).To(Equal(int32(1)))
 	})
 })
 

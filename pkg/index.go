@@ -356,6 +356,16 @@ func (v ListVersion) Equal(other ListVersion) bool {
 	return slices.Equal(v.generations, other.generations)
 }
 
+// Generation returns the single generation of a per-index ListVersion (one
+// built with NewListVersion(generation)), and whether the version carries
+// exactly one. A version spanning several indexes reports false.
+func (v ListVersion) Generation() (uint64, bool) {
+	if len(v.generations) != 1 {
+		return 0, false
+	}
+	return v.generations[0], true
+}
+
 // NewListVersion builds a version from the given generations, primary first.
 // A per-index cache entry (TaskPart) carries its own single generation so a
 // change in one vault invalidates only that vault's part.
