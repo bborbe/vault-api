@@ -892,6 +892,11 @@ var _ = Describe("skipIdleTick", func() {
 		next := app.attachedTick(ctx, extra, state, &unavail, &cursor)
 		Expect(next).NotTo(BeNil())
 		Expect(cursor.lastHead).To(Equal(head))
+		// Readiness follows the head the tree diff applied: on a vault whose HEAD
+		// moves every few seconds the tick never reaches the head==lastHead skip,
+		// so the tree-diff path itself must advance it or /readiness stays lagging.
+		Expect(index.Readiness().Head).To(Equal(head))
+		Expect(index.Readiness().IndexLagging).To(BeFalse())
 		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("completed"))

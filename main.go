@@ -674,14 +674,27 @@ func scanTreeDiff(
 	head string,
 	cursor *attachedScanCursor,
 ) (vaultapi.PageState, bool) {
+	tickCtx, cancel := context.WithTimeout(ctx, refreshTickDeadline)
+	defer cancel()
 	next, err := vaultapi.ScanPageStateChangedBetween(
-		ctx,
+		tickCtx,
 		extra.cfg,
 		cursor.lastHead,
 		head,
 		state,
 	)
 	if err != nil {
+		if tickDeadlineExceeded(err) {
+			// A tree diff cut off at the deadline is transient: keep the state and
+			// cursor.lastHead so the next tick retries the same diff instead of
+			// escalating to a full walk under the load that caused the deadline.
+			glog.V(2).Infof(
+				"attached watch: tree diff of %q exceeded deadline, retrying: %v",
+				extra.cfg.VaultName,
+				err,
+			)
+			return state, true
+		}
 		glog.V(2).Infof(
 			"attached watch: tree diff of %q failed, walking: %v",
 			extra.cfg.VaultName,
@@ -730,6 +743,14 @@ func (a *application) attachedTick(
 	}
 	if extra.index.SetScanUnavailable(false) {
 		glog.V(1).Infof("vault=%s rows_source=available", extra.cfg.VaultName)
+	}
+	// The scan brought the page state current with the head it read (a tree diff,
+	// worktree diff or full walk advanced cursor.lastHead): record that head for
+	// readiness without moving the diff base. Without this, a vault whose HEAD
+	// moves faster than the scan interval never reaches the head==lastHead skip
+	// branch and /readiness reports index_lagging continuously.
+	if cursor.lastHead != "" {
+		extra.index.MarkHeadCurrent(cursor.lastHead)
 	}
 	if state == nil {
 		// First successful scan after a failed startup scan: rebuild rather than

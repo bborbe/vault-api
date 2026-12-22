@@ -408,7 +408,9 @@ func refreshChanged(
 	store storage.PageStorage,
 	onHead func(string),
 ) bool {
-	changed, _, err := index.RefreshChanged(ctx, store)
+	// No fingerprint-gated idle check reads the applied fingerprint on this loop,
+	// so the refresh skips the page-directory fingerprint walk.
+	changed, _, err := index.RefreshChangedNoFingerprint(ctx, store)
 	if err != nil {
 		if stderrors.Is(err, ErrPartialRefresh) {
 			// The base was left where it was, so the next tick re-lists the pages that
