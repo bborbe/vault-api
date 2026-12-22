@@ -285,7 +285,7 @@ func handleListTasks(
 			writeTaskList(w, index, items, excluded, age, fields)
 			return
 		}
-		writeCachedTaskList(w, index, cache, filter, fields, query)
+		writeCachedTaskList(r.Context(), w, index, cache, filter, fields, query)
 	}
 }
 

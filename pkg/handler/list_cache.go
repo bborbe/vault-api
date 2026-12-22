@@ -5,6 +5,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -48,6 +49,34 @@ type listCache struct {
 	totalBytes    int
 	maxEntryBytes int
 	maxTotalBytes int
+
+	// flightsMu guards flights, the in-progress encodes keyed by part key. A
+	// page change invalidates a vault's part and every request arriving before
+	// the first encode finishes used to encode the same rows again; a miss now
+	// joins the flight for its part key and generation instead.
+	flightsMu sync.Mutex
+	flights   map[string]*listFlight
+}
+
+// listFlight is one in-progress encode of a cache part, shared by every caller
+// that missed on the same part key and generation.
+type listFlight struct {
+	// requested is the generation the callers waiting on this flight asked for.
+	// It is set before the flight is published and never changes.
+	requested uint64
+	// waiters counts the callers that joined this flight instead of building.
+	// The caller holds c.flightsMu for every read and write.
+	waiters int
+	// done is closed once the result fields below are written.
+	done chan struct{}
+	// generation is the generation the rows were actually read at; total, body,
+	// partAge and ok are the result. They are written before done is closed and
+	// read only after it.
+	generation uint64
+	partAge    int64
+	body       []byte
+	total      int
+	ok         bool
 }
 
 // listCacheEntry is one cached items payload and the version it was built from.
@@ -60,6 +89,7 @@ type listCacheEntry struct {
 func newListCache() *listCache {
 	return &listCache{
 		entries:       make(map[string]listCacheEntry),
+		flights:       make(map[string]*listFlight),
 		maxEntryBytes: listCacheMaxEntryBytes,
 		maxTotalBytes: listCacheMaxTotalBytes,
 	}
@@ -87,6 +117,13 @@ func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, t
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing, found := c.entries[key]; found {
+		// ⚠️ A slow encode that began before an index change must not overwrite
+		// the fresher entry with its older rows.
+		if newGen, ok := version.Generation(); ok {
+			if oldGen, oldOK := existing.version.Generation(); oldOK && oldGen > newGen {
+				return
+			}
+		}
 		c.totalBytes -= len(existing.body)
 		delete(c.entries, key)
 		c.dropOrderLocked(key)
@@ -108,6 +145,117 @@ func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, t
 	c.entries[key] = listCacheEntry{version: version, body: body, total: total}
 	c.order = append(c.order, key)
 	c.totalBytes += len(body)
+}
+
+// listPartBuild builds one cache part: the rows of one index for the query,
+// serialised, with the generation and index age they were read at.
+type listPartBuild func() (body []byte, total int, generation uint64, partAge int64, ok bool)
+
+// getOrBuild returns the cached part for version, or shares ONE encode with
+// every other caller that missed on the same part key and generation.
+//
+// ⚠️ A waiter is never served rows older than the generation it asked for: the
+// flight records the generation its rows were read at, and a waiter whose
+// requested generation is newer than that (or whose flight failed) builds for
+// itself instead. The encode runs on its own goroutine, not the leading
+// request's, so a cancelled request cannot fail the requests sharing its
+// flight; the leader waits on the flight's completion like every waiter.
+func (c *listCache) getOrBuild(
+	ctx context.Context,
+	key string,
+	version vaultapi.ListVersion,
+	build listPartBuild,
+) ([]byte, int, int64, bool) {
+	if body, total, hit := c.get(key, version); hit {
+		return body, total, 0, true
+	}
+	requested, single := version.Generation()
+	if !single {
+		body, total, generation, partAge, ok := build()
+		if ok {
+			c.put(key, vaultapi.NewListVersion(generation), body, total)
+		}
+		return body, total, partAge, ok
+	}
+	c.flightsMu.Lock()
+	if flight, running := c.flights[key]; running && flight.requested >= requested {
+		flight.waiters++
+		c.flightsMu.Unlock()
+		return c.awaitFlight(ctx, flight, requested, key, build)
+	}
+	// A flight may have completed and stored its entry between the cache check
+	// above and this lock; re-check so that completion cannot start a duplicate.
+	if body, total, hit := c.get(key, version); hit {
+		c.flightsMu.Unlock()
+		return body, total, 0, true
+	}
+	flight := &listFlight{requested: requested, done: make(chan struct{})}
+	c.flights[key] = flight
+	c.flightsMu.Unlock()
+	go func() {
+		// ⚠️ A detached goroutine is outside net/http's panic recovery: a panic in
+		// build would crash the whole server process and leave flight.done unclosed,
+		// stranding every waiter. Recover it as a failed flight so the waiters build
+		// for themselves in their own (handler) goroutines, where net/http recovers.
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				glog.Errorf("task list cache encode panicked: %v", recovered)
+				flight.ok = false
+			}
+			// Remove the flight before closing done: a caller arriving after this
+			// point must not join a finished flight (and race waiters).
+			c.flightsMu.Lock()
+			if c.flights[key] == flight {
+				delete(c.flights, key)
+			}
+			waiters := flight.waiters
+			c.flightsMu.Unlock()
+			if waiters > 0 {
+				glog.V(2).Infof("task list cache flight %q shared by %d waiter(s)", key, waiters)
+			}
+			close(flight.done)
+		}()
+		body, total, generation, partAge, ok := build()
+		if ok && generation >= requested {
+			c.put(key, vaultapi.NewListVersion(generation), body, total)
+		}
+		flight.body, flight.total = body, total
+		flight.generation, flight.partAge, flight.ok = generation, partAge, ok
+	}()
+	return c.awaitFlight(ctx, flight, requested, key, build)
+}
+
+// awaitFlight waits for a shared flight and returns its result when the rows
+// are at least the generation the caller asked for; otherwise it builds for
+// itself so a waiter never receives older rows.
+//
+// ⚠️ A cancelled caller stops waiting on its own ctx; the flight runs on its own
+// goroutine and its result still reaches the other waiters, so one cancelled
+// request cannot fail the requests sharing its flight.
+func (c *listCache) awaitFlight(
+	ctx context.Context,
+	flight *listFlight,
+	requested uint64,
+	key string,
+	build listPartBuild,
+) ([]byte, int, int64, bool) {
+	select {
+	case <-flight.done:
+	case <-ctx.Done():
+		return nil, 0, 0, false
+	}
+	if flight.ok && flight.generation >= requested {
+		return flight.body, flight.total, flight.partAge, true
+	}
+	// The shared flight failed or read rows older than the generation this caller
+	// asked for; build for itself, and refuse the result too if the rows are
+	// still older than requested so a caller never receives stale rows.
+	body, total, generation, partAge, ok := build()
+	if !ok || generation < requested {
+		return nil, 0, 0, false
+	}
+	c.put(key, vaultapi.NewListVersion(generation), body, total)
+	return body, total, partAge, true
 }
 
 // dropOrderLocked removes key from the insertion-order list. The caller holds
@@ -132,6 +280,7 @@ func (c *listCache) dropOrderLocked(key string) {
 // stored under the generation read with them, so a hit can never serve a row
 // set older than the version it reports.
 func writeCachedTaskList(
+	ctx context.Context,
 	w http.ResponseWriter,
 	index *vaultapi.Index,
 	cache *listCache,
@@ -148,26 +297,35 @@ func writeCachedTaskList(
 	for pos, version := range versions {
 		age = max(age, version.AgeSeconds)
 		partKey := taskPartCacheKey(key, pos)
-		if body, count, hit := cache.get(partKey, vaultapi.NewListVersion(version.Generation)); hit {
-			fragments = append(fragments, body)
-			total += count
-			continue
-		}
-		items, partAge, gen, ok := index.QueryTaskPart(filter, pos)
+		body, count, partAge, ok := cache.getOrBuild(
+			ctx,
+			partKey,
+			vaultapi.NewListVersion(version.Generation),
+			func() ([]byte, int, uint64, int64, bool) {
+				items, partAge, gen, ok := index.QueryTaskPart(filter, pos)
+				if !ok {
+					return nil, 0, 0, 0, false
+				}
+				body, ok := marshalTaskPart(items, fields)
+				if !ok {
+					return nil, 0, 0, 0, false
+				}
+				return body, len(items), gen, partAge, true
+			},
+		)
 		if !ok {
+			// A caller whose request was cancelled stops waiting without falling
+			// back to a full query; the shared flight still serves the others.
+			if ctx.Err() != nil {
+				return
+			}
 			items, _, queryAge := index.QueryTasks(filter)
 			writeTaskList(w, index, items, excluded, queryAge, fields)
 			return
 		}
 		age = max(age, partAge)
-		body, ok := marshalTaskPart(cache, items, gen, partKey, fields)
-		if !ok {
-			items, _, queryAge := index.QueryTasks(filter)
-			writeTaskList(w, index, items, excluded, queryAge, fields)
-			return
-		}
 		fragments = append(fragments, body)
-		total += len(items)
+		total += count
 	}
 	writeTaskListBody(w, index, fragments, total, excluded, age)
 }
@@ -179,13 +337,10 @@ func taskPartCacheKey(key string, pos int) string {
 	return key + "\x00" + strconv.Itoa(pos)
 }
 
-// marshalTaskPart serialises one index's rows for the query and stores the
-// fragment under the generation the rows were read at.
+// marshalTaskPart serialises one index's rows for the query. The caller stores
+// the fragment under the generation the rows were read at.
 func marshalTaskPart(
-	cache *listCache,
 	items []vaultapi.TaskItem,
-	generation uint64,
-	partKey string,
 	fields map[string]struct{},
 ) ([]byte, bool) {
 	var rows any = items
@@ -197,7 +352,6 @@ func marshalTaskPart(
 		glog.Warningf("task list cache marshal failed: %v", err)
 		return nil, false
 	}
-	cache.put(partKey, vaultapi.NewListVersion(generation), body, len(items))
 	return body, true
 }
 
