@@ -5,6 +5,7 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -32,8 +33,8 @@ var tdrDecisionFields = []string{
 // applyPatchGuards runs every guard the collapsed PATCH path must enforce, in
 // the order a caller can act on: page-type guards first (nothing is written),
 // then value guards. It answers the refusal itself and reports whether the
-// handler should go on to write. On success it also stamps the flag provenance
-// the write needs, which is the one mutation a guard performs.
+// handler should go on to write. On success it also applies the flag rule (see
+// applyFlagRule), which is the one mutation a guard performs.
 func applyPatchGuards(
 	w http.ResponseWriter,
 	request map[string]any,
@@ -49,14 +50,75 @@ func applyPatchGuards(
 	if !guardCompleteGate(w, request, *doc) {
 		return false
 	}
-	// Flag provenance: the board is the operator (the API carries only the shared
-	// gateway secret), so a flag write records operator provenance rather than
-	// trusting the caller to send it.
-	if _, present := request["flag"]; present {
-		doc.set("flag_set_by", "operator")
-		doc.set("flag_set_at", now)
-	}
+	applyFlagRule(request, doc.frontmatter["status"], doc.clear, now)
 	return true
+}
+
+// applyFlagRule completes a PATCH that carries `flag`, so that everything the
+// flag implies lands in the same page write. Shared by the task and entity
+// guards. It edits the request, whose keys the handler writes afterwards.
+//
+// The board is the operator (the API carries only the shared gateway secret), so
+// a flag write records operator provenance rather than trusting the caller to
+// send it, and an operator flag also sets `running`, overriding a `running:
+// false` in the same request. Removing the flag removes its provenance and
+// leaves `running` as the request says, or untouched when it says nothing.
+func applyFlagRule(
+	request map[string]any,
+	pageStatus any,
+	clearFn func(key string),
+	now time.Time,
+) {
+	value, present := request["flag"]
+	if !present {
+		return
+	}
+	// flagTruthy fails closed: a value it does not understand keeps provenance.
+	if !flagTruthy(value) {
+		for _, key := range []string{"flag_set_by", "flag_set_at"} {
+			delete(request, key)
+			clearFn(key)
+		}
+		return
+	}
+	if _, supplied := request["flag_set_by"]; !supplied {
+		request["flag_set_by"] = "operator"
+	}
+	if _, supplied := request["flag_set_at"]; !supplied {
+		request["flag_set_at"] = now
+	}
+	setRunningIfOperatorFlagged(request, pageStatus)
+}
+
+// setRunningIfOperatorFlagged sets `running: true` on fields that carry an
+// operator flag: a `flag` the index reads as set (bool true, "true" or "yes")
+// with `flag_set_by` operator or legacy. Any other provenance is agent-set or
+// unrecorded and leaves `running` as sent.
+//
+// A completed or aborted page never carries `running`, so there the flag is
+// written without it and a `running: true` in the same write is dropped. The
+// resulting status decides: the one in fields, else pageStatus. `hold` is not
+// terminal and does get `running`.
+func setRunningIfOperatorFlagged(fields map[string]any, pageStatus any) {
+	written := domain.NewFrontmatterMap(fields)
+	if !written.GetBool("flag") {
+		return
+	}
+	if setBy := fields["flag_set_by"]; setBy != "operator" && setBy != "legacy" {
+		return
+	}
+	status := pageStatus
+	if changed, ok := fields["status"]; ok {
+		status = changed
+	}
+	if normalized, ok := domain.NormalizeTaskStatus(fmt.Sprint(status)); ok &&
+		isTerminalTaskStatus(normalized) {
+		if written.GetBool("running") {
+			delete(fields, "running")
+		}
+		return
+	}
+	fields["running"] = true
 }
 
 // guardTDRDecisionFields refuses a write to a decision field on a page the vault

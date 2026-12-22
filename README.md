@@ -22,7 +22,7 @@ Typed read API over an Obsidian vault working tree. It serves typed tasks and go
 
 List responses carry `items`, `total`, `warnings`, `index_age_seconds` and `vaults`. A file whose frontmatter does not parse, or whose `status`/`phase` is present but not a known value, is excluded from list results and counted in `warnings` — never coerced.
 
-Task, goal and topic projections carry `running` — the page's `running:` frontmatter, a real boolean meaning "a session should be alive on this page". Start sets it, Stop clears it, and a fleet tick reopens any row carrying it that has no live session, flagged or not. It is served so that tick reads the positive signal from the index instead of re-parsing every page. A terminal status (`completed` / `aborted`) clears it at write time, so a finished row is never reopened.
+Task, goal and topic projections carry `running` — the page's `running:` frontmatter, a real boolean meaning "a session should be alive on this page". Start sets it, so does setting an operator flag (see Writes), Stop clears it, and a fleet tick reopens any row carrying it that has no live session, flagged or not. It is served so that tick reads the positive signal from the index instead of re-parsing every page. A terminal status (`completed` / `aborted`) clears it at write time, so a finished row is never reopened.
 
 Task projections also carry the sweep gate's three fields: `progress_hash` — the sha256 of the page's `# Progress` section body, hex, first 16 characters, and the hash of the empty string when the page has no such section — `met` — the page's ticked-vs-total checkbox tally as `n/m`, or `—` when it declares no boxes — and `declared_wait`, the page's `declared_wait:` frontmatter carried verbatim. `progress_hash` and `met` are derived from the page body; `declared_wait` is frontmatter. They are served so the sweep gate reads one list instead of one page body per tracked row — an N+1 measured at ~16 ms of CPU per admitted row on top of a ~0.85 s list. The page index drops every body it parses, so each task page is read once more at BUILD time; the list route reads nothing, and `pkg/handler/speed_guard_test.go` pins that at 500 ms over 100,000 tasks.
 
@@ -41,6 +41,14 @@ Task projections also carry the sweep gate's three fields: `progress_hash` — t
 | `POST /api/v1/tasks`, `…/{id}/readdress`, `…/{id}/answers` | Create, re-address, answer |
 | `DELETE /api/v1/tasks/{id}/fields/{key}` | Clear one frontmatter key |
 | `PATCH`, `approve`, `DELETE-field` on `/api/v1/goals/{id}` and `/api/v1/topics/{id}` | The same write verbs for goals and topics |
+
+**Flag and `running`** (tasks, goals and topics):
+
+- `PATCH` with a set `flag` (`true`, `"true"` or `"yes"`) records `flag_set_by: operator` and `flag_set_at`, and sets `running: true` in the same page write, even if the request says `running: false`. A task `PATCH` that names its own `flag_set_by` keeps it; only `operator` and `legacy` set `running`.
+- `PATCH {"flag": false}` removes `flag_set_by` and `flag_set_at` and leaves `running` untouched. `{"flag": false, "running": false}` unflags and stops in one write.
+- `DELETE …/fields/flag` removes the flag and its provenance and leaves `running` untouched.
+- `POST /api/v1/tasks` (create or terminal reopen) with a set `flag` and `flag_set_by` `operator` or `legacy` also writes `running: true`; any other or missing `flag_set_by` leaves `running` as sent.
+- A page whose resulting status is `completed` or `aborted` gets only the flag and provenance, never `running: true`. `hold` does get `running: true`.
 
 Every task write accepts `?vault=<name>`, which names the vault the id must be resolved in. It is what lets a multi-vault instance write a task held by an attached vault: the id is resolved inside that ONE vault, so a write can never land in another vault that happens to hold the same identifier, and an id the named vault does not hold answers `404` rather than falling back to the primary. An omitted `vault` means the primary vault — the only vault a single-vault deployment serves.
 
