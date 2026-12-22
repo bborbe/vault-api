@@ -293,7 +293,8 @@ func (i *Index) WarmStart(
 	}
 
 	i.installSnapshot(snap)
-	_, parsed, err := i.RefreshChanged(ctx, store)
+	// The catch-up does not gate on a fingerprint, so it skips the walk.
+	_, parsed, err := i.RefreshChangedNoFingerprint(ctx, store)
 	if err != nil && !stderrors.Is(err, ErrPartialRefresh) {
 		return parsed, errors.Wrapf(ctx, err, "catch-up from %s", base)
 	}
