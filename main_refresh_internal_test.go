@@ -91,11 +91,36 @@ var _ = Describe("rebuildOrVerify", func() {
 			ctx,
 			index,
 			store,
-			vaultapi.ResolveHead(vaultPath),
 			&lastRebuild,
 			&lastDiff,
 			0,
 		)
+
+		item, ok, invalid := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(invalid).To(BeEmpty())
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("completed"))
+	})
+
+	// A page edit made in place (same path, same directory) leaves the page
+	// directory's mtime unchanged, so a directory-mtime skip would never see it.
+	// The tick runs the changed-set diff directly and applies it on the next tick.
+	It("applies an in-place edit that leaves the page directory mtime unchanged", func() {
+		writeTask("next")
+		git("add", "-A")
+		git("commit", "-q", "-m", "base")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		dirBefore, err := os.Stat(filepath.Join(vaultPath, "25 Tasks"))
+		Expect(err).NotTo(HaveOccurred())
+		writeTask("completed") // in place: the directory mtime does not move
+		dirAfter, err := os.Stat(filepath.Join(vaultPath, "25 Tasks"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dirAfter.ModTime()).To(Equal(dirBefore.ModTime()))
+
+		lastRebuild := time.Now()
+		lastDiff := time.Time{}
+		rebuildOrVerify(ctx, index, store, &lastRebuild, &lastDiff, 0)
 
 		item, ok, invalid := index.GetTask("11111111-1111-1111-1111-111111111111")
 		Expect(invalid).To(BeEmpty())
@@ -120,7 +145,6 @@ var _ = Describe("rebuildOrVerify", func() {
 			ctx,
 			index,
 			store,
-			vaultapi.ResolveHead(vaultPath),
 			&lastRebuild,
 			&lastDiff,
 			time.Hour,
@@ -132,13 +156,11 @@ var _ = Describe("rebuildOrVerify", func() {
 		Expect(item.Status).To(Equal("next"))
 	})
 
-	// The defect this pins: the skip was keyed on `IndexedHead() == HEAD`, which
-	// is false on most ticks of a git-ai-sync vault because a commit moves HEAD
-	// every few seconds while the tree it committed is already indexed. The skip
-	// is now keyed on the working tree's fingerprint, so a HEAD-only move takes
-	// the skip path — indexed_head stays at the commit the index content
-	// corresponds to instead of advancing to the new HEAD, and Idle() stays true.
-	It("skips the diff when HEAD moved but the working tree is unchanged", func() {
+	// A HEAD-only move (an empty commit, the git-ai-sync shape where HEAD moves
+	// while the tree it committed is already indexed) no longer takes a
+	// fingerprint-gated skip: the tick runs the changed-set diff, applies
+	// nothing, and advances the indexed head to the new commit.
+	It("advances the indexed head on a HEAD-only move without re-reading pages", func() {
 		writeTask("next")
 		git("add", "-A")
 		git("commit", "-q", "-m", "base")
@@ -150,7 +172,6 @@ var _ = Describe("rebuildOrVerify", func() {
 			ctx,
 			index,
 			store,
-			vaultapi.ResolveHead(vaultPath),
 			&lastRebuild,
 			&lastDiff,
 			0,
@@ -164,16 +185,17 @@ var _ = Describe("rebuildOrVerify", func() {
 		Expect(headAfter).NotTo(Equal(indexedBefore))
 
 		lastDiff = time.Time{}
-		rebuildOrVerify(ctx, index, store, headAfter, &lastRebuild, &lastDiff, 0)
+		rebuildOrVerify(ctx, index, store, &lastRebuild, &lastDiff, 0)
 
-		Expect(index.Idle(ctx)).To(BeTrue())
-		Expect(index.IndexedHead()).To(Equal(indexedBefore))
+		Expect(index.IndexedHead()).To(Equal(headAfter))
+		item, ok, invalid := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(invalid).To(BeEmpty())
+		Expect(ok).To(BeTrue())
+		Expect(item.Status).To(Equal("next"))
 	})
 
-	// The complement: a changed working tree must still refresh — the skip is
-	// not unconditional. After a page is edited, the next tick applies it and
-	// re-records the fingerprint so the tick after that skips again.
-	It("still refreshes when the working tree changed", func() {
+	// The complement: a changed working tree is applied on the next tick.
+	It("refreshes when the working tree changed", func() {
 		writeTask("next")
 		git("add", "-A")
 		git("commit", "-q", "-m", "base")
@@ -185,22 +207,18 @@ var _ = Describe("rebuildOrVerify", func() {
 			ctx,
 			index,
 			store,
-			vaultapi.ResolveHead(vaultPath),
 			&lastRebuild,
 			&lastDiff,
 			0,
 		)
-		Expect(index.Idle(ctx)).To(BeTrue())
 
 		writeTask("completed")
-		Expect(index.Idle(ctx)).To(BeFalse())
 
 		lastDiff = time.Time{}
 		rebuildOrVerify(
 			ctx,
 			index,
 			store,
-			vaultapi.ResolveHead(vaultPath),
 			&lastRebuild,
 			&lastDiff,
 			0,
@@ -210,7 +228,6 @@ var _ = Describe("rebuildOrVerify", func() {
 		Expect(invalid).To(BeEmpty())
 		Expect(ok).To(BeTrue())
 		Expect(item.Status).To(Equal("completed"))
-		Expect(index.Idle(ctx)).To(BeTrue())
 	})
 })
 
