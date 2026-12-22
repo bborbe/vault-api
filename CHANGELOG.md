@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.94.0
 
 - feat: **setting an operator flag also sets `running: true` in the same page write, for tasks, goals and topics.** A `PATCH` with a set `flag`, and a task create or reopen carrying `flag_set_by: operator` or `legacy`, write both keys at once; the flag wins over a `running: false` in the same request. A page whose resulting status is `completed` or `aborted` gets no `running: true`. A `PATCH` that unsets `flag` now removes `flag_set_by` / `flag_set_at` instead of re-stamping them and leaves `running` alone unless the request sets it.
 
