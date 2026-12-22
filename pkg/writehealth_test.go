@@ -15,16 +15,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/gitrest"
 )
-
-type fakeWriteHealth struct {
-	stalled bool
-	reason  string
-}
-
-func (f *fakeWriteHealth) Stalled() (bool, string) {
-	return f.stalled, f.reason
-}
 
 var _ = Describe("Readiness write-stall signal", func() {
 	It("fails readiness while a git-rest round-trip is stalled", func() {
@@ -50,20 +42,19 @@ var _ = Describe("Readiness write-stall signal", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 		index.Verify()
 
-		health := &fakeWriteHealth{}
+		now := time.Date(2026, 12, 22, 20, 0, 0, 0, time.UTC)
+		health := gitrest.NewHealthWithClock(func() time.Time { return now })
 		index.SetWriteHealth(health)
 		Expect(index.Readiness().Ready).To(BeTrue())
 
-		health.stalled = true
-		health.reason = "put claim ref timed out after 10s"
+		health.Record("put claim ref", 10*time.Second, nil)
 		readiness := index.Readiness()
 		Expect(readiness.Ready).To(BeFalse())
 		Expect(readiness.WriteStall).To(BeTrue())
-		Expect(readiness.WriteStallReason).To(Equal("put claim ref timed out after 10s"))
+		Expect(readiness.WriteStallReason).To(ContainSubstring("put claim ref"))
 
-		// Control run: a healthy write path leaves readiness green again.
-		health.stalled = false
-		health.reason = ""
+		// Control run: the stall window expires and readiness turns green again.
+		now = now.Add(gitrest.DefaultWriteStallWindow + time.Second)
 		readiness = index.Readiness()
 		Expect(readiness.Ready).To(BeTrue())
 		Expect(readiness.WriteStall).To(BeFalse())

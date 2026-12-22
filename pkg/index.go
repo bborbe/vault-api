@@ -250,12 +250,12 @@ type Index struct {
 	// writeHealth reports whether the git-rest write/claim path is currently
 	// stalled. It is nil on an instance with no git-rest write path (local mode,
 	// tests), in which case Readiness ignores it.
-	writeHealth WriteHealth
+	writeHealth *gitrest.Health
 }
 
 // SetWriteHealth installs the git-rest write-path health signal Readiness
 // reports. It is called once at startup, before the readiness probe is served.
-func (i *Index) SetWriteHealth(health WriteHealth) {
+func (i *Index) SetWriteHealth(health *gitrest.Health) {
 	i.mu.Lock()
 	i.writeHealth = health
 	i.mu.Unlock()

@@ -19,17 +19,9 @@ import (
 	. "github.com/onsi/gomega"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/handler"
 )
-
-type fakeWriteHealth struct {
-	stalled bool
-	reason  string
-}
-
-func (f *fakeWriteHealth) Stalled() (bool, string) {
-	return f.stalled, f.reason
-}
 
 var _ = Describe("Readiness write-stall signal", func() {
 	const secret = "test-secret"
@@ -57,7 +49,8 @@ var _ = Describe("Readiness write-stall signal", func() {
 		}, fakeMetrics{})
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		health := &fakeWriteHealth{stalled: true, reason: "put claim ref timed out after 10s"}
+		now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		health := gitrest.NewHealthWithClock(func() time.Time { return now })
 		index.SetWriteHealth(health)
 
 		clock := libtime.NewCurrentDateTime()
@@ -84,14 +77,19 @@ var _ = Describe("Readiness write-stall signal", func() {
 		}
 
 		recorder, body := call()
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(body.Ready).To(BeTrue())
+		Expect(body.WriteStall).To(BeFalse())
+
+		health.Record("put claim ref", 10*time.Second, nil)
+		recorder, body = call()
 		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
 		Expect(body.Ready).To(BeFalse())
 		Expect(body.WriteStall).To(BeTrue())
-		Expect(body.WriteStallReason).To(ContainSubstring("timed out"))
+		Expect(body.WriteStallReason).To(ContainSubstring("put claim ref"))
 
-		// Control run: a healthy write path answers 200 ready again.
-		health.stalled = false
-		health.reason = ""
+		// Control run: the stall window expires and readiness turns green again.
+		now = now.Add(gitrest.DefaultWriteStallWindow + time.Second)
 		recorder, body = call()
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(body.Ready).To(BeTrue())
