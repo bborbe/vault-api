@@ -76,11 +76,28 @@ type OpenTaskKey struct {
 }
 
 // Metrics is the instrumentation the storage decorator and the index write to.
+// It composes one narrow interface per concern, so a consumer depends only on
+// the methods it uses.
 //
 //counterfeiter:generate -o ../mocks/metrics.go --fake-name Metrics . Metrics
 type Metrics interface {
+	FileReadMetrics
+	OpenTaskMetrics
+	GitRestWriteMetrics
+}
+
+// FileReadMetrics counts vault file reads, by read kind.
+type FileReadMetrics interface {
 	AddFileReads(kind string, count int64)
+}
+
+// OpenTaskMetrics publishes the open-task gauge series.
+type OpenTaskMetrics interface {
 	SetOpenTasks(counts map[OpenTaskKey]int)
+}
+
+// GitRestWriteMetrics publishes the git-rest write-path health signal.
+type GitRestWriteMetrics interface {
 	// SetGitRestWriteStalled publishes whether the git-rest write path is
 	// currently stalled (1) or healthy (0). It is a dependency-level gauge, not
 	// a readiness gate: a single replica draining on a transient git-rest
