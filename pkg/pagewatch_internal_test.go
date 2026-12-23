@@ -71,3 +71,21 @@ var _ = Describe("scanPageDir fallback", func() {
 		Expect(fp).To(Equal(Fingerprint{}))
 	})
 })
+
+var _ = Describe("ScanPageStateHint", func() {
+	It("builds the same state as ScanPageState with a capacity hint", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		Expect(os.MkdirAll(filepath.Join(root, "T"), 0o750)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(root, "G"), 0o750)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(root, "T", "a.md"), []byte("one"), 0o600)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(root, "G", "g.md"), []byte("two"), 0o600)).To(Succeed())
+		cfg := Config{VaultPath: root, TasksDir: "T", GoalsDir: "G"}
+
+		state, err := ScanPageState(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+		hinted, err := ScanPageStateHint(ctx, cfg, len(state))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(hinted).To(Equal(state))
+	})
+})

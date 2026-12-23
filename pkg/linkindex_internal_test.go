@@ -106,3 +106,25 @@ var _ = Describe("LinkIndex refresh reads", func() {
 		Expect(fmt.Sprintf("%p", after.files)).To(Equal(fmt.Sprintf("%p", before.files)))
 	})
 })
+
+var _ = Describe("LinkIndex deleted page reads", func() {
+	It("re-reads zero entries when a page is deleted", func() {
+		ctx := context.Background()
+		vaultPath := GinkgoT().TempDir()
+		write := func(rel, body string) {
+			full := filepath.Join(vaultPath, filepath.FromSlash(rel))
+			Expect(os.MkdirAll(filepath.Dir(full), 0o700)).To(Succeed())
+			Expect(os.WriteFile(full, []byte(body), 0o600)).To(Succeed())
+		}
+		write("25 Tasks/Gone.md", "See [[Target]].\n")
+		write("24 Goals/Target.md", "Goal.\n")
+		var reads []string
+		index := NewLinkIndex(Config{VaultPath: vaultPath, VaultName: "fixture"})
+		index.readHook = func(rel string) { reads = append(reads, rel) }
+		Expect(index.Refresh(ctx)).To(Succeed())
+		reads = nil
+		Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks", "Gone.md"))).To(Succeed())
+		Expect(index.Refresh(ctx)).To(Succeed())
+		Expect(reads).To(BeEmpty())
+	})
+})

@@ -447,3 +447,46 @@ var _ = Describe("listCache row reuse", func() {
 		Expect(cache.rowMarshals).To(Equal(int64(3)))
 	})
 })
+
+var _ = Describe("listCache row cache bounds", func() {
+	It("never stores a row set for an empty result", func() {
+		cache := newListCache()
+		for i := 0; i < 1000; i++ {
+			body, ok := cache.marshalTaskPart(
+				taskRowCacheKey(0, map[string]struct{}{"title": {}, strconv.Itoa(i): {}}),
+				nil,
+				nil,
+			)
+			Expect(ok).To(BeTrue())
+			Expect(string(body)).To(Equal("[]"))
+		}
+		Expect(cache.rowTotalBytes).To(Equal(0))
+		Expect(cache.rowSets).To(BeEmpty())
+	})
+
+	It("counts each row's key and overhead against the row budget", func() {
+		cache := newListCache()
+		first := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		items := []vaultapi.TaskItem{
+			{ID: "a", Path: "25 Tasks/A.md", Title: "Alpha", UpdatedAt: &first},
+		}
+		_, ok := cache.marshalTaskPart("rows", items, nil)
+		Expect(ok).To(BeTrue())
+		row := cache.rowSets["rows"].rows["25 Tasks/A.md"]
+		Expect(cache.rowTotalBytes).To(Equal(
+			len(row.body) + len("25 Tasks/A.md") + rowCacheEntryOverhead,
+		))
+	})
+
+	It("caps the number of row sets kept", func() {
+		cache := newListCache()
+		for i := 0; i < listCacheMaxRowSets+50; i++ {
+			cache.storeRowSet(strconv.Itoa(i), &rowSet{
+				rows: map[string]cachedRow{"a": {body: []byte("x")}},
+				size: 1,
+			})
+		}
+		Expect(len(cache.rowSets)).To(BeNumerically("<=", listCacheMaxRowSets))
+		Expect(cache.rowTotalBytes).To(BeNumerically("<=", cache.maxRowBytes))
+	})
+})
