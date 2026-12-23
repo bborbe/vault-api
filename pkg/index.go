@@ -2698,6 +2698,13 @@ func (i *Index) filterTasks(filter TaskFilter) []TaskItem {
 // matchingTaskIndexes returns the positions of the tasks matching filter, in
 // slice order. The caller holds i.mu (read or write).
 func (i *Index) matchingTaskIndexes(filter TaskFilter) []int {
+	indexes := i.matchingIndexes(i.filterSets(filter))
+	return i.filterTaskIndexes(indexes, filter)
+}
+
+// filterSets collects the lookup sets filter narrows by; matchingIndexes
+// intersects them.
+func (i *Index) filterSets(filter TaskFilter) []map[int]struct{} {
 	sets := make([]map[int]struct{}, 0, 8)
 	if filter.Assignee != "" {
 		sets = append(sets, i.taskSets.assignee[filter.Assignee])
@@ -2723,7 +2730,12 @@ func (i *Index) matchingTaskIndexes(filter TaskFilter) []int {
 	if filter.ShortID != "" {
 		sets = append(sets, i.taskSets.shortID[filter.ShortID])
 	}
-	indexes := i.matchingIndexes(sets)
+	return sets
+}
+
+// filterTaskIndexes applies the per-row predicates matchingIndexes cannot
+// answer from lookup sets. The caller holds i.mu (read or write).
+func (i *Index) filterTaskIndexes(indexes []int, filter TaskFilter) []int {
 	if filter.UpdatedSince == nil && filter.Flag == nil && filter.Running == nil && !filter.DueNow {
 		return indexes
 	}

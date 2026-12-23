@@ -112,7 +112,11 @@ var _ = Describe("chunked task list encoding", func() {
 		for i := 0; i < 5; i++ {
 			Expect(os.WriteFile(
 				tasksDir+"/Task"+string(rune('A'+i))+".md",
-				[]byte("---\ntitle: T"+string(rune('A'+i))+"\nstatus: next\nphase: planning\nassignee: bborbe\n---\n\nBody\n"),
+				[]byte(
+					"---\ntitle: T"+string(
+						rune('A'+i),
+					)+"\nstatus: next\nphase: planning\nassignee: bborbe\n---\n\nBody\n",
+				),
 				0o600,
 			)).To(Succeed())
 		}
@@ -137,7 +141,11 @@ var _ = Describe("chunked task list encoding", func() {
 		tasks, indexes, _, rowGen, ok := index.TaskPartRows(filter, 0)
 		Expect(ok).To(BeTrue())
 		Expect(rowGen).To(Equal(gen))
-		newBody, ok := marshalTaskPartRows(tasks, indexes, map[string]struct{}{"id": {}, "title": {}})
+		newBody, ok := marshalTaskPartRows(
+			tasks,
+			indexes,
+			map[string]struct{}{"id": {}, "title": {}},
+		)
 		Expect(ok).To(BeTrue())
 		Expect(newBody).To(Equal(oldBody))
 	})
