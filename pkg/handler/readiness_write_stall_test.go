@@ -26,7 +26,7 @@ import (
 var _ = Describe("Readiness write-stall signal", func() {
 	const secret = "test-secret"
 
-	It("answers 503 while the git-rest write path is stalled and 200 when healthy", func() {
+	It("keeps /readiness 200 through a sustained write stall and reports it in the body", func() {
 		ctx := context.Background()
 		root := GinkgoT().TempDir()
 		Expect(os.MkdirAll(filepath.Join(root, "25 Tasks"), 0o700)).To(Succeed())
@@ -81,14 +81,25 @@ var _ = Describe("Readiness write-stall signal", func() {
 		Expect(body.Ready).To(BeTrue())
 		Expect(body.WriteStall).To(BeFalse())
 
+		// One slow call is not a sustained stall.
 		health.Record("put claim ref", 10*time.Second, nil)
 		recorder, body = call()
-		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
-		Expect(body.Ready).To(BeFalse())
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(body.Ready).To(BeTrue())
+		Expect(body.WriteStall).To(BeFalse())
+
+		// A sustained stall is reported in the body while /readiness stays 200,
+		// so the only replica is not drained from its Service endpoints.
+		for i := 1; i < gitrest.DefaultWriteStallMinStalls; i++ {
+			health.Record("put claim ref", 10*time.Second, nil)
+		}
+		recorder, body = call()
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(body.Ready).To(BeTrue())
 		Expect(body.WriteStall).To(BeTrue())
 		Expect(body.WriteStallReason).To(ContainSubstring("put claim ref"))
 
-		// Control run: the stall window expires and readiness turns green again.
+		// Control run: the stall window expires and the signal clears.
 		now = now.Add(gitrest.DefaultWriteStallWindow + time.Second)
 		recorder, body = call()
 		Expect(recorder.Code).To(Equal(http.StatusOK))
