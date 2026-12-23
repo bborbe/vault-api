@@ -33,20 +33,53 @@ var _ = Describe("Health", func() {
 		Expect(reason).To(BeEmpty())
 	})
 
-	It("reports a slow round-trip as stalled and clears it after the window", func() {
+	It("does not report one slow round-trip as stalled", func() {
 		health.Record("put claim ref", gitrest.DefaultWriteStallThreshold, nil)
 
 		stalled, reason := health.Stalled()
-		Expect(stalled).To(BeTrue())
-		Expect(reason).To(ContainSubstring("put claim ref"))
+		Expect(stalled).To(BeFalse())
+		Expect(reason).To(BeEmpty())
+	})
 
-		now = now.Add(gitrest.DefaultWriteStallWindow)
-		stalled, _ = health.Stalled()
+	It("does not report one timed-out round-trip as stalled", func() {
+		health.Record("list claim refs", time.Millisecond, context.DeadlineExceeded)
+
+		stalled, _ := health.Stalled()
 		Expect(stalled).To(BeFalse())
 	})
 
-	It("reports a timed-out round-trip as stalled", func() {
+	It(
+		"reports stalled once enough slow round-trips land inside the window and clears after the window",
+		func() {
+			for i := 0; i < gitrest.DefaultWriteStallMinStalls; i++ {
+				health.Record("put claim ref", gitrest.DefaultWriteStallThreshold, nil)
+			}
+
+			stalled, reason := health.Stalled()
+			Expect(stalled).To(BeTrue())
+			Expect(reason).To(ContainSubstring("put claim ref"))
+			Expect(reason).To(ContainSubstring("stalled round-trips"))
+
+			now = now.Add(gitrest.DefaultWriteStallWindow)
+			stalled, _ = health.Stalled()
+			Expect(stalled).To(BeFalse())
+		},
+	)
+
+	It("does not accumulate slow round-trips spread beyond the window", func() {
+		health.Record("put claim ref", gitrest.DefaultWriteStallThreshold, nil)
+		health.Record("put claim ref", gitrest.DefaultWriteStallThreshold, nil)
+		now = now.Add(gitrest.DefaultWriteStallWindow + time.Second)
+		health.Record("put claim ref", gitrest.DefaultWriteStallThreshold, nil)
+
+		stalled, _ := health.Stalled()
+		Expect(stalled).To(BeFalse())
+	})
+
+	It("counts timed-out round-trips toward the sustained stall", func() {
+		health.Record("put claim ref", gitrest.DefaultWriteStallThreshold, nil)
 		health.Record("list claim refs", time.Millisecond, context.DeadlineExceeded)
+		health.Record("put claim ref", time.Millisecond, context.DeadlineExceeded)
 
 		stalled, reason := health.Stalled()
 		Expect(stalled).To(BeTrue())
@@ -61,7 +94,9 @@ var _ = Describe("Health", func() {
 	})
 
 	It("keeps the stall reported after a later fast answer until the window expires", func() {
-		health.Record("put claim ref", 10*time.Second, nil)
+		for i := 0; i < gitrest.DefaultWriteStallMinStalls; i++ {
+			health.Record("put claim ref", 10*time.Second, nil)
+		}
 		health.Record("list claim refs", time.Millisecond, nil)
 
 		stalled, _ := health.Stalled()
@@ -72,21 +107,36 @@ var _ = Describe("Health", func() {
 		Expect(stalled).To(BeFalse())
 	})
 
-	It("reports an in-flight round-trip past the threshold as stalled", func() {
+	It("does not report one in-flight round-trip past the threshold as stalled", func() {
 		finish := health.Start("put claim ref")
+		now = now.Add(gitrest.DefaultWriteStallThreshold)
+
+		stalled, _ := health.Stalled()
+		Expect(stalled).To(BeFalse())
+
+		finish(nil)
+	})
+
+	It("reports stalled once enough round-trips are in flight past the threshold", func() {
+		finishes := make([]func(error), 0, gitrest.DefaultWriteStallMinStalls)
+		for i := 0; i < gitrest.DefaultWriteStallMinStalls; i++ {
+			finishes = append(finishes, health.Start("put claim ref"))
+		}
 		now = now.Add(gitrest.DefaultWriteStallThreshold)
 
 		stalled, reason := health.Stalled()
 		Expect(stalled).To(BeTrue())
 		Expect(reason).To(ContainSubstring("in flight"))
 
-		finish(nil)
+		for _, finish := range finishes {
+			finish(nil)
+		}
 		now = now.Add(gitrest.DefaultWriteStallWindow + time.Second)
 		stalled, _ = health.Stalled()
 		Expect(stalled).To(BeFalse())
 	})
 
-	It("records a slow git-rest round-trip made by the client", func() {
+	It("records a slow git-rest round-trip made by the client only after a sustained run", func() {
 		server := httptest.NewServer(http.HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
 				time.Sleep(100 * time.Millisecond)
@@ -96,12 +146,19 @@ var _ = Describe("Health", func() {
 		))
 		defer server.Close()
 
-		bounded := gitrest.NewHealthWithBounds(50*time.Millisecond, 500*time.Millisecond)
+		bounded := gitrest.NewHealthWithBounds(50*time.Millisecond, 5*time.Second)
 		client := gitrest.NewClient(server.URL, "", server.Client(), gitrest.WithHealth(bounded))
 		Expect(client.WriteFile(
 			context.Background(), "25 Tasks/Alpha Task.md", []byte("x"),
 		)).To(Succeed())
+		stalled, _ := bounded.Stalled()
+		Expect(stalled).To(BeFalse())
 
+		for i := 1; i < gitrest.DefaultWriteStallMinStalls; i++ {
+			Expect(client.WriteFile(
+				context.Background(), "25 Tasks/Alpha Task.md", []byte("x"),
+			)).To(Succeed())
+		}
 		stalled, reason := bounded.Stalled()
 		Expect(stalled).To(BeTrue())
 		Expect(reason).To(ContainSubstring("write file"))

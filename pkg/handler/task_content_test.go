@@ -41,6 +41,8 @@ func (m *countingMetrics) AddFileReads(kind string, count int64) {
 
 func (m *countingMetrics) SetOpenTasks(map[vaultapi.OpenTaskKey]int) {}
 
+func (m *countingMetrics) SetGitRestWriteStalled(bool) {}
+
 var _ = Describe("Task content endpoints", func() {
 	const secret = "test-secret"
 	const contentBody = "## Notes\n\nwritten by the API\n"

@@ -3176,15 +3176,20 @@ func (i *Index) Readiness() Readiness {
 	readiness.IndexLagging = readiness.RepoHead != "" &&
 		readiness.Head != "" &&
 		readiness.RepoHead != readiness.Head
-	// A stalled git-rest write path is its own not-ready condition: the tree is
-	// fresh and the index verified while every claim and write blocks, so without
-	// this check the readiness probe stays green through the stall.
+	// A stalled git-rest write path is a separate signal, not a readiness
+	// failure: vault-api runs one replica per vault with its index in memory, so
+	// a 503 drains the only Service endpoint and turns a git-rest slowdown into
+	// caller timeouts while the pod still serves reads. Ready keeps answering
+	// the index/tree freshness question; the stall is reported in the body
+	// (write_stall, write_stall_reason), on the vault_api_gitrest_write_stalled
+	// gauge and as a warning log when it crosses the sustained threshold.
 	if writeHealth != nil {
-		if stalled, reason := writeHealth.Stalled(); stalled {
-			readiness.Ready = false
+		stalled, reason := writeHealth.Stalled()
+		if stalled {
 			readiness.WriteStall = true
 			readiness.WriteStallReason = reason
 		}
+		i.metrics.SetGitRestWriteStalled(stalled)
 	}
 	return readiness
 }

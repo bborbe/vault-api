@@ -20,6 +20,8 @@ func (noopMetrics) AddFileReads(string, int64) {}
 
 func (noopMetrics) SetOpenTasks(map[OpenTaskKey]int) {}
 
+func (noopMetrics) SetGitRestWriteStalled(bool) {}
+
 // UnavailableLine is the log token that names a configured vault whose index
 // could not be built. It is a fixed shape so an operator and a probe can grep it:
 // an attached vault that fails silently would make its rows vanish from every
