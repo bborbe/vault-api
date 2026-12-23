@@ -58,6 +58,11 @@ type LinkIndex struct {
 	head     string
 	lastWalk time.Time
 	seen     map[string]struct{}
+
+	// readHook, when set, observes every page path Refresh actually reads and
+	// parses. A refresh that reuses an unchanged entry does not call it. Nil in
+	// production; tests set it to count per-entry re-reads. Guarded by buildMu.
+	readHook func(rel string)
 }
 
 // linkSnapshot is the index's published state. The maps are replaced on each
@@ -120,9 +125,15 @@ func (i *LinkIndex) Refresh(ctx context.Context) error {
 // refreshLocked is one build. The caller holds buildMu, which is what makes
 // Ensure's second Built() check authoritative.
 func (i *LinkIndex) refreshLocked(ctx context.Context) error {
-	files, err := i.refreshFiles(ctx, i.snapshot().files)
+	previous := i.snapshot()
+	files, changed, err := i.refreshFiles(ctx, previous.files)
 	if err != nil {
 		return err
+	}
+	if !changed && previous.built {
+		// Nothing in the tree moved: the published maps already answer the same
+		// link questions, so skip rebuilding them and skip the swap.
+		return nil
 	}
 	names, inbound := linkMaps(files)
 
@@ -142,7 +153,7 @@ func (i *LinkIndex) refreshLocked(ctx context.Context) error {
 func (i *LinkIndex) refreshFiles(
 	ctx context.Context,
 	previous map[string]fileLinks,
-) (map[string]fileLinks, error) {
+) (map[string]fileLinks, bool, error) {
 	if previous == nil || i.head == "" || time.Since(i.lastWalk) >= linkFullWalkInterval {
 		return i.fullWalk(ctx, previous)
 	}
@@ -150,7 +161,7 @@ func (i *LinkIndex) refreshFiles(
 	if head == "" {
 		return i.fullWalk(ctx, previous)
 	}
-	files, err := i.updateChanged(ctx, previous, i.head)
+	files, changed, err := i.updateChanged(ctx, previous, i.head)
 	if err != nil {
 		glog.V(2).Infof(
 			"link index: changed-set refresh of %q failed, walking: %v",
@@ -160,7 +171,7 @@ func (i *LinkIndex) refreshFiles(
 		return i.fullWalk(ctx, previous)
 	}
 	i.head = head
-	return files, nil
+	return files, changed, nil
 }
 
 // fullWalk walks the whole vault and resets the incremental base. The head is
@@ -171,21 +182,21 @@ func (i *LinkIndex) refreshFiles(
 func (i *LinkIndex) fullWalk(
 	ctx context.Context,
 	previous map[string]fileLinks,
-) (map[string]fileLinks, error) {
+) (map[string]fileLinks, bool, error) {
 	head := ResolveHead(i.cfg.VaultPath)
-	files, err := i.readTree(ctx, previous)
+	files, changed, err := i.readTree(ctx, previous)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	i.head = head
 	i.lastWalk = time.Now()
 	i.seen = nil
 	if head != "" {
-		if changed, changedErr := changedLinkPaths(ctx, i.cfg.VaultPath, head); changedErr == nil {
-			i.seen = linkPathSet(changed)
+		if paths, pathsErr := changedLinkPaths(ctx, i.cfg.VaultPath, head); pathsErr == nil {
+			i.seen = linkPathSet(paths)
 		}
 	}
-	return files, nil
+	return files, changed, nil
 }
 
 // updateChanged applies the files git reports changed since base to a copy of
@@ -198,14 +209,14 @@ func (i *LinkIndex) updateChanged(
 	ctx context.Context,
 	previous map[string]fileLinks,
 	base string,
-) (map[string]fileLinks, error) {
-	changed, err := changedLinkPaths(ctx, i.cfg.VaultPath, base)
+) (map[string]fileLinks, bool, error) {
+	changedPaths, err := changedLinkPaths(ctx, i.cfg.VaultPath, base)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	current := linkPathSet(changed)
-	work := make([]string, 0, len(changed)+len(i.seen))
-	work = append(work, changed...)
+	current := linkPathSet(changedPaths)
+	work := make([]string, 0, len(changedPaths)+len(i.seen))
+	work = append(work, changedPaths...)
 	for rel := range i.seen {
 		if _, ok := current[rel]; ok {
 			continue
@@ -214,20 +225,32 @@ func (i *LinkIndex) updateChanged(
 	}
 	sort.Strings(work)
 
+	if len(work) == 0 {
+		// Nothing moved since the last refresh: keep the previous map as it is
+		// instead of copying every entry into an identical one.
+		i.seen = nil
+		return previous, false, nil
+	}
+
 	files := make(map[string]fileLinks, len(previous)+len(work))
 	for rel, entry := range previous {
 		files[rel] = entry
 	}
 	root, err := os.OpenRoot(i.cfg.VaultPath)
 	if err != nil {
-		return nil, errors.Wrap(ctx, err, "open vault root for the link index")
+		return nil, false, errors.Wrap(ctx, err, "open vault root for the link index")
 	}
 	defer func() { _ = root.Close() }()
 
 	failed := make(map[string]struct{})
+	changed := false
 	for _, rel := range work {
-		if !applyChangedLink(root, rel, files, previous) {
+		ok, entryChanged := i.applyChangedLink(root, rel, files, previous)
+		if !ok {
 			failed[rel] = struct{}{}
+		}
+		if entryChanged {
+			changed = true
 		}
 	}
 	nextSeen := make(map[string]struct{}, len(current)+len(failed))
@@ -238,51 +261,59 @@ func (i *LinkIndex) updateChanged(
 		nextSeen[rel] = struct{}{}
 	}
 	i.seen = nextSeen
-	return files, nil
+	return files, changed, nil
 }
 
-// applyChangedLink updates files for one changed or ghost path. It returns false
-// when the path could not be applied (a read failure) so the caller retries it
-// on the next refresh instead of dropping the page permanently.
-func applyChangedLink(
+// applyChangedLink updates files for one changed or ghost path. It returns
+// ok=false when the path could not be applied (a read failure) so the caller
+// retries it on the next refresh instead of dropping the page permanently, and
+// changed=true when the entry was added, removed or differs from its previous
+// value, so the caller knows whether the published maps need rebuilding.
+func (i *LinkIndex) applyChangedLink(
 	root *os.Root,
 	rel string,
 	files map[string]fileLinks,
 	previous map[string]fileLinks,
-) bool {
+) (bool, bool) {
 	info, err := root.Lstat(rel)
 	if err != nil {
 		if stderrors.Is(err, fs.ErrNotExist) {
+			_, existed := files[rel]
 			delete(files, rel)
-			return true
+			return true, existed
 		}
 		glog.V(2).Infof("link index: stat page %s: %v", rel, err)
-		return false
+		return false, false
 	}
 	if info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+		_, existed := files[rel]
 		delete(files, rel)
-		return true
+		return true, existed
 	}
 	if known, ok := previous[rel]; ok &&
 		known.size == info.Size() && known.modTime == info.ModTime().UnixNano() {
 		files[rel] = known
-		return true
+		return true, false
 	}
 	raw, readErr := root.ReadFile(rel)
 	if readErr != nil {
+		_, existed := files[rel]
 		delete(files, rel)
 		if stderrors.Is(readErr, fs.ErrNotExist) {
-			return true
+			return true, existed
 		}
 		glog.V(2).Infof("link index: skip page %s: %v", rel, readErr)
-		return false
+		return false, existed
 	}
-	files[rel] = fileLinks{
+	i.recordRead(rel)
+	entry := fileLinks{
 		size:    info.Size(),
 		modTime: info.ModTime().UnixNano(),
 		targets: LinkTargets(string(raw)),
 	}
-	return true
+	files[rel] = entry
+	prev, existed := previous[rel]
+	return true, !existed || !sameFileLinks(prev, entry)
 }
 
 // linkPathSet turns a list of vault-relative paths into a set.
@@ -301,14 +332,15 @@ func linkPathSet(paths []string) map[string]struct{} {
 func (i *LinkIndex) readTree(
 	ctx context.Context,
 	previous map[string]fileLinks,
-) (map[string]fileLinks, error) {
+) (map[string]fileLinks, bool, error) {
 	root, err := os.OpenRoot(i.cfg.VaultPath)
 	if err != nil {
-		return nil, errors.Wrap(ctx, err, "open vault root for the link index")
+		return nil, false, errors.Wrap(ctx, err, "open vault root for the link index")
 	}
 	defer func() { _ = root.Close() }()
 
 	files := make(map[string]fileLinks, len(previous))
+	changed := false
 	err = filepath.WalkDir(i.cfg.VaultPath, func(p string, d fs.DirEntry, walkErr error) error {
 		// An unreadable entry is skipped rather than failing the walk: one
 		// permission problem must not blank the whole index.
@@ -329,15 +361,29 @@ func (i *LinkIndex) readTree(
 			files[rel] = entry
 			return nil
 		}
-		if entry, read := readEntry(root, rel, d); read {
+		if entry, read := i.readEntry(root, rel, d); read {
 			files[rel] = entry
+			if prev, existed := previous[rel]; !existed || !sameFileLinks(prev, entry) {
+				changed = true
+			}
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, errors.Wrap(ctx, err, "walk vault for the link index")
+		return nil, false, errors.Wrap(ctx, err, "walk vault for the link index")
 	}
-	return files, nil
+	if !changed && len(files) != len(previous) {
+		changed = true
+	}
+	if !changed {
+		for rel := range previous {
+			if _, ok := files[rel]; !ok {
+				changed = true
+				break
+			}
+		}
+	}
+	return files, changed, nil
 }
 
 // pageRelPath returns a markdown file's vault-relative slash path. A directory,
@@ -374,7 +420,7 @@ func reuseEntry(rel string, d fs.DirEntry, previous map[string]fileLinks) (fileL
 // readEntry reads one page and extracts its link targets. A read that fails is
 // skipped rather than failing the walk, for the same reason an unreadable entry
 // is.
-func readEntry(root *os.Root, rel string, d fs.DirEntry) (fileLinks, bool) {
+func (i *LinkIndex) readEntry(root *os.Root, rel string, d fs.DirEntry) (fileLinks, bool) {
 	info, err := d.Info()
 	if err != nil {
 		return fileLinks{}, false
@@ -384,11 +430,34 @@ func readEntry(root *os.Root, rel string, d fs.DirEntry) (fileLinks, bool) {
 		glog.V(2).Infof("link index: skip page %s: %v", rel, readErr)
 		return fileLinks{}, false
 	}
+	i.recordRead(rel)
 	return fileLinks{
 		size:    info.Size(),
 		modTime: info.ModTime().UnixNano(),
 		targets: LinkTargets(string(raw)),
 	}, true
+}
+
+// recordRead reports a page read and parse to the test hook, when one is set.
+func (i *LinkIndex) recordRead(rel string) {
+	if i.readHook != nil {
+		i.readHook(rel)
+	}
+}
+
+// sameFileLinks reports whether two entries carry the same stat and link
+// targets, so a refresh that re-read a page whose targets did not move knows
+// the published maps do not need rebuilding.
+func sameFileLinks(a, b fileLinks) bool {
+	if a.size != b.size || a.modTime != b.modTime || len(a.targets) != len(b.targets) {
+		return false
+	}
+	for idx := range a.targets {
+		if a.targets[idx] != b.targets[idx] {
+			return false
+		}
+	}
+	return true
 }
 
 // linkMaps builds the name→relative-path map and the target→inbound-set map

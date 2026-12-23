@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -388,5 +389,61 @@ var _ = Describe("writeTaskListBody fragments", func() {
 		Expect(jsonArrayInner([]byte(`[]`))).To(BeEmpty())
 		Expect(jsonArrayInner([]byte(`{"a":1}`))).To(BeNil())
 		Expect(jsonArrayInner([]byte(`[`))).To(BeNil())
+	})
+})
+
+var _ = Describe("listCache row reuse", func() {
+	It("re-encodes only the rows whose page mtime moved", func() {
+		cache := newListCache()
+		first := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		items := []vaultapi.TaskItem{
+			{ID: "a", Path: "25 Tasks/A.md", Title: "Alpha", UpdatedAt: &first},
+			{ID: "b", Path: "25 Tasks/B.md", Title: "Bravo", UpdatedAt: &first},
+		}
+
+		body, ok := cache.marshalTaskPart("k\x000", items, nil)
+		Expect(ok).To(BeTrue())
+		expected, err := json.Marshal(items)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(body).To(Equal(expected))
+		Expect(cache.rowMarshals).To(Equal(int64(2)))
+
+		// One page moved: only its row is re-encoded, the other is reused.
+		second := first.Add(time.Second)
+		items[1].UpdatedAt = &second
+		items[1].Title = "Bravo Two"
+		body, ok = cache.marshalTaskPart("k\x000", items, nil)
+		Expect(ok).To(BeTrue())
+		expected, err = json.Marshal(items)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(body).To(Equal(expected))
+		Expect(cache.rowMarshals).To(Equal(int64(3)))
+
+		// Nothing moved: every row is reused.
+		body, ok = cache.marshalTaskPart("k\x000", items, nil)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal(expected))
+		Expect(cache.rowMarshals).To(Equal(int64(3)))
+	})
+
+	It("reuses projected rows and always re-encodes a row with no mtime", func() {
+		cache := newListCache()
+		stamp := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+		fields := map[string]struct{}{"title": {}}
+		items := []vaultapi.TaskItem{
+			{ID: "a", Path: "25 Tasks/A.md", Title: "Alpha", UpdatedAt: &stamp},
+			{ID: "b", Path: "25 Tasks/B.md", Title: "Bravo"},
+		}
+
+		body, ok := cache.marshalTaskPart("p", items, fields)
+		Expect(ok).To(BeTrue())
+		Expect(string(body)).To(MatchJSON(`[{"title":"Alpha"},{"title":"Bravo"}]`))
+		Expect(cache.rowMarshals).To(Equal(int64(2)))
+
+		body, ok = cache.marshalTaskPart("p", items, fields)
+		Expect(ok).To(BeTrue())
+		Expect(string(body)).To(MatchJSON(`[{"title":"Alpha"},{"title":"Bravo"}]`))
+		// A has an mtime and is reused; B has none, so it is encoded again.
+		Expect(cache.rowMarshals).To(Equal(int64(3)))
 	})
 })

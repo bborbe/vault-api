@@ -101,8 +101,85 @@ func TreeIdle(ctx context.Context, cfg Config) bool {
 // a transient I/O error. A genuinely missing optional directory (a vault with no
 // topics dir) is tolerated and contributes nothing.
 func ScanPageState(ctx context.Context, cfg Config) (PageState, error) {
-	state, _, err := ScanPageStateAndFingerprint(ctx, cfg)
-	return state, err
+	return scanPageState(ctx, cfg, 0)
+}
+
+// ScanPageStateHint is ScanPageState with a capacity hint for the state map —
+// the previous scan's page count — so the steady-state backstop walk does not
+// grow and rehash the map on every tick. It computes no fingerprint and does
+// not sort the entries, since neither is observable through the map.
+func ScanPageStateHint(ctx context.Context, cfg Config, hint int) (PageState, error) {
+	return scanPageState(ctx, cfg, hint)
+}
+
+func scanPageState(ctx context.Context, cfg Config, hint int) (PageState, error) {
+	if _, err := os.Stat(cfg.VaultPath); err != nil {
+		return nil, err
+	}
+	state := make(PageState, hint)
+	for _, dir := range []string{cfg.TasksDir, cfg.GoalsDir, cfg.TopicsDir} {
+		if dir == "" {
+			continue
+		}
+		if err := scanPageDirState(ctx, state, cfg.VaultPath, dir); err != nil {
+			return nil, err
+		}
+	}
+	return state, nil
+}
+
+// scanPageDirState records every markdown page in one directory into state
+// without computing the directory fingerprint: the backstop scan only needs
+// the state map, so it skips the per-entry hash writes and the entry sort the
+// fingerprint requires.
+func scanPageDirState(
+	ctx context.Context,
+	state PageState,
+	vaultPath string,
+	dir string,
+) error {
+	entries, err := scanPageDirEntriesUnsorted(ctx, filepath.Join(vaultPath, dir))
+	if err != nil {
+		return err
+	}
+	prefix := pageStatePathPrefix(dir)
+	for i, entry := range entries {
+		if i%fingerprintCtxCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		state[prefix+entry.Name] = PageFileState{
+			Size:    entry.Size,
+			ModTime: entry.ModTime,
+		}
+	}
+	return nil
+}
+
+// pageStatePathPrefix returns the vault-relative path prefix for a page
+// directory, matching filepath.Join(dir, name) without cleaning per entry.
+func pageStatePathPrefix(dir string) string {
+	cleaned := filepath.Clean(dir)
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned + string(filepath.Separator)
+}
+
+// scanPageDirEntriesUnsorted lists one page directory's markdown pages without
+// sorting them. It uses the bulk scan when the platform has one and falls back
+// to os.ReadDir + one stat per page with the same error semantics as
+// scanPageDirEntries.
+func scanPageDirEntriesUnsorted(ctx context.Context, dirPath string) ([]fingerprintEntry, error) {
+	entries, err := bulkScanDirUnsorted(ctx, dirPath)
+	if err == nil {
+		return markdownPageEntries(ctx, entries)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return readPageDirEntries(ctx, dirPath)
 }
 
 // ScanPageStateAndFingerprint walks the three page directories once and returns
@@ -252,7 +329,7 @@ func scanPageDir(
 				return fp, err
 			}
 		}
-		state[filepath.Join(dir, entry.Name)] = PageFileState{
+		state[pageStatePathPrefix(dir)+entry.Name] = PageFileState{
 			Size:    entry.Size,
 			ModTime: entry.ModTime,
 		}
