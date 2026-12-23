@@ -1,7 +1,8 @@
 ---
-spec: ["001-task-file-lock"]
-status: draft
+status: approved
+spec: [001-task-file-lock]
 created: "2026-12-23T22:45:00Z"
+queued: "2026-12-23T21:38:57Z"
 ---
 
 # Git-rest lock client
@@ -188,22 +189,21 @@ Cover:
 
 4.3 Non-2xx answers are `*LockError` with the exact status and raw body:
 - 409 `LOCK_HELD` body with `lock_id`/`lock_valid_until`/`lock_keys` sibling to `error` → `errors.As` finds `*LockError`, `StatusCode == 409`, `Body` byte-identical to the server's body, and `errors.Is(err, ErrLockUpstream)` is false.
-- 409 `LOCK_CONFLICT`, 409 `LOCK_ID_MISMATCH`, 422 `MISSING_FRONTMATTER`, 404, 400, 500, 503 → same classification with the exact status and body.
+- 409 `LOCK_CONFLICT`, 409 `LOCK_ID_MISMATCH`, 422 `MISSING_FRONTMATTER`, 404, 400, 500, 503 → same classification with the exact status and body (a 500 answer is a `*LockError` with status 500 and the raw body — the handler maps it to `503 LOCK_UPSTREAM_FAILED` in the next prompt).
 
 4.4 Upstream failures return `ErrLockUpstream` with a zero-value result (assert the returned struct is zero, not a partial answer):
 - closed server (connection refused / dial error).
 - a short-timeout HTTP client against a handler that sleeps longer than the timeout.
 - a caller context that expires (`context.WithTimeout`) before the server answers — returns an upstream failure, never a 200.
-- a 200 with a non-JSON body, a 200 missing `head_sha`, and a 200 with `lock_id` empty and `lock_valid_until` set (the last one on `ReadLock`; also assert take's missing `head_sha`/empty `lock_id` and release's missing `head_sha`).
-- a 500 answer returns a `*LockError` with status 500 and the raw body (the handler maps it to `503 LOCK_UPSTREAM_FAILED` in the next prompt).
+- a 200 with a non-JSON body, a 200 missing `head_sha`, and a 200 with `lock_id` empty and `lock_valid_until` set (the last one on `ReadLock`; also assert take's missing `head_sha`/empty `lock_id` and release's missing `head_sha`). A `null` 200 body fails validation at the `head_sha` check (json.Unmarshal accepts `null` as a zero struct), so assert it returns an upstream failure too.
 
 4.5 Timeouts:
-- A take against a test server that answers after 15 s returns `200` (not an upstream failure) when the lock client is built with `lockTimeout = 60 * time.Second` (the test takes ~15 s).
+- A take against a test server that answers after 15 s returns `200` (not an upstream failure) when the base `httpClient` has `Timeout: 5 * time.Second` and the lock client is built with `lockTimeout = 60 * time.Second` (the test takes ~15 s; the short base timeout proves the lock client overrides the timeout with `lockTimeout`).
 - A read against a test server that never answers returns an upstream failure after ~10 s when the read `httpClient` has `Timeout: 10 * time.Second` (the test takes ~10 s).
 
 4.6 Write-stall tracker:
-- With a `Health` built via `gitrest.NewHealthWithBounds(10*time.Millisecond, time.Minute)` and a lock client built WITHOUT `WithHealth`, three takes that each exceed the short threshold (e.g. server sleeps 30 ms) leave `health.Stalled()` false.
-- A control lock client built WITH `WithHealth(health)` and the same three slow takes flips `health.Stalled()` to true — this proves the assertion above can fail.
+- With a `Health` built via `gitrest.NewHealthWithBounds(10*time.Millisecond, time.Minute)` and a lock client built WITHOUT `WithHealth`, three takes that each exceed the short threshold (e.g. server sleeps 30 ms) leave the stalled flag from `stalled, _ := health.Stalled()` false.
+- A control lock client built WITH `WithHealth(health)` and the same three slow takes flips `stalled, _ := health.Stalled()` to true — this proves the assertion above can fail.
 
 </requirements>
 

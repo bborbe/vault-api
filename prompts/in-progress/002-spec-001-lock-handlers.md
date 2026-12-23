@@ -1,7 +1,8 @@
 ---
-spec: ["001-task-file-lock"]
-status: draft
+status: approved
+spec: [001-task-file-lock]
 created: "2026-12-23T22:45:00Z"
+queued: "2026-12-23T21:39:01Z"
 ---
 
 # Task lock handlers behind the lock-enabled flag
@@ -165,9 +166,9 @@ LockEnabled bool             `required:"false" arg:"lock-enabled" env:"LOCK_ENAB
 LockTimeout libtime.Duration `required:"false" arg:"lock-timeout" env:"LOCK_TIMEOUT" usage:"HTTP client timeout for lock take and release (git-rest may run up to 5 fetch-and-push attempts); must be longer than 0" default:"60s"`
 ```
 
-4.2 Add `func (a *application) validateLockConfig() error` returning a wrapped error (`errors.Wrapf(ctx, ...)` or equivalent) when `a.LockTimeout.Duration() <= 0`, nil otherwise; call it at the very top of `boot(ctx, gate)` before building the index or opening anything, so a non-positive timeout is a startup error.
+4.2 Add `func (a *application) validateLockConfig(ctx context.Context) error` returning `errors.Wrapf(ctx, errors.Errorf("lock timeout must be > 0, got %s", a.LockTimeout.Duration()), "validate lock config")` when `a.LockTimeout.Duration() <= 0`, nil otherwise; call it as `a.validateLockConfig(ctx)` at the very top of `boot(ctx, gate)` before building the index or opening anything, so a non-positive timeout is a startup error.
 
-4.3 Add `func (a *application) lockClient() gitrest.LockClient` returning `gitrest.NewLockClient(a.GitRestURL, a.gitRestSecret(), gitRestHTTPClient(), a.LockTimeout.Duration())` — deliberately WITHOUT `a.gitRestOptions()`: the lock client must not be attached to the write-stall tracker, so a take or release lasting up to the lock timeout never counts as a stalled round-trip and `/readiness`'s `write_stall` is unchanged by lock traffic. Add a comment saying so.
+4.3 Add `func (a *application) lockClient() gitrest.LockClient` returning `gitrest.NewLockClient(a.GitRestURL, a.gitRestSecret(), gitRestHTTPClient(), a.LockTimeout.Duration())` — deliberately WITHOUT `a.gitRestOptions()`: the lock client must not be attached to the write-stall tracker, so a take or release lasting up to the lock timeout never counts as a stalled round-trip and `/readiness`'s `write_stall` is unchanged by lock traffic. Add a comment saying so. This omission is guarded mechanically (5.6 and the verification grep), not only by the comment.
 
 4.4 In `boot`, construct `lockClient := a.lockClient()` and replace the `handler.NewHandler(...)` call with `handler.NewHandlerWithLocks(..., handler.LockDeps{Client: lockClient, Enabled: a.LockEnabled}, changes)` passing the same existing arguments.
 
@@ -194,7 +195,7 @@ Ginkgo v2 / Gomega. New file `pkg/handler/lock_test.go` (package `handler_test`)
 - `POST` with each of: missing/empty `lock_cluster`, `lock_job`, `lock_id`, `lock_valid_until` or `lock_keys`; non-RFC3339 `lock_valid_until`; an empty string in `lock_keys`; an unknown JSON field → `400` `INVALID_BODY` and zero git-rest calls recorded.
 - `DELETE` without `lock_id` → `400` `INVALID_BODY` and zero calls.
 - unknown task id → `404` `NOT_FOUND` and zero calls.
-- a task row whose path is not a direct child of the tasks directory → `404` `NOT_FOUND` and zero calls: seed it via `index.UpsertTask` with a `domain.Page` whose `FilePath` is `<vault>/25 Tasks/Archive/Sub.md` and `Name` `"Sub"` (or the equivalent the index accepts), then call the route by its id.
+- a task row whose path is not a direct child of the tasks directory → `404` `NOT_FOUND` and zero calls: seed it via `index.UpsertTask(ctx, domain.NewPage(map[string]any{"task_identifier": "sub-1", "status": "in_progress"}, domain.FileMetadata{Name: "Sub", FilePath: filepath.Join(vaultPath, "25 Tasks", "Archive", "Sub.md")}, domain.Content("---\ntask_identifier: sub-1\nstatus: in_progress\n---\nbody\n")))` (precedent: `pkg/handler/task_create_index_test.go`), then call the route by `sub-1`.
 - relayed byte-for-byte: `409 LOCK_HELD` (with sibling fields), `409 LOCK_CONFLICT`, `409 LOCK_ID_MISMATCH` on release — both when the `lock_id` differs and when the task file carries no lock fields (assert the fake client was still called and git-rest's body was relayed), `422 MISSING_FRONTMATTER`.
 - normalised: git-rest `404` → `404` `{"error":{"code":"NOT_FOUND",...}}`; git-rest `400` → `400` `{"error":{"code":"INVALID_BODY",...}}`; git-rest `500` and `503` → `503` `LOCK_UPSTREAM_FAILED`.
 
@@ -202,7 +203,7 @@ Ginkgo v2 / Gomega. New file `pkg/handler/lock_test.go` (package `handler_test`)
 
 5.5 AC6 (handler) — gateway gate: build the router with `NewHandlerWithLocks` enabled, a gateway secret, and the fake client; a lock call without `X-Gateway-Secret` answers `401` (the same status as any other `/api/v1/*` call without the header) and the fake client recorded zero calls; the same call with the header succeeds.
 
-5.6 `main_lock_internal_test.go`: `validateLockConfig()` returns an error for `LockTimeout` 0 and for a negative duration, nil for `60s`.
+5.6 `main_lock_internal_test.go`: `validateLockConfig(ctx)` returns an error for `LockTimeout` 0 and for a negative duration, nil for `60s`. Also a mechanical guard `TestLockClientNotInWriteStallTracker`: read `main.go`, extract the body of `func (a *application) lockClient`, and fail if it mentions `gitRestOptions` (the lock client must never be attached to the write-stall tracker).
 
 </requirements>
 
@@ -244,6 +245,7 @@ grep -q 'INVALID_BODY' pkg/handler/lock.go && echo ok
 grep -q 'NOT_FOUND' pkg/handler/lock.go && echo ok
 grep -q 'validateLockConfig' main.go && echo ok
 grep -q 'func (a \*application) lockClient' main.go && echo ok
+! grep -A8 'func (a \*application) lockClient' main.go | grep -q 'gitRestOptions' && echo ok
 ```
 
 Before you finish, re-run `<verification>` and confirm it passes; walk AC1, AC2 (handler half), AC4 (routes), AC5 and AC6 (handler gate) against the change.

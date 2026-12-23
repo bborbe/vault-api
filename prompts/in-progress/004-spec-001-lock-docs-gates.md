@@ -1,7 +1,8 @@
 ---
-spec: ["001-task-file-lock"]
-status: draft
+status: approved
+spec: [001-task-file-lock]
 created: "2026-12-23T22:45:00Z"
+queued: "2026-12-23T21:39:12Z"
 ---
 
 # Lock documentation, gates and memory measurement
@@ -25,7 +26,7 @@ Read before changing anything:
 
 - `specs/in-progress/001-task-file-lock.md` — AC8, Constraints (README/CHANGELOG, memory), Failure Modes (lock fields projected on 40,000 rows), Verification (container-executable and operator-executable rungs).
 - `prompts/1-spec-001-lock-client.md`, `prompts/2-spec-001-lock-handlers.md`, `prompts/3-spec-001-lock-list.md` — the implemented surface this prompt documents.
-- `README.md` — the `## Endpoints` table, `## Writes` table, `## Run` flags section, `## Persisted index` section and style (terse prose, backticked flags).
+- `README.md` — the `## Endpoints` table, `## Writes` table, `## Run` flags section, the `### Persisted index` subsection under `## Run`, and style (terse prose, backticked flags).
 - `CHANGELOG.md` — the top `## v0.94.5` section; the new `## Unreleased` heading goes above the newest version section.
 - `pkg/build_peak_allocation_test.go` — `buildPeakBaselineBytes`, `startPeakHeapSampler`, `readHeapObjects`, `gitCommitFixture`, `writePeakFixture`, the `TestBuildPeakAllocation` bar (`buildPeakBaselineBytes * 60 / 100`).
 - `pkg/index.go` — `Config.LockEnabled`, `NewIndex`, `Build`, `QueryTasks`.
@@ -68,7 +69,7 @@ Coding guides (in-container paths):
 
 ## 3. Memory measurement test — new file `pkg/lock_memory_test.go`
 
-3.1 Package `vaultapi_test`, plain `testing` (not Ginkgo). Add `TestLockMemory` that returns immediately with `t.Skip` unless the environment variable `LOCK_MEMORY_MEASURE=1` is set, so `go test ./pkg/...` in `make precommit` stays fast while the measurement is explicitly runnable.
+3.1 Package `vaultapi_test`, plain `testing` — a deliberate exception to `docs/dod.md`'s Ginkgo v2 rule, matching `pkg/build_peak_allocation_test.go` (which this test reuses helpers from). Add `TestLockMemory` that returns immediately with `t.Skip` unless the environment variable `LOCK_MEMORY_MEASURE=1` is set, so `go test ./pkg/...` in `make precommit` stays fast while the measurement is explicitly runnable.
 
 3.2 Fixture: generate a vault of 40,000 task pages committed to git, reusing the fixture pattern of `pkg/build_peak_allocation_test.go` (`gitCommitFixture`, a `storage.PageStorage`, `vaultapi.NewIndex`). Use a compact body so the fixture is practical; each page carries the five lock fields with short values, for example:
 
@@ -110,7 +111,7 @@ Run from the repository root inside the container:
 ```
 make precommit
 GOFLAGS=-buildvcs=false go test ./pkg -run TestBuildPeakAllocation -count=1 -v
-LOCK_MEMORY_MEASURE=1 GOFLAGS=-buildvcs=false go test ./pkg -run TestLockMemory -count=1 -v
+LOCK_MEMORY_MEASURE=1 GOFLAGS=-buildvcs=false go test ./pkg -run TestLockMemory -count=1 -timeout 30m -v
 ```
 
 All must exit 0. Then every line must print `ok`:
