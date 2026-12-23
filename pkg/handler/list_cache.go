@@ -393,6 +393,7 @@ func (c *listCache) marshalTaskPart(
 	c.rowsMu.Unlock()
 
 	rows := make(map[string]cachedRow, len(items))
+	bodies := make([][]byte, len(items))
 	size := 0
 	for idx := range items {
 		item := &items[idx]
@@ -401,11 +402,14 @@ func (c *listCache) marshalTaskPart(
 			rowKey = item.ID
 		}
 		hasTime, updatedAt := rowVersion(item.UpdatedAt)
-		if old, ok := previous[rowKey]; ok &&
-			hasTime && old.hasUpdatedAt && old.updatedAt == updatedAt {
-			rows[rowKey] = old
-			size += len(old.body)
-			continue
+		if rowKey != "" {
+			if old, ok := previous[rowKey]; ok &&
+				hasTime && old.hasUpdatedAt && old.updatedAt == updatedAt {
+				rows[rowKey] = old
+				bodies[idx] = old.body
+				size += len(old.body)
+				continue
+			}
 		}
 		body, ok := marshalTaskRow(item, fields)
 		if !ok {
@@ -414,22 +418,20 @@ func (c *listCache) marshalTaskPart(
 		c.rowsMu.Lock()
 		c.rowMarshals++
 		c.rowsMu.Unlock()
-		rows[rowKey] = cachedRow{hasUpdatedAt: hasTime, updatedAt: updatedAt, body: body}
+		bodies[idx] = body
+		if rowKey != "" {
+			rows[rowKey] = cachedRow{hasUpdatedAt: hasTime, updatedAt: updatedAt, body: body}
+		}
 		size += len(body)
 	}
 
 	buf := make([]byte, 0, size+len(items)+1)
 	buf = append(buf, '[')
 	for idx := range items {
-		item := &items[idx]
-		rowKey := item.Path
-		if rowKey == "" {
-			rowKey = item.ID
-		}
 		if idx > 0 {
 			buf = append(buf, ',')
 		}
-		buf = append(buf, rows[rowKey].body...)
+		buf = append(buf, bodies[idx]...)
 	}
 	buf = append(buf, ']')
 
