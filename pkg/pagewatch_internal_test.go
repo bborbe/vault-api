@@ -89,3 +89,16 @@ var _ = Describe("ScanPageStateHint", func() {
 		Expect(hinted).To(Equal(state))
 	})
 })
+
+var _ = Describe("pageStatePathPrefix", func() {
+	It("matches filepath.Join for ordinary, cleaned and root directories", func() {
+		cases := []string{".", "T", "T/", "./T", "/", "a/b"}
+		for _, dir := range cases {
+			Expect(pageStatePathPrefix(dir)+"x.md").To(
+				Equal(filepath.Join(dir, "x.md")),
+				"dir %q",
+				dir,
+			)
+		}
+	})
+})

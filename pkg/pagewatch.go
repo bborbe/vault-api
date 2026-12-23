@@ -164,6 +164,9 @@ func pageStatePathPrefix(dir string) string {
 	if cleaned == "." {
 		return ""
 	}
+	if strings.HasSuffix(cleaned, string(filepath.Separator)) {
+		return cleaned
+	}
 	return cleaned + string(filepath.Separator)
 }
 

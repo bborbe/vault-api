@@ -135,10 +135,12 @@ func parseFields[T any](w http.ResponseWriter, query url.Values) (map[string]str
 	return wanted, true
 }
 
-// selectedProjectionFields resolves the served fields named by wanted once, so
-// a caller encoding many rows reuses one plan instead of walking the struct
-// metadata per row.
-func selectedProjectionFields[T any](wanted map[string]struct{}) []projectionField {
+// projectRows narrows every row to the named fields, preserving order.
+//
+// The field plan is resolved once per request and reused for every row, and the
+// row value is read through the slice element rather than copied into an
+// interface, so a list no longer walks the struct metadata per row.
+func projectRows[T any](items []T, wanted map[string]struct{}) []any {
 	plan := planFor[T]()
 	selected := make([]projectionField, 0, len(wanted))
 	for _, field := range plan.fields {
@@ -146,16 +148,6 @@ func selectedProjectionFields[T any](wanted map[string]struct{}) []projectionFie
 			selected = append(selected, field)
 		}
 	}
-	return selected
-}
-
-// projectRows narrows every row to the named fields, preserving order.
-//
-// The field plan is resolved once per request and reused for every row, and the
-// row value is read through the slice element rather than copied into an
-// interface, so a list no longer walks the struct metadata per row.
-func projectRows[T any](items []T, wanted map[string]struct{}) []any {
-	selected := selectedProjectionFields[T](wanted)
 	out := make([]any, 0, len(items))
 	values := reflect.ValueOf(items)
 	for i := 0; i < len(items); i++ {

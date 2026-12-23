@@ -9,12 +9,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"reflect"
-	"sort"
 	"strconv"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/golang/glog"
 
@@ -38,21 +34,6 @@ const (
 	// It exceeds the per-entry cap so one large part does not evict the small
 	// polled queries.
 	listCacheMaxTotalBytes = 192 << 20
-	// listCacheMaxRowBytes bounds the per-row JSON bytes kept for reuse across
-	// part rebuilds, counting each row's key and map overhead as well as its
-	// body. A page change bumps a vault's generation and the part is rebuilt;
-	// rows whose page mtime did not move are reused byte-for-byte, so only the
-	// changed rows are encoded. 64 MiB holds the largest current part
-	// (private-agent, 38k rows, ~42 MB) with headroom while remaining bounded.
-	listCacheMaxRowBytes = 64 << 20
-	// listCacheMaxRowSets bounds how many distinct row sets the cache keeps —
-	// one per (vault position, projection) — so a stream of tiny or empty sets
-	// cannot grow the map without bound even when their bytes fit the budget.
-	listCacheMaxRowSets = listCacheMaxEntries
-	// rowCacheEntryOverhead charges each cached row for its map key, its
-	// cachedRow header and the row-set key, so the byte budget reflects the
-	// memory the row cache actually holds.
-	rowCacheEntryOverhead = 64
 )
 
 // listCache memoises the serialised items of one task list query, keyed on the
@@ -75,31 +56,6 @@ type listCache struct {
 	// joins the flight for its part key and generation instead.
 	flightsMu sync.Mutex
 	flights   map[string]*listFlight
-
-	// rowsMu guards rowSets, rowOrder, rowTotalBytes and rowMarshals. A part
-	// rebuild reuses the encoded bytes of every row whose page mtime
-	// (UpdatedAt) did not move, so only the changed rows are marshalled.
-	rowsMu        sync.Mutex
-	rowSets       map[string]*rowSet
-	rowOrder      []string
-	rowTotalBytes int
-	maxRowBytes   int
-	rowMarshals   int64
-}
-
-// cachedRow is one task row's encoded JSON plus the page mtime it was encoded
-// at. UpdatedAt is the page's last-modified time, so an unchanged value means
-// the row's projection cannot have changed.
-type cachedRow struct {
-	hasUpdatedAt bool
-	updatedAt    int64
-	body         []byte
-}
-
-// rowSet holds the cached rows of one part key, keyed by the row's page path.
-type rowSet struct {
-	rows map[string]cachedRow
-	size int
 }
 
 // listFlight is one in-progress encode of a cache part, shared by every caller
@@ -134,10 +90,8 @@ func newListCache() *listCache {
 	return &listCache{
 		entries:       make(map[string]listCacheEntry),
 		flights:       make(map[string]*listFlight),
-		rowSets:       make(map[string]*rowSet),
 		maxEntryBytes: listCacheMaxEntryBytes,
 		maxTotalBytes: listCacheMaxTotalBytes,
-		maxRowBytes:   listCacheMaxRowBytes,
 	}
 }
 
@@ -355,11 +309,7 @@ func writeCachedTaskList(
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
-				body, ok := cache.marshalTaskPart(
-					taskRowCacheKey(pos, fields),
-					items,
-					fields,
-				)
+				body, ok := marshalTaskPart(items, fields)
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
@@ -390,165 +340,22 @@ func taskPartCacheKey(key string, pos int) string {
 	return key + "\x00" + strconv.Itoa(pos)
 }
 
-// taskRowCacheKey names the row cache for one index position and projection.
-// Rows are the same regardless of the query's filter or clock, so keying by the
-// position and the projection — not by the query — lets every filter and every
-// due=now instant reuse the same encoded rows and keeps the key space small.
-func taskRowCacheKey(pos int, fields map[string]struct{}) string {
-	if fields == nil {
-		return strconv.Itoa(pos) + "\x00*"
-	}
-	names := make([]string, 0, len(fields))
-	for name := range fields {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return strconv.Itoa(pos) + "\x00" + strings.Join(names, ",")
-}
-
-// marshalTaskPart serialises one index's rows for the query as a JSON array.
-// The caller stores the fragment under the generation the rows were read at.
-//
-// Rows whose page mtime (UpdatedAt) matches the previous build for the same
-// row-cache key reuse their encoded bytes, so a vault's generation bump — one
-// page changed — re-encodes that row instead of every row of the vault. An
-// empty result caches nothing, so a query that matches no rows never grows the
-// row cache.
-func (c *listCache) marshalTaskPart(
-	key string,
+// marshalTaskPart serialises one index's rows for the query. The caller stores
+// the fragment under the generation the rows were read at.
+func marshalTaskPart(
 	items []vaultapi.TaskItem,
 	fields map[string]struct{},
 ) ([]byte, bool) {
-	if len(items) == 0 {
-		return []byte("[]"), true
-	}
-	var selected []projectionField
+	var rows any = items
 	if fields != nil {
-		selected = selectedProjectionFields[vaultapi.TaskItem](fields)
+		rows = projectRows(items, fields)
 	}
-	c.rowsMu.Lock()
-	var previous map[string]cachedRow
-	previousSize := 0
-	if set, ok := c.rowSets[key]; ok {
-		previous = set.rows
-		previousSize = set.size
+	body, err := json.Marshal(rows)
+	if err != nil {
+		glog.Warningf("task list cache marshal failed: %v", err)
+		return nil, false
 	}
-	c.rowsMu.Unlock()
-
-	rows := make(map[string]cachedRow, len(previous)+len(items))
-	for rowKey, row := range previous {
-		rows[rowKey] = row
-	}
-	size := previousSize
-	bodySize := 0
-	bodies := make([][]byte, len(items))
-	values := reflect.ValueOf(items)
-	for idx := range items {
-		item := &items[idx]
-		rowKey := item.Path
-		if rowKey == "" {
-			rowKey = item.ID
-		}
-		hasTime, updatedAt := rowVersion(item.UpdatedAt)
-		if rowKey != "" {
-			if old, ok := rows[rowKey]; ok &&
-				hasTime && old.hasUpdatedAt && old.updatedAt == updatedAt {
-				bodies[idx] = old.body
-				bodySize += len(old.body)
-				continue
-			}
-		}
-		var row any = item
-		if fields != nil {
-			row = projectRowValue(values.Index(idx), selected)
-		}
-		body, err := json.Marshal(row)
-		if err != nil {
-			glog.Warningf("task list cache marshal failed: %v", err)
-			return nil, false
-		}
-		c.rowsMu.Lock()
-		c.rowMarshals++
-		c.rowsMu.Unlock()
-		bodies[idx] = body
-		bodySize += len(body)
-		if rowKey != "" {
-			if old, ok := rows[rowKey]; ok {
-				size -= len(old.body) + len(rowKey) + rowCacheEntryOverhead
-			}
-			rows[rowKey] = cachedRow{hasUpdatedAt: hasTime, updatedAt: updatedAt, body: body}
-			size += len(body) + len(rowKey) + rowCacheEntryOverhead
-		}
-	}
-
-	buf := make([]byte, 0, bodySize+len(items)+1)
-	buf = append(buf, '[')
-	for idx := range items {
-		if idx > 0 {
-			buf = append(buf, ',')
-		}
-		buf = append(buf, bodies[idx]...)
-	}
-	buf = append(buf, ']')
-
-	c.storeRowSet(key, &rowSet{rows: rows, size: size})
-	return buf, true
-}
-
-// rowVersion returns the page-mtime token a cached row is valid for. A page
-// without an mtime never matches a cached row, so its row is always re-encoded.
-func rowVersion(updatedAt *time.Time) (bool, int64) {
-	if updatedAt == nil {
-		return false, 0
-	}
-	return true, updatedAt.UnixNano()
-}
-
-// storeRowSet keeps one row cache under the byte and entry-count budgets,
-// evicting the oldest row sets when either is exceeded. A set larger than the
-// whole budget is not kept; its rows are simply encoded again on the next build.
-func (c *listCache) storeRowSet(key string, set *rowSet) {
-	if c.maxRowBytes <= 0 || set.size > c.maxRowBytes {
-		return
-	}
-	c.rowsMu.Lock()
-	defer c.rowsMu.Unlock()
-	if c.rowSets == nil {
-		c.rowSets = make(map[string]*rowSet)
-	}
-	if existing, ok := c.rowSets[key]; ok {
-		c.rowTotalBytes -= existing.size
-		delete(c.rowSets, key)
-		c.dropRowOrderLocked(key)
-	}
-	for (c.rowTotalBytes+set.size > c.maxRowBytes || len(c.rowOrder) >= listCacheMaxRowSets) &&
-		len(c.rowOrder) > 0 {
-		oldest := c.rowOrder[0]
-		c.rowOrder = c.rowOrder[1:]
-		old, ok := c.rowSets[oldest]
-		if !ok {
-			continue
-		}
-		c.rowTotalBytes -= old.size
-		delete(c.rowSets, oldest)
-	}
-	if c.rowTotalBytes+set.size > c.maxRowBytes || len(c.rowOrder) >= listCacheMaxRowSets {
-		return
-	}
-	c.rowSets[key] = set
-	c.rowOrder = append(c.rowOrder, key)
-	c.rowTotalBytes += set.size
-}
-
-// dropRowOrderLocked removes key from the row-set insertion-order list. The
-// caller holds c.rowsMu for writing.
-func (c *listCache) dropRowOrderLocked(key string) {
-	for i, entry := range c.rowOrder {
-		if entry == key {
-			c.rowOrder = append(c.rowOrder[:i], c.rowOrder[i+1:]...)
-			return
-		}
-	}
+	return body, true
 }
 
 // taskListCacheKey builds the cache key for one task list query. The canonical
