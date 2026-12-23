@@ -124,36 +124,68 @@ func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, t
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// A flight that started before the index moved can finish after retain
-	// dropped its generation. Store only the current generation for this part:
-	// an older body could never be served (get requires the exact version) and
-	// would just hold memory until the next request pruned it.
-	if pos, ok := partPosOf(key); ok {
-		if gen, has := version.Generation(); has {
-			cur, known := c.current[pos]
-			if known && gen < cur {
-				return
-			}
-			if !known || gen > cur {
-				c.current[pos] = gen
-				c.dropSupersededLocked(pos, gen)
-			}
-		}
+	if !c.admitGenerationLocked(key, version) {
+		return
 	}
 	if existing, found := c.entries[key]; found {
-		// ⚠️ A slow encode that began before an index change must not overwrite
-		// the fresher entry with its older rows.
-		if newGen, ok := version.Generation(); ok {
-			if oldGen, oldOK := existing.version.Generation(); oldOK && oldGen > newGen {
-				return
-			}
+		if entryIsNewer(existing, version) {
+			return
 		}
 		c.totalBytes -= len(existing.body)
 		delete(c.entries, key)
 		c.dropOrderLocked(key)
 	}
+	c.evictLocked(len(body))
+	if c.totalBytes+len(body) > c.maxTotalBytes {
+		return
+	}
+	c.entries[key] = listCacheEntry{version: version, body: body, total: total}
+	c.order = append(c.order, key)
+	c.totalBytes += len(body)
+}
+
+// admitGenerationLocked records version as the current generation for key's
+// index position and drops superseded bodies. A flight that started before the
+// index moved can finish after retain dropped its generation; an older body
+// could never be served (get requires the exact version) and would just hold
+// memory until the next request pruned it, so it is refused.
+func (c *listCache) admitGenerationLocked(key string, version vaultapi.ListVersion) bool {
+	pos, ok := partPosOf(key)
+	if !ok {
+		return true
+	}
+	gen, has := version.Generation()
+	if !has {
+		return true
+	}
+	cur, known := c.current[pos]
+	if known && gen < cur {
+		return false
+	}
+	if !known || gen > cur {
+		c.current[pos] = gen
+		c.dropSupersededLocked(pos, gen)
+	}
+	return true
+}
+
+// entryIsNewer reports whether the stored entry already carries a generation
+// newer than version, so a slow encode from before an index change must not
+// overwrite the fresher rows.
+func entryIsNewer(existing listCacheEntry, version vaultapi.ListVersion) bool {
+	newGen, ok := version.Generation()
+	if !ok {
+		return false
+	}
+	oldGen, oldOK := existing.version.Generation()
+	return oldOK && oldGen > newGen
+}
+
+// evictLocked drops the oldest entries until the entry and byte budgets hold
+// for a payload of bodyLen bytes.
+func (c *listCache) evictLocked(bodyLen int) {
 	for len(c.order) >= listCacheMaxEntries ||
-		(c.totalBytes+len(body) > c.maxTotalBytes && len(c.order) > 0) {
+		(c.totalBytes+bodyLen > c.maxTotalBytes && len(c.order) > 0) {
 		oldest := c.order[0]
 		c.order = c.order[1:]
 		entry, found := c.entries[oldest]
@@ -163,12 +195,6 @@ func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, t
 		c.totalBytes -= len(entry.body)
 		delete(c.entries, oldest)
 	}
-	if c.totalBytes+len(body) > c.maxTotalBytes {
-		return
-	}
-	c.entries[key] = listCacheEntry{version: version, body: body, total: total}
-	c.order = append(c.order, key)
-	c.totalBytes += len(body)
 }
 
 // listPartBuild builds one cache part: the rows of one index for the query,

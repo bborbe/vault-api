@@ -340,8 +340,25 @@ func (i *LinkIndex) readTree(
 	defer func() { _ = root.Close() }()
 
 	files := make(map[string]fileLinks, len(previous))
+	changed, err := i.walkTree(root, files, previous)
+	if err != nil {
+		return nil, false, errors.Wrap(ctx, err, "walk vault for the link index")
+	}
+	if !changed && linksChanged(files, previous) {
+		changed = true
+	}
+	return files, changed, nil
+}
+
+// walkTree fills files from the vault walk, reusing previous entries for
+// unchanged files, and reports whether any read page differs from previous.
+func (i *LinkIndex) walkTree(
+	root *os.Root,
+	files map[string]fileLinks,
+	previous map[string]fileLinks,
+) (bool, error) {
 	changed := false
-	err = filepath.WalkDir(i.cfg.VaultPath, func(p string, d fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(i.cfg.VaultPath, func(p string, d fs.DirEntry, walkErr error) error {
 		// An unreadable entry is skipped rather than failing the walk: one
 		// permission problem must not blank the whole index.
 		if walkErr != nil || d == nil {
@@ -369,21 +386,21 @@ func (i *LinkIndex) readTree(
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, false, errors.Wrap(ctx, err, "walk vault for the link index")
+	return changed, err
+}
+
+// linksChanged reports whether files differs from previous in size or keys,
+// catching a deletion the per-entry comparison in walkTree cannot see.
+func linksChanged(files, previous map[string]fileLinks) bool {
+	if len(files) != len(previous) {
+		return true
 	}
-	if !changed && len(files) != len(previous) {
-		changed = true
-	}
-	if !changed {
-		for rel := range previous {
-			if _, ok := files[rel]; !ok {
-				changed = true
-				break
-			}
+	for rel := range previous {
+		if _, ok := files[rel]; !ok {
+			return true
 		}
 	}
-	return files, changed, nil
+	return false
 }
 
 // pageRelPath returns a markdown file's vault-relative slash path. A directory,
