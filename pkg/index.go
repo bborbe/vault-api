@@ -2559,6 +2559,33 @@ func (i *Index) ownPartVersion() TaskPartVersion {
 	}
 }
 
+// TaskPartRows returns the matching rows of the served index at position pos
+// as the published immutable tasks slice plus the matching positions, the
+// index age and the generation read under the same read lock. The slice is
+// never mutated in place (Build and every upsert publish a fresh slice), so a
+// caller may read it after the lock is released and encode outside the lock
+// without copying every row. ok is false when pos names no served index.
+func (i *Index) TaskPartRows(
+	filter TaskFilter,
+	pos int,
+) ([]TaskItem, []int, int64, uint64, bool) {
+	if pos < 0 {
+		return nil, nil, 0, 0, false
+	}
+	target := i
+	if pos > 0 {
+		extras := i.attachedIndexes()
+		if pos > len(extras) {
+			return nil, nil, 0, 0, false
+		}
+		target = extras[pos-1]
+	}
+	target.mu.RLock()
+	defer target.mu.RUnlock()
+	return target.tasks, target.matchingTaskIndexes(filter),
+		ageSeconds(target.verifiedAt), target.generation, true
+}
+
 // QueryTaskPart returns the matching rows of the served index at position pos
 // in TaskPartVersions order (0 is the primary, then each attached vault), the
 // index age and the generation read under the same read lock. ok is false when
@@ -2660,6 +2687,24 @@ func (i *Index) queryOwnTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 }
 
 func (i *Index) filterTasks(filter TaskFilter) []TaskItem {
+	indexes := i.matchingTaskIndexes(filter)
+	items := make([]TaskItem, 0, len(indexes))
+	for _, idx := range indexes {
+		items = append(items, i.tasks[idx])
+	}
+	return items
+}
+
+// matchingTaskIndexes returns the positions of the tasks matching filter, in
+// slice order. The caller holds i.mu (read or write).
+func (i *Index) matchingTaskIndexes(filter TaskFilter) []int {
+	indexes := i.matchingIndexes(i.filterSets(filter))
+	return i.filterTaskIndexes(indexes, filter)
+}
+
+// filterSets collects the lookup sets filter narrows by; matchingIndexes
+// intersects them.
+func (i *Index) filterSets(filter TaskFilter) []map[int]struct{} {
 	sets := make([]map[int]struct{}, 0, 8)
 	if filter.Assignee != "" {
 		sets = append(sets, i.taskSets.assignee[filter.Assignee])
@@ -2685,8 +2730,16 @@ func (i *Index) filterTasks(filter TaskFilter) []TaskItem {
 	if filter.ShortID != "" {
 		sets = append(sets, i.taskSets.shortID[filter.ShortID])
 	}
-	indexes := i.matchingIndexes(sets)
-	items := make([]TaskItem, 0, len(indexes))
+	return sets
+}
+
+// filterTaskIndexes applies the per-row predicates matchingIndexes cannot
+// answer from lookup sets. The caller holds i.mu (read or write).
+func (i *Index) filterTaskIndexes(indexes []int, filter TaskFilter) []int {
+	if filter.UpdatedSince == nil && filter.Flag == nil && filter.Running == nil && !filter.DueNow {
+		return indexes
+	}
+	matched := make([]int, 0, len(indexes))
 	for _, idx := range indexes {
 		if !updatedSince(i.tasks[idx], filter.UpdatedSince) {
 			continue
@@ -2700,9 +2753,9 @@ func (i *Index) filterTasks(filter TaskFilter) []TaskItem {
 		if filter.DueNow && !dueAt(i.tasks[idx], filter.Now) {
 			continue
 		}
-		items = append(items, i.tasks[idx])
+		matched = append(matched, idx)
 	}
-	return items
+	return matched
 }
 
 // dueAt reports whether a task is due at now: its defer_date is absent, or it has

@@ -425,15 +425,15 @@ func writeCachedTaskList(
 			partKey,
 			vaultapi.NewListVersion(version.Generation),
 			func() ([]byte, int, uint64, int64, bool) {
-				items, partAge, gen, ok := index.QueryTaskPart(filter, pos)
+				tasks, indexes, partAge, gen, ok := index.TaskPartRows(filter, pos)
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
-				body, ok := marshalTaskPart(items, fields)
+				body, ok := marshalTaskPartRows(tasks, indexes, fields)
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
-				return body, len(items), gen, partAge, true
+				return body, len(indexes), gen, partAge, true
 			},
 		)
 		if !ok {
@@ -476,6 +476,72 @@ func marshalTaskPart(
 		return nil, false
 	}
 	return body, true
+}
+
+// taskListEncodeChunk bounds the rows one json.Marshal call sees. A full
+// 40k-row list marshalled in one call allocates several times the output size;
+// encoding in fixed chunks keeps the transient allocation near one chunk.
+const taskListEncodeChunk = 512
+
+// marshalTaskPartRows serialises the rows at indexes of tasks without copying
+// the full matching slice first. The result is byte-for-byte the same JSON
+// array json.Marshal would produce for the projected matching rows.
+func marshalTaskPartRows(
+	tasks []vaultapi.TaskItem,
+	indexes []int,
+	fields map[string]struct{},
+) ([]byte, bool) {
+	return encodeTaskRows(tasks, indexes, fields, json.Marshal)
+}
+
+type taskRowMarshal func(any) ([]byte, error)
+
+func encodeTaskRows(
+	tasks []vaultapi.TaskItem,
+	indexes []int,
+	fields map[string]struct{},
+	marshal taskRowMarshal,
+) ([]byte, bool) {
+	if len(indexes) == 0 {
+		return []byte("[]"), true
+	}
+	var buf []byte
+	first := true
+	for start := 0; start < len(indexes); start += taskListEncodeChunk {
+		end := min(start+taskListEncodeChunk, len(indexes))
+		chunk := make([]vaultapi.TaskItem, 0, end-start)
+		for _, idx := range indexes[start:end] {
+			chunk = append(chunk, tasks[idx])
+		}
+		var rows any = chunk
+		if fields != nil {
+			rows = projectRows(chunk, fields)
+		}
+		encoded, err := marshal(rows)
+		if err != nil {
+			glog.Warningf("task list cache marshal failed: %v", err)
+			return nil, false
+		}
+		inner := jsonArrayInner(encoded)
+		if len(inner) == 0 {
+			continue
+		}
+		if buf == nil {
+			est := len(inner)*len(indexes)/(end-start) + 2
+			buf = make([]byte, 0, est)
+			buf = append(buf, '[')
+		}
+		if !first {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, inner...)
+		first = false
+	}
+	if buf == nil {
+		return []byte("[]"), true
+	}
+	buf = append(buf, ']')
+	return buf, true
 }
 
 // taskListCacheKey builds the cache key for one task list query. The canonical
