@@ -592,7 +592,7 @@ func (a *application) scanAttachedPages(
 			return next, false, nil
 		}
 	}
-	next, err := vaultapi.ScanPageState(ctx, extra.cfg)
+	next, err := vaultapi.ScanPageStateHint(ctx, extra.cfg, len(state))
 	if err != nil {
 		return nil, false, err
 	}

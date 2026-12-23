@@ -136,6 +136,10 @@ type fingerprintEntry struct {
 // bulkScanDir is a variable so a spec can force the per-entry fallback.
 var bulkScanDir = bulkScanFingerprintDir
 
+// bulkScanDirUnsorted is the page-state scan's seam: it skips the name sort the
+// fingerprint digest needs, because a state map is order-independent.
+var bulkScanDirUnsorted = bulkScanFingerprintDirUnsorted
+
 // scanFingerprintDir lists dir's direct children with their size and
 // modification time. On darwin the metadata is read in bulk with
 // getattrlistbulk (one syscall per buffer instead of one lstat per file);

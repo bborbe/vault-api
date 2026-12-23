@@ -1075,6 +1075,76 @@ var _ = Describe("rebuildOrVerify", func() {
 	})
 })
 
+var _ = Describe("refreshLinks", func() {
+	It("shows a changed, added and deleted page within the refresh window", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		root := GinkgoT().TempDir()
+		write := func(rel, body string) {
+			full := filepath.Join(root, filepath.FromSlash(rel))
+			Expect(os.MkdirAll(filepath.Dir(full), 0o700)).To(Succeed())
+			Expect(os.WriteFile(full, []byte(body), 0o600)).To(Succeed())
+		}
+		git := func(args ...string) {
+			cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+			)
+			out, err := cmd.CombinedOutput()
+			ExpectWithOffset(1, err).NotTo(HaveOccurred(), string(out))
+		}
+		write("24 Goals/Target Goal.md", "---\npage_type: goal\n---\n\nGoal body.\n")
+		write("25 Tasks/Linker.md", "---\npage_type: task\n---\n\nSee [[Target Goal]].\n")
+		git("init", "-q")
+		git("add", "-A")
+		git("commit", "-q", "-m", "base")
+
+		index := vaultapi.NewLinkIndex(vaultapi.Config{
+			VaultPath: root, VaultName: "fixture",
+		})
+		links := vaultapi.NewLinkRegistry(index)
+		app := &application{
+			RefreshInterval:     libtime.Duration(50 * time.Millisecond),
+			LinkRefreshInterval: libtime.Duration(0),
+		}
+		done := make(chan error, 1)
+		go func() { done <- app.refreshLinks(links)(ctx) }()
+		DeferCleanup(func() {
+			cancel()
+			Eventually(done, 5*time.Second).Should(Receive())
+		})
+
+		backlinks := func() []string {
+			refs, err := index.Backlinks(ctx, "24 Goals/Target Goal.md")
+			if err != nil {
+				return nil
+			}
+			out := make([]string, 0, len(refs))
+			for _, ref := range refs {
+				out = append(out, ref.Path)
+			}
+			return out
+		}
+
+		// The loop itself builds the index on its first pass.
+		Eventually(backlinks, 30*time.Second, 20*time.Millisecond).
+			Should(ConsistOf("25 Tasks/Linker.md"))
+
+		// Changed page: its link is dropped within the refresh window.
+		write("25 Tasks/Linker.md", "---\npage_type: task\n---\n\nNo links.\n")
+		Eventually(backlinks, 30*time.Second, 20*time.Millisecond).Should(BeEmpty())
+
+		// Added page: its backlink appears within the refresh window.
+		write("25 Tasks/Added.md", "---\npage_type: task\n---\n\nSee [[Target Goal]].\n")
+		Eventually(backlinks, 30*time.Second, 20*time.Millisecond).
+			Should(ConsistOf("25 Tasks/Added.md"))
+
+		// Deleted page: its backlink disappears within the refresh window.
+		Expect(os.Remove(filepath.Join(root, "25 Tasks", "Added.md"))).To(Succeed())
+		Eventually(backlinks, 30*time.Second, 20*time.Millisecond).Should(BeEmpty())
+	})
+})
+
 // skipIdle calls skipIdleTick for the specs.
 func skipIdle(
 	app *application,
