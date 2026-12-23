@@ -1,22 +1,11 @@
 ---
-spec: ["001-archive-task-index"]
-status: draft
+status: approved
+spec: [001-archive-task-index]
 created: "2026-12-23T22:30:00Z"
+queued: "2026-12-23T21:41:16Z"
 ---
 
 # Archive memory bound, build-peak test, README and CHANGELOG
-
-<!--
-Open questions (resolved from the repo, listed for the reviewer):
-- The spec's evidence command `go test ./pkg -run TestArchiveIndexMemory -count=1 -v` matches a plain
-  top-level Go test in `pkg` (the suite there is `TestVaultApi`, not `TestSuite`). This prompt adds
-  the named function `TestArchiveIndexMemory` in `pkg`.
-- `CHANGELOG.md` currently has no `## Unreleased` heading (top section is `## v0.94.5`). Add
-  `## Unreleased` as the first section above the newest version, then the bullet under it.
-- The list response is encoded by `pkg/handler`; for the byte-identical assertion in the memory test,
-  encode through the handler list path (or `QueryTasks` + the same encoder) with the same index
-  version — the prompt leaves the exact call to the test, the assertion is what matters.
--->
 
 <summary>
 - A large archive of finished task pages stays within a small, fixed memory bound.
@@ -32,6 +21,11 @@ Pin the archive table's memory cost and build-peak behaviour with a dedicated te
 
 <context>
 Read CLAUDE.md for project conventions.
+
+Repo facts verified for this work:
+- `go test ./pkg -run TestArchiveIndexMemory -count=1 -v` matches a plain top-level Go test in `pkg` (the Ginkgo suite there is `TestVaultApi`, not `TestSuite`); add the named function `TestArchiveIndexMemory` in `pkg` (`package vaultapi_test`, which may import `pkg/handler` for the list path).
+- `CHANGELOG.md` has no `## Unreleased` heading today (top section is `## v0.94.5`); add `## Unreleased` as the first section above it.
+- The byte-identical list assertion drives the real router list path (`handler.NewHandler` + `GET /api/v1/tasks` via `httptest`) for the same fixture with and without the archive folder.
 
 Read before changing anything:
 - `pkg/build_peak_allocation_test.go` — `buildPeakBaselineBytes` (115186736), `TestBuildPeakAllocation`, the `/memory/classes/heap/objects:bytes` sampling via `runtime/metrics`, `runtime.GC()`, and the git-committed fixture pattern so the build takes the production export path.
@@ -50,7 +44,7 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; Ginkgo v2 / Gomega; `.
    - Measure the retained heap delta after `Build` and `runtime.GC()`, read from `/memory/classes/heap/objects:bytes` (the measured value, never a constant), against the same fixture without archived pages: must be ≤ 32 MiB.
    - Measure the full-build peak live heap and assert it is within the existing bar: `buildPeakBaselineBytes * 60 / 100` (the same expression `TestBuildPeakAllocation` uses).
    - Assert `QueryTasks(TaskFilter{})` returns exactly the 2,000 live rows and no archived title.
-   - Assert the `GET /api/v1/tasks` response (or the list encoder output for the same index version) does not contain any archived page title and is byte-identical with and without the archive pages.
+   - Drive the router list path (`handler.NewHandler` + `GET /api/v1/tasks` via `httptest`) and assert the response does not contain any archived page title and is byte-identical with and without the archive pages.
    - Print the measured retained delta, build peak and row count with `t.Logf`, so `-v` shows them.
    - The test must fail if archived pages are held in the live task slice (the row count and retained delta assertions catch it).
    - Keep the fixture fast enough for `make precommit`: 40,000 tiny files is the spec's requirement; write them directly (no per-file git commit), commit once.
@@ -64,7 +58,7 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; Ginkgo v2 / Gomega; `.
 
 3. `CHANGELOG.md`: add `## Unreleased` as the first section above `## v0.94.5`, and under it one `- feat: **...**` bullet describing the archive table, lookup fallback, list visibility, fail-closed 503 and the two gauges (matching the style of the existing bullets, naming the changed files). The bullet must contain the substring `archiv` so `awk '/^## /{sec=$0} /archiv/{print sec}' CHANGELOG.md` prints `## Unreleased`.
 
-4. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criteria AC7 and AC9 against the change (the no-archive-folder behaviour is covered by prompt 1; confirm the memory test also asserts the without-archive fixture gives the same list body).
+4. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criteria AC7 (40,000 archived pages ≤ 32 MiB retained heap, build peak within the bar, QueryTasks returns exactly the live rows, list excludes archived titles and is byte-identical) and AC9 (no archive folder means no behaviour change; precommit green; CHANGELOG under `## Unreleased`; README carries `archived task pages` and `archive_index_unavailable`) against the change.
 </requirements>
 
 <constraints>
@@ -79,13 +73,13 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; Ginkgo v2 / Gomega; `.
 </constraints>
 
 <verification>
-Run `make precommit` — must pass.
+Run `ROOTDIR=/workspace make precommit` — must pass.
 
 Run `go test -mod=mod ./pkg -run TestArchiveIndexMemory -count=1 -v` — must pass and print the measured retained delta, build peak and row count.
 
 Run `go test -mod=mod ./pkg -run TestBuildPeakAllocation -count=1 -v` — the existing peak bar must still pass.
 
-Run `awk '/^## /{sec=$0} /archiv/{print sec}' CHANGELOG.md` — must print `## Unreleased`.
+Run `awk '/^## /{sec=$0} /archiv/ && sec=="## Unreleased"{found=1} END{print found?"## Unreleased":"MISSING"}' CHANGELOG.md` — must print `## Unreleased`.
 
 Run `grep -c 'archived task pages' README.md` and `grep -c 'archive_index_unavailable' README.md` — each must print a number ≥ 1.
 </verification>

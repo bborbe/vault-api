@@ -1,25 +1,11 @@
 ---
-spec: ["001-archive-task-index"]
-status: draft
+status: approved
+spec: [001-archive-task-index]
 created: "2026-12-23T22:30:00Z"
+queued: "2026-12-23T21:41:16Z"
 ---
 
 # Archived task pages: lookup table, lookup fallback, fail-closed state and list visibility
-
-<!--
-Open questions (resolved from the spec and repo, listed for the reviewer):
-- The spec's evidence command uses `-run TestSuite`; this repo has no `TestSuite` test. The Ginkgo
-  suites are `TestVaultApi` (package `pkg`, file `pkg/vaultapi_suite_test.go`) and `TestHandler`
-  (package `pkg/handler`, file `pkg/handler/handler_suite_test.go`). The verification below uses the
-  real names.
-- The spec says an archived page "is read from disk on demand". `storage.PageStorage.ReadPage(ctx,
-  vaultPath, pagesDir, name)` takes a vault-relative pagesDir and a bare page name, so an archived
-  page is read with pagesDir = the vault-relative date directory (`25 Tasks/archive/2026/12/01`) and
-  name = the filename stem. No new storage method is needed.
-- The export path (`pkg/snapshot.go` `classifyExportEntry` / `handleTarEntry`) currently SKIPS every
-  nested file under the tasks dir. Archive pages are nested, so the archive scan would see nothing
-  on the export root unless nested archive pages are extracted to the export root (requirement 5).
--->
 
 <summary>
 - A finished task page moved into the archive folder is still found by identifier, title and slug.
@@ -39,6 +25,11 @@ Make vault-api answer for task pages that `vault-cli`'s cleanup command has move
 
 <context>
 Read CLAUDE.md for project conventions.
+
+Repo facts verified for this work:
+- The Ginkgo suites are `TestVaultApi` (package `pkg`, `pkg/vaultapi_suite_test.go`) and `TestHandler` (package `pkg/handler`, `pkg/handler/handler_suite_test.go`); there is no `TestSuite` test.
+- `storage.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)` takes a vault-relative `pagesDir` and a bare page name, so an archived page is read with `pagesDir` = the vault-relative date directory (`25 Tasks/archive/2026/12/01`) and `name` = the filename stem; no new storage method is needed.
+- The export path (`pkg/snapshot.go` `classifyExportEntry` / `handleTarEntry`) currently skips every nested file under the tasks dir, so archive pages are extracted to the export root per requirement 5.
 
 Read before changing anything:
 - `pkg/index.go` — `Config`, `Index`, `NewIndex`, `buildTasks`, `buildTasksFromExport`, `parseExportedTaskPage`, `taskItem`, `registerTask`, `slugify`, `QueryTasks`, `TaskParts`, `TaskPartRows`, `QueryTaskPart`, `queryOwnTasks`, `queryOwnTasksWithGeneration`, `GetTask`, `publishIfUnmoved`, `buildResult`, `readPages`, `listMarkdownFiles`.
@@ -110,9 +101,9 @@ Patterns this codebase uses: errors wrapped with `github.com/bborbe/errors` (`er
 
 9. Tests (Ginkgo v2 / Gomega, throwaway vaults in a temp dir, never a real vault):
    - `pkg/handler` HTTP spec named so its full text contains `Archive`, covering AC1: vault with live `25 Tasks/Alpha.md` and archived `25 Tasks/archive/2026/12/01/Beta.md` (`status: completed`, `task_identifier: 11111111-2222-3333-4444-555555555555`). Assert `GET /api/v1/tasks/11111111-2222-3333-4444-555555555555`, `GET /api/v1/tasks/Beta` and `GET /api/v1/tasks/beta` each answer 200 with `id` `11111111-2222-3333-4444-555555555555` and `title` `Beta`. Assert `GET /api/v1/tasks` and `GET /api/v1/tasks?status=completed` return `Alpha` only, `total` counts live rows only, and the body does not contain `Beta`. Assert the list body is byte-identical to the same fixture without the archive folder. Add `25 Tasks/archive/2026/12/01/Delta.md` with `status: in_progress`: `GET /api/v1/tasks` and `?status=in_progress` contain `Delta` with `path` `25 Tasks/archive/2026/12/01/Delta.md`, `total` counts it, and `vault_api_archive_nonterminal_pages{vault}` reads 1.
-   - `pkg/handler` spec covering AC2: (a) `25 Tasks/archive` as a regular file; (b) a fresh index whose archive scan has not run. Under each, `GET /api/v1/tasks/unknown-id` returns 503 `{"error":"archive_index_unavailable"}` and `POST /api/v1/tasks` with a new title and identifier returns 503 and writes no file. With `25 Tasks/archive` removed, an unknown id returns 404 and the create returns 201.
-   - `pkg/handler` spec covering AC6: archived `25 Tasks/archive/2026/12/01/Broken.md` with malformed frontmatter and `Odd.md` with an unknown status. Assert `GET /api/v1/tasks/Broken` returns 422 `invalid_frontmatter` naming the archived path (never 404); `POST /api/v1/tasks` with title `Broken` returns 409 `task_exists` naming the archived path and writes nothing; `POST /api/v1/tasks` with a `task_identifier` whose bytes appear in `Broken.md` returns 409 naming the archived path; the unreadable count is 2 in the list `warnings` and in `vault_api_archive_unreadable_pages`.
-   - `pkg` unit tests for `parseArchivePath` (table test over accepted and rejected shapes) and for `scanArchive` over a temp tree (missing folder → ready/empty; regular file → error; unreadable entry retained with Raw).
+   - `pkg/handler` spec covering AC2 (named so its full text contains `Archive`): (a) `25 Tasks/archive` as a regular file; (b) a fresh index whose archive scan has not run. Under each, `GET /api/v1/tasks/unknown-id` returns 503 `{"error":"archive_index_unavailable"}` and `POST /api/v1/tasks` with a new title and identifier returns 503 and writes no file. With `25 Tasks/archive` removed, an unknown id returns 404 and the create returns 201. The spec logs each observed status code to `ginkgo.GinkgoWriter` (so the verification grep sees `503`, `404` and `201`).
+   - `pkg/handler` spec covering AC6 (named so its full text contains `Archive`): archived `25 Tasks/archive/2026/12/01/Broken.md` with malformed frontmatter and `Odd.md` with an unknown status. Assert `GET /api/v1/tasks/Broken` returns 422 `invalid_frontmatter` naming the archived path (never 404); `POST /api/v1/tasks` with title `Broken` returns 409 `task_exists` naming the archived path and writes nothing; `POST /api/v1/tasks` with a `task_identifier` whose bytes appear in `Broken.md` returns 409 naming the archived path; the unreadable count is 2 in the list `warnings` and in `vault_api_archive_unreadable_pages`.
+   - `pkg` unit tests for `parseArchivePath` (table test over accepted and rejected shapes) and for `scanArchive` over a temp tree (missing folder → ready/empty; regular file → error; unreadable entry retained with Raw), in specs whose full text contains `Archive` so `-ginkgo.focus=Archive` selects them.
    - One test that reads an archived page through the real `storage.NewPageStorage` (as `pkg/handler/task_content_test.go` does) to prove the `pagesDir` argument is the archive date directory.
 
 10. Before finishing: re-run `<verification>` and confirm it passes; walk each acceptance criterion touched by this prompt (AC1, AC2, AC6) against the change.
@@ -120,7 +111,7 @@ Patterns this codebase uses: errors wrapped with `github.com/bborbe/errors` (`er
 
 <constraints>
 - The live task path is untouched: the live task rows, the list encoder, the list cache and the list response shape keep their current behaviour and memory profile. The memory-footprint goal's merged functions stay intact.
-- No new HTTP route and no new request parameter; the only new responses are the 503 `archive_index_unavailable` error body on the existing task routes, the 500 `archive_move_failed` body on a failed move-back delete, and the existing 409 `task_exists` / 422 `invalid_frontmatter` bodies naming an archived path. Two new gauges: `vault_api_archive_unreadable_pages{vault}` and `vault_api_archive_nonterminal_pages{vault}`.
+- No new HTTP route and no new request parameter; the only new responses are the 503 `archive_index_unavailable` error body on the existing task routes, the 500 `read_failed` body on a disk read or parse failure after an index hit (a move-back failure is prompt 3's `archive_move_failed`, a different operation), and the existing 409 `task_exists` / 422 `invalid_frontmatter` bodies naming an archived path. Two new gauges: `vault_api_archive_unreadable_pages{vault}` and `vault_api_archive_nonterminal_pages{vault}`.
 - No new configuration and no dependency on a new `vault-cli` release: vault-api scans `<tasks_dir>/archive/YYYY/MM/DD/` whenever the folder exists. `archive.enabled` and `archive.after_days` belong to vault-cli's cleanup command only.
 - Archive layout matching is exact: `<tasks_dir>/archive/` followed by three numeric segments `YYYY/MM/DD`, then a safe base name ending `.md`. Anything else under `tasks_dir` is ignored.
 - An archived page's status is read from its frontmatter. A page with unreadable frontmatter or an unknown status keeps a filename-keyed entry and counts in the warnings and the gauge; it is never dropped.
@@ -134,7 +125,7 @@ Patterns this codebase uses: errors wrapped with `github.com/bborbe/errors` (`er
 </constraints>
 
 <verification>
-Run `make precommit` — must pass.
+Run `ROOTDIR=/workspace make precommit` — must pass.
 
 Run `go test -mod=mod ./pkg -run TestVaultApi -ginkgo.focus=Archive -ginkgo.v` — must report at least one spec passed and list the archive cases.
 

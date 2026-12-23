@@ -1,24 +1,11 @@
 ---
-spec: ["001-archive-task-index"]
-status: draft
+status: approved
+spec: [001-archive-task-index]
 created: "2026-12-23T22:30:00Z"
+queued: "2026-12-23T21:41:16Z"
 ---
 
 # Archived pages refresh without a rebuild: changed-set, watch, fingerprint and page-state scans
-
-<!--
-Open questions (resolved from the repo, listed for the reviewer):
-- `pkg/changedset.go` `changedPage{dir, name}` holds the page directory and bare stem. An archived page
-  needs its full vault-relative directory (`25 Tasks/archive/2026/12/01`) so the delete and the read
-  target the right file; the struct therefore needs to carry that directory and whether it is an
-  archive page. The prompt states the observable routing, not a field name.
-- `pkg/snapshot.go` `classifyExportEntry` / `handleTarEntry` is changed in prompt 1 so archive pages
-  are extracted to the export root; nothing further is needed here for the build.
-- `pkg/watch.go` `WatchTargets` builds `ops.WatchDir{Dir: cfg.TasksDir, Kind: "task"}`. Whether the
-  watcher recurses into subdirectories is owned by the vault-cli `ops` package, so the requirement
-  is stated as the observable: a watched archive event updates the archive table or forces a
-  rebuild, and never leaves a stale row.
--->
 
 <summary>
 - A commit that moves a page into or out of the archive is picked up by the next refresh tick, with no full rebuild.
@@ -35,6 +22,11 @@ Teach the incremental refresh, the directory watch, the fingerprint and the page
 
 <context>
 Read CLAUDE.md for project conventions.
+
+Repo facts verified for this work:
+- `pkg/changedset.go` `changedPage{dir, name}` holds the page directory and bare stem; an archived page needs its full vault-relative directory (`25 Tasks/archive/2026/12/01`) so the delete and the read target the right file. Carry that directory and whether it is an archive page on the struct.
+- `pkg/snapshot.go` `classifyExportEntry` / `handleTarEntry` is changed in prompt 1 so archive pages are extracted to the export root; nothing further is needed here for the build.
+- `pkg/watch.go` `WatchTargets` builds `ops.WatchDir{Dir: cfg.TasksDir, Kind: "task"}` and is left unchanged: recursion into subdirectories is owned by the vault-cli `ops` package.
 
 Read before changing anything:
 - `pkg/archive.go` and the archive state on `Index` (`archiveState`, `archiveByID`, `archiveUnreadable`, `archiveNonTerminal`, `scanArchive`, `GetArchivedTask`, `ArchiveState`, `ArchivedEntries`) — created by prompt 1.
@@ -64,9 +56,9 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; exported items have Go
    - A tick that fails to read an archive page leaves the previous entry in place and marks the refresh partial exactly as a failed live page does (`PendingRefresh`).
 
 3. Directory watch (`pkg/watch.go`):
-   - `WatchTargets` covers the archive directories (or their absence is handled by the existing refresh cadence).
+   - `WatchTargets` stays unchanged (it already names `cfg.TasksDir`); do not add archive directories to it.
    - A watch event for an archive path of the exact shape updates the archive table (upsert or remove) instead of touching the live task row; a delete event for an archive path removes the archive entry.
-   - If the watcher does not deliver subdirectory events, the next changed-set refresh must still reflect the move — requirement 1/2 is the backstop and the test in requirement 5 asserts the observable, not the watcher mechanism.
+   - When the watcher delivers no subdirectory events, the next changed-set refresh reflects the move through requirements 1 and 2; the test in requirement 5 asserts the observable (the row set after the tick), not the watcher mechanism.
    - Unknown or malformed paths under the tasks dir are ignored.
 
 4. Fingerprint and page-state scans (`pkg/fingerprint.go`, `pkg/pagewatch.go`):
@@ -81,7 +73,7 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; exported items have Go
    - A fingerprint / page-state test: the fingerprint and the page state change on a live→archive move and on the reverse.
    - A no-archive-folder test: fingerprint, page state and `QueryTasks` are identical to the pre-change behaviour.
 
-6. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criterion AC8 against the change.
+6. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criterion AC8 and the no-archive-folder behaviour (the AC9 half that this prompt touches) against the change.
 </requirements>
 
 <constraints>
@@ -99,7 +91,7 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; exported items have Go
 </constraints>
 
 <verification>
-Run `make precommit` — must pass.
+Run `ROOTDIR=/workspace make precommit` — must pass.
 
 Run `go test -mod=mod ./pkg -run TestVaultApi -ginkgo.focus=Archive -ginkgo.v` — must report at least one spec passed and list the archive refresh cases.
 </verification>
