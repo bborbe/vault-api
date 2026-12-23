@@ -273,28 +273,59 @@ func ogWriteExprs(ext, content string) []string {
 	var exprs []string
 	switch ext {
 	case ".go":
-		for _, loc := range ogGoWriteCall.FindAllStringSubmatchIndex(content, -1) {
-			name := content[loc[2]:loc[3]]
-			exprs = append(exprs, ogPathArgs(name, ogCallArgs(content, loc[1]))...)
-		}
-		for _, loc := range ogGoOpenFile.FindAllStringIndex(content, -1) {
-			args, call := ogCall(content, loc[1])
-			if strings.Contains(call, "O_WRONLY") || strings.Contains(call, "O_CREATE") {
-				exprs = append(exprs, ogPathArgs("OpenFile", args)...)
-			}
-		}
+		exprs = ogGoWriteExprs(content)
 	case ".py":
-		for _, loc := range ogPyOpenCall.FindAllStringIndex(content, -1) {
-			args, _ := ogCall(content, loc[1])
-			if len(args) > 1 && ogPyWriteMode.MatchString(args[1]) {
-				exprs = append(exprs, args[0])
-			}
-		}
+		exprs = ogPyWriteExprs(content)
 	case ".ts", ".tsx":
-		for _, loc := range ogTsWriteCall.FindAllStringIndex(content, -1) {
-			exprs = append(exprs, ogPathArgs("writeFile", ogCallArgs(content, loc[1]))...)
+		exprs = ogTsWriteExprs(content)
+	}
+	return append(exprs, ogDotWriteExprs(content)...)
+}
+
+// ogGoWriteExprs returns the path expressions of the Go write primitives in
+// content.
+func ogGoWriteExprs(content string) []string {
+	var exprs []string
+	for _, loc := range ogGoWriteCall.FindAllStringSubmatchIndex(content, -1) {
+		name := content[loc[2]:loc[3]]
+		exprs = append(exprs, ogPathArgs(name, ogCallArgs(content, loc[1]))...)
+	}
+	for _, loc := range ogGoOpenFile.FindAllStringIndex(content, -1) {
+		args, call := ogCall(content, loc[1])
+		if strings.Contains(call, "O_WRONLY") || strings.Contains(call, "O_CREATE") {
+			exprs = append(exprs, ogPathArgs("OpenFile", args)...)
 		}
 	}
+	return exprs
+}
+
+// ogPyWriteExprs returns the path expressions of the Python open() calls that
+// write, in content.
+func ogPyWriteExprs(content string) []string {
+	var exprs []string
+	for _, loc := range ogPyOpenCall.FindAllStringIndex(content, -1) {
+		args, _ := ogCall(content, loc[1])
+		if len(args) > 1 && ogPyWriteMode.MatchString(args[1]) {
+			exprs = append(exprs, args[0])
+		}
+	}
+	return exprs
+}
+
+// ogTsWriteExprs returns the path expressions of the TypeScript writeFile calls
+// in content.
+func ogTsWriteExprs(content string) []string {
+	locs := ogTsWriteCall.FindAllStringIndex(content, -1)
+	exprs := make([]string, 0, len(locs))
+	for _, loc := range locs {
+		exprs = append(exprs, ogPathArgs("writeFile", ogCallArgs(content, loc[1]))...)
+	}
+	return exprs
+}
+
+// ogDotWriteExprs returns the receivers of every dot-write call in content.
+func ogDotWriteExprs(content string) []string {
+	var exprs []string
 	for _, line := range strings.Split(content, "\n") {
 		for _, loc := range ogDotWrite.FindAllStringIndex(line, -1) {
 			if receiver, ok := ogReceiver(line, loc[0]); ok {
@@ -329,46 +360,76 @@ func ogCall(content string, open int) ([]string, string) {
 	if open > len(content) {
 		return nil, ""
 	}
-	depth := 0
-	inString := false
-	var quote byte
-	start := open
-	var args []string
+	scan := ogCallScan{content: content, open: open, start: open}
 	for i := open; i < len(content); i++ {
-		c := content[i]
-		if inString {
-			if c == '\\' && quote != '`' {
-				i++
-				continue
-			}
-			if c == quote {
-				inString = false
-			}
-			continue
+		skip, call, done := scan.step(i)
+		if done {
+			return scan.args, call
 		}
-		switch c {
-		case '"', '\'', '`':
-			inString = true
-			quote = c
-		case '(', '[', '{':
-			depth++
-		case ')', ']', '}':
-			if depth == 0 {
-				arg := strings.TrimSpace(content[start:i])
-				if arg != "" {
-					args = append(args, arg)
-				}
-				return args, content[open-1 : i+1]
-			}
-			depth--
-		case ',':
-			if depth == 0 {
-				args = append(args, strings.TrimSpace(content[start:i]))
-				start = i + 1
-			}
+		i += skip
+	}
+	return scan.args, ""
+}
+
+// ogCallScan is the mutable state of one ogCall scan: the nesting depth, the
+// string-literal state, the start offset of the argument being collected, and
+// the arguments already collected.
+type ogCallScan struct {
+	content  string
+	open     int
+	start    int
+	depth    int
+	inString bool
+	quote    byte
+	args     []string
+}
+
+// step consumes the byte at i, returning how many following bytes to skip when
+// the byte opens a string escape, and whether the call's closing parenthesis was
+// reached, in which case call is the call's own text.
+func (s *ogCallScan) step(i int) (skip int, call string, done bool) {
+	c := s.content[i]
+	if s.inString {
+		return s.stepString(c), "", false
+	}
+	switch c {
+	case '"', '\'', '`':
+		s.inString = true
+		s.quote = c
+	case '(', '[', '{':
+		s.depth++
+	case ')', ']', '}':
+		if s.depth == 0 {
+			s.finishArg(i)
+			return 0, s.content[s.open-1 : i+1], true
+		}
+		s.depth--
+	case ',':
+		if s.depth == 0 {
+			s.args = append(s.args, strings.TrimSpace(s.content[s.start:i]))
+			s.start = i + 1
 		}
 	}
-	return args, ""
+	return 0, "", false
+}
+
+// stepString advances the string-literal state for one byte, returning 1 when
+// the byte escapes the next one.
+func (s *ogCallScan) stepString(c byte) int {
+	if c == '\\' && s.quote != '`' {
+		return 1
+	}
+	if c == s.quote {
+		s.inString = false
+	}
+	return 0
+}
+
+// finishArg appends the argument that ends at i when it is not empty.
+func (s *ogCallScan) finishArg(i int) {
+	if arg := strings.TrimSpace(s.content[s.start:i]); arg != "" {
+		s.args = append(s.args, arg)
+	}
 }
 
 func ogReceiver(line string, dot int) (string, bool) {
@@ -432,7 +493,11 @@ func ogResolveToken(token, content, dir string, depth int, seen map[string]bool)
 	return ogResolveFunction(token, content, dir, depth, seen)
 }
 
-func ogResolveAssignment(token, content, dir string, depth int, seen map[string]bool) (string, bool) {
+func ogResolveAssignment(
+	token, content, dir string,
+	depth int,
+	seen map[string]bool,
+) (string, bool) {
 	quoted := regexp.QuoteMeta(token)
 	patterns := []string{
 		`(?m)^[ \t]*(?:var\s+|const\s+)?` + quoted + `\s*(?::=|=)\s*(.+)$`,

@@ -776,23 +776,7 @@ func (a *application) attachedTick(
 		}
 	}
 	if !applied || time.Since(cursor.lastFull) >= attachedFullRebuildInterval {
-		// The backstop refreshes the CHANGED SET since the commit the index
-		// corresponds to instead of rebuilding the whole vault: the diff already
-		// lists everything the stat scan could not see, so a page that became
-		// readable or a missed stat is still picked up, at one diff's cost.
-		tickCtx, cancel := context.WithTimeout(ctx, refreshTickDeadline)
-		_, _, err := extra.index.RefreshChangedNoFingerprint(tickCtx, extra.store)
-		cancel()
-		if tickDeadlineExceeded(err) {
-			// A tick cancelled at its deadline is transient: leave lastFull
-			// untouched so the next tick retries the backstop instead of waiting
-			// out the 10-minute interval.
-			return next
-		}
-		if err != nil && !stderrors.Is(err, vaultapi.ErrPartialRefresh) {
-			a.rebuildAttached(ctx, extra, unavailable)
-		}
-		cursor.lastFull = time.Now()
+		a.backstopAttached(ctx, extra, unavailable, cursor)
 		return next
 	}
 	// The changes the scan found are applied, and the page state is current with
@@ -807,6 +791,34 @@ func (a *application) attachedTick(
 	}
 	extra.index.Verify()
 	return next
+}
+
+// backstopAttached runs the backstop changed-set refresh for one tick and
+// advances cursor.lastFull unless the tick was cut off at its deadline.
+//
+// The backstop refreshes the CHANGED SET since the commit the index corresponds
+// to instead of rebuilding the whole vault: the diff already lists everything the
+// stat scan could not see, so a page that became readable or a missed stat is
+// still picked up, at one diff's cost.
+func (a *application) backstopAttached(
+	ctx context.Context,
+	extra attachedVault,
+	unavailable *bool,
+	cursor *attachedScanCursor,
+) {
+	tickCtx, cancel := context.WithTimeout(ctx, refreshTickDeadline)
+	_, _, err := extra.index.RefreshChangedNoFingerprint(tickCtx, extra.store)
+	cancel()
+	if tickDeadlineExceeded(err) {
+		// A tick cancelled at its deadline is transient: leave lastFull
+		// untouched so the next tick retries the backstop instead of waiting
+		// out the 10-minute interval.
+		return
+	}
+	if err != nil && !stderrors.Is(err, vaultapi.ErrPartialRefresh) {
+		a.rebuildAttached(ctx, extra, unavailable)
+	}
+	cursor.lastFull = time.Now()
 }
 
 // rebuildAttached rebuilds an attached vault's index in full and logs the

@@ -288,7 +288,10 @@ func writeCachedTaskList(
 	fields map[string]struct{},
 	query url.Values,
 ) {
-	key := taskListCacheKey(query, filter)
+	// The key is derived from the request's query, so escape it before it
+	// reaches the cache: the key then carries no raw request text, and the
+	// cached fragment is a response built by json.Marshal, never echoed input.
+	key := url.QueryEscape(taskListCacheKey(query, filter))
 	excluded := index.ExcludedTasks(vaultValues(query))
 	versions := index.TaskPartVersions()
 	fragments := make([][]byte, 0, len(versions))
