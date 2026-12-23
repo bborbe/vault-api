@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/golang/glog"
@@ -49,6 +50,12 @@ type listCache struct {
 	totalBytes    int
 	maxEntryBytes int
 	maxTotalBytes int
+	// current is the generation each served index position is at. retain
+	// records it on every list request and drops entries whose generation is
+	// not the current one: a superseded body can never be served again (get
+	// requires the exact version) and retaining it would keep up to the whole
+	// cache budget alive after a refresh.
+	current map[int]uint64
 
 	// flightsMu guards flights, the in-progress encodes keyed by part key. A
 	// page change invalidates a vault's part and every request arriving before
@@ -92,6 +99,7 @@ func newListCache() *listCache {
 		flights:       make(map[string]*listFlight),
 		maxEntryBytes: listCacheMaxEntryBytes,
 		maxTotalBytes: listCacheMaxTotalBytes,
+		current:       make(map[int]uint64),
 	}
 }
 
@@ -116,20 +124,68 @@ func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, t
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.admitGenerationLocked(key, version) {
+		return
+	}
 	if existing, found := c.entries[key]; found {
-		// ⚠️ A slow encode that began before an index change must not overwrite
-		// the fresher entry with its older rows.
-		if newGen, ok := version.Generation(); ok {
-			if oldGen, oldOK := existing.version.Generation(); oldOK && oldGen > newGen {
-				return
-			}
+		if entryIsNewer(existing, version) {
+			return
 		}
 		c.totalBytes -= len(existing.body)
 		delete(c.entries, key)
 		c.dropOrderLocked(key)
 	}
+	c.evictLocked(len(body))
+	if c.totalBytes+len(body) > c.maxTotalBytes {
+		return
+	}
+	c.entries[key] = listCacheEntry{version: version, body: body, total: total}
+	c.order = append(c.order, key)
+	c.totalBytes += len(body)
+}
+
+// admitGenerationLocked records version as the current generation for key's
+// index position and drops superseded bodies. A flight that started before the
+// index moved can finish after retain dropped its generation; an older body
+// could never be served (get requires the exact version) and would just hold
+// memory until the next request pruned it, so it is refused.
+func (c *listCache) admitGenerationLocked(key string, version vaultapi.ListVersion) bool {
+	pos, ok := partPosOf(key)
+	if !ok {
+		return true
+	}
+	gen, has := version.Generation()
+	if !has {
+		return true
+	}
+	cur, known := c.current[pos]
+	if known && gen < cur {
+		return false
+	}
+	if !known || gen > cur {
+		c.current[pos] = gen
+		c.dropSupersededLocked(pos, gen)
+	}
+	return true
+}
+
+// entryIsNewer reports whether the stored entry already carries a generation
+// newer than version, so a slow encode from before an index change must not
+// overwrite the fresher rows.
+func entryIsNewer(existing listCacheEntry, version vaultapi.ListVersion) bool {
+	newGen, ok := version.Generation()
+	if !ok {
+		return false
+	}
+	oldGen, oldOK := existing.version.Generation()
+	return oldOK && oldGen > newGen
+}
+
+// evictLocked drops the oldest entries until the entry and byte budgets hold
+// for a payload of bodyLen bytes.
+func (c *listCache) evictLocked(bodyLen int) {
 	for len(c.order) >= listCacheMaxEntries ||
-		(c.totalBytes+len(body) > c.maxTotalBytes && len(c.order) > 0) {
+		(c.totalBytes+bodyLen > c.maxTotalBytes && len(c.order) > 0) {
 		oldest := c.order[0]
 		c.order = c.order[1:]
 		entry, found := c.entries[oldest]
@@ -139,17 +195,80 @@ func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, t
 		c.totalBytes -= len(entry.body)
 		delete(c.entries, oldest)
 	}
-	if c.totalBytes+len(body) > c.maxTotalBytes {
-		return
-	}
-	c.entries[key] = listCacheEntry{version: version, body: body, total: total}
-	c.order = append(c.order, key)
-	c.totalBytes += len(body)
 }
 
 // listPartBuild builds one cache part: the rows of one index for the query,
 // serialised, with the generation and index age they were read at.
 type listPartBuild func() (body []byte, total int, generation uint64, partAge int64, ok bool)
+
+// retain records the current generation of every served index position and
+// drops cached bodies from any other generation. A body already handed to an
+// in-flight request stays alive through that request's own slice reference;
+// removing the map entry only releases the cache's reference.
+func (c *listCache) retain(versions []vaultapi.TaskPartVersion) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for pos, version := range versions {
+		gen := version.Generation
+		// A request that read the versions before a concurrent refresh can call
+		// retain after a newer request already stored the new generation. Never
+		// move the recorded generation backwards: take the highest generation
+		// seen for this position (recorded, requested, or already cached), keep
+		// its entries and drop only the older ones.
+		if cur, known := c.current[pos]; known && cur > gen {
+			gen = cur
+		}
+		for key, entry := range c.entries {
+			keyPos, ok := partPosOf(key)
+			if !ok || keyPos != pos {
+				continue
+			}
+			if entryGen, has := entry.version.Generation(); has && entryGen > gen {
+				gen = entryGen
+			}
+		}
+		c.current[pos] = gen
+		c.dropSupersededLocked(pos, gen)
+	}
+}
+
+// dropSupersededLocked removes every cached entry for pos whose generation is
+// not gen. The caller holds c.mu.
+func (c *listCache) dropSupersededLocked(pos int, gen uint64) {
+	for key, entry := range c.entries {
+		keyPos, ok := partPosOf(key)
+		if !ok || keyPos != pos {
+			continue
+		}
+		entryGen, has := entry.version.Generation()
+		if has && entryGen == gen {
+			continue
+		}
+		c.dropEntryLocked(key, entry)
+	}
+}
+
+// dropEntryLocked removes one entry and keeps totalBytes and order consistent.
+// The caller holds c.mu.
+func (c *listCache) dropEntryLocked(key string, entry listCacheEntry) {
+	c.totalBytes -= len(entry.body)
+	delete(c.entries, key)
+	c.dropOrderLocked(key)
+}
+
+// partPosOf reads the served-index position off a part key. The position is
+// the last NUL-separated segment; keys not carrying one are left alone.
+func partPosOf(key string) (int, bool) {
+	at := strings.LastIndexByte(key, 0)
+	if at < 0 || at == len(key)-1 {
+		return 0, false
+	}
+	pos, err := strconv.Atoi(key[at+1:])
+	if err != nil || pos < 0 {
+		return 0, false
+	}
+	return pos, true
+}
 
 // getOrBuild returns the cached part for version, or shares ONE encode with
 // every other caller that missed on the same part key and generation.
@@ -294,6 +413,7 @@ func writeCachedTaskList(
 	key := url.QueryEscape(taskListCacheKey(query, filter))
 	excluded := index.ExcludedTasks(vaultValues(query))
 	versions := index.TaskPartVersions()
+	cache.retain(versions)
 	fragments := make([][]byte, 0, len(versions))
 	total := 0
 	var age int64
@@ -305,15 +425,15 @@ func writeCachedTaskList(
 			partKey,
 			vaultapi.NewListVersion(version.Generation),
 			func() ([]byte, int, uint64, int64, bool) {
-				items, partAge, gen, ok := index.QueryTaskPart(filter, pos)
+				tasks, indexes, partAge, gen, ok := index.TaskPartRows(filter, pos)
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
-				body, ok := marshalTaskPart(items, fields)
+				body, ok := marshalTaskPartRows(tasks, indexes, fields)
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
-				return body, len(items), gen, partAge, true
+				return body, len(indexes), gen, partAge, true
 			},
 		)
 		if !ok {
@@ -356,6 +476,72 @@ func marshalTaskPart(
 		return nil, false
 	}
 	return body, true
+}
+
+// taskListEncodeChunk bounds the rows one json.Marshal call sees. A full
+// 40k-row list marshalled in one call allocates several times the output size;
+// encoding in fixed chunks keeps the transient allocation near one chunk.
+const taskListEncodeChunk = 512
+
+// marshalTaskPartRows serialises the rows at indexes of tasks without copying
+// the full matching slice first. The result is byte-for-byte the same JSON
+// array json.Marshal would produce for the projected matching rows.
+func marshalTaskPartRows(
+	tasks []vaultapi.TaskItem,
+	indexes []int,
+	fields map[string]struct{},
+) ([]byte, bool) {
+	return encodeTaskRows(tasks, indexes, fields, json.Marshal)
+}
+
+type taskRowMarshal func(any) ([]byte, error)
+
+func encodeTaskRows(
+	tasks []vaultapi.TaskItem,
+	indexes []int,
+	fields map[string]struct{},
+	marshal taskRowMarshal,
+) ([]byte, bool) {
+	if len(indexes) == 0 {
+		return []byte("[]"), true
+	}
+	var buf []byte
+	first := true
+	for start := 0; start < len(indexes); start += taskListEncodeChunk {
+		end := min(start+taskListEncodeChunk, len(indexes))
+		chunk := make([]vaultapi.TaskItem, 0, end-start)
+		for _, idx := range indexes[start:end] {
+			chunk = append(chunk, tasks[idx])
+		}
+		var rows any = chunk
+		if fields != nil {
+			rows = projectRows(chunk, fields)
+		}
+		encoded, err := marshal(rows)
+		if err != nil {
+			glog.Warningf("task list cache marshal failed: %v", err)
+			return nil, false
+		}
+		inner := jsonArrayInner(encoded)
+		if len(inner) == 0 {
+			continue
+		}
+		if buf == nil {
+			est := len(inner)*len(indexes)/(end-start) + 2
+			buf = make([]byte, 0, est)
+			buf = append(buf, '[')
+		}
+		if !first {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, inner...)
+		first = false
+	}
+	if buf == nil {
+		return []byte("[]"), true
+	}
+	buf = append(buf, ']')
+	return buf, true
 }
 
 // taskListCacheKey builds the cache key for one task list query. The canonical
