@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.95.0
 
 - feat: **every vault-api instance reports its release through a `vault_api_build_info` gauge on `/metrics`.** `pkg/version` registers a gauge named `vault_api_build_info` with a single `version` label and value always `1`; the version resolves in the order link-time `version.Version`, `BUILD_GIT_VERSION`, then `dev` via `version.Resolve`, so release archives report their link-time version, container images report `BUILD_GIT_VERSION`, and local builds report `dev`. `version.NewBuildInfoCollector` builds the gauge and the package `init()` registers it with the default registry so no wiring is needed. Change set: `pkg/version/build_info.go`, `pkg/version/version_suite_test.go`, `pkg/version/build_info_test.go`, `README.md`, `CHANGELOG.md`.
 
