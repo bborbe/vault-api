@@ -156,7 +156,11 @@ func TestBuildPeakAllocation(t *testing.T) {
 	}
 	runtime.GC()
 	liveBefore := readHeapObjects()
-	t.Logf("live index heap before rebuild: %d bytes (%.1f MiB)", liveBefore, float64(liveBefore)/(1024*1024))
+	t.Logf(
+		"live index heap before rebuild: %d bytes (%.1f MiB)",
+		liveBefore,
+		float64(liveBefore)/(1024*1024),
+	)
 	sampler := startPeakHeapSampler()
 	buildErr := index.Build(ctx, store)
 	peak := sampler.stop()

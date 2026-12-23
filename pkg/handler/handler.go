@@ -837,7 +837,9 @@ func registerAPIRoutes(
 	changes []*stream.Hub,
 ) {
 	cache := newListCache()
-	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, store, clock, cache))
+	api.Path("/tasks").
+		Methods(http.MethodGet).
+		HandlerFunc(handleListTasks(index, store, clock, cache))
 	api.Path("/assignees").Methods(http.MethodGet).HandlerFunc(handleListAssignees(index))
 	api.Path("/vaults").Methods(http.MethodGet).HandlerFunc(handleListVaults(index))
 	api.Path("/tasks").Methods(http.MethodPost).HandlerFunc(handleCreateTask(deps))
