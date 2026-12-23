@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.94.4
 
 - fix: **the git-rest write-stall signal no longer drains the only vault-api pod from its Service endpoints, and it reports only a sustained stall.** `Index.Readiness()` keeps `Ready` and the `/readiness` status on the index/tree freshness answer; a stalled git-rest write path is now a separate signal — `write_stall` / `write_stall_reason` in the body, the new `vault_api_gitrest_write_stalled` gauge (1 = stalled, 0 = healthy, pre-initialised at 0), and one `git-rest write path stalled` warning log on the crossing. Vault-api runs one replica per vault with its index in memory, so the old `Ready = false` pulled the only Service endpoint out of service on a git-rest slowdown (observed 06:52–07:42Z on `vault-api-openclaw`, 503 count 282, while `/healthz` stayed green and the index stayed fresh every 30 s) and turned executor claim calls into 30 s timeouts. `gitrest.Health` now reports stalled only once at least `DefaultWriteStallMinStalls` (3) stalled round-trips — ended at or above `DefaultWriteStallThreshold` (8 s), timed out, or still in flight past the threshold — land inside `DefaultWriteStallWindow` (60 s), so one slow or timed-out call no longer trips the signal. Change set: `pkg/gitrest/health.go`, `pkg/gitrest/health_test.go`, `pkg/index.go`, `pkg/model.go`, `pkg/metrics.go`, `pkg/attached.go`, `pkg/writehealth_test.go`, `pkg/handler/readiness_write_stall_test.go`, `pkg/index_test.go`, `pkg/handler/write_test.go`, `pkg/handler/task_content_test.go`, `README.md`, `CHANGELOG.md`. Task: 016273f1-3ce5-4795-808e-7bcbb10fef55
 
