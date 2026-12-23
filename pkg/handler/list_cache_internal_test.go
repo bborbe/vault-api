@@ -9,9 +9,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
+	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -388,5 +393,166 @@ var _ = Describe("writeTaskListBody fragments", func() {
 		Expect(jsonArrayInner([]byte(`[]`))).To(BeEmpty())
 		Expect(jsonArrayInner([]byte(`{"a":1}`))).To(BeNil())
 		Expect(jsonArrayInner([]byte(`[`))).To(BeNil())
+	})
+})
+
+var _ = Describe("listCache generation retention", func() {
+	It("drops superseded generation bodies when retain sees a new generation", func() {
+		cache := newListCache()
+		old := vaultapi.NewListVersion(1)
+		cur := vaultapi.NewListVersion(2)
+		cache.put("q1\x000", old, []byte("old-1"), 1)
+		cache.put("q2\x000", old, []byte("old-2"), 1)
+		Expect(cache.totalBytes).To(Equal(len("old-1") + len("old-2")))
+
+		cache.retain([]vaultapi.TaskPartVersion{{Generation: 2}})
+		Expect(cache.entries).To(BeEmpty())
+		Expect(cache.totalBytes).To(Equal(0))
+		_, _, ok := cache.get("q1\x000", old)
+		Expect(ok).To(BeFalse())
+
+		// A late flight for the superseded generation cannot re-add it.
+		cache.put("q1\x000", old, []byte("late-old"), 1)
+		Expect(cache.entries).To(BeEmpty())
+
+		// The current generation is stored and served, and survives the next retain.
+		cache.put("q1\x000", cur, []byte("new"), 1)
+		body, _, ok := cache.get("q1\x000", cur)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal([]byte("new")))
+		cache.retain([]vaultapi.TaskPartVersion{{Generation: 2}})
+		_, _, ok = cache.get("q1\x000", cur)
+		Expect(ok).To(BeTrue())
+	})
+
+	It("never moves a position's generation backwards on a late retain", func() {
+		cache := newListCache()
+		gen2 := vaultapi.NewListVersion(2)
+		cache.put("q\x000", gen2, []byte("new"), 1)
+		// A request that read the versions before the refresh still calls retain(1).
+		cache.retain([]vaultapi.TaskPartVersion{{Generation: 1}})
+		body, _, ok := cache.get("q\x000", gen2)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal([]byte("new")))
+		Expect(cache.current[0]).To(Equal(uint64(2)))
+	})
+
+	It("keeps an in-flight request's body readable after retain drops its entry", func() {
+		cache := newListCache()
+		old := vaultapi.NewListVersion(1)
+		cache.put("q\x000", old, []byte("body"), 1)
+		body, _, ok := cache.get("q\x000", old)
+		Expect(ok).To(BeTrue())
+
+		cache.retain([]vaultapi.TaskPartVersion{{Generation: 2}})
+		Expect(cache.entries).To(BeEmpty())
+		Expect(body).To(Equal([]byte("body")))
+	})
+
+	It("holds no superseded body after the index refreshes", func() {
+		ctx := context.Background()
+		root := GinkgoT().TempDir()
+		tasksDir := filepath.Join(root, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(root, "23 Topics"), 0o700)).To(Succeed())
+		taskPath := filepath.Join(tasksDir, "Alpha.md")
+		write := func(status string) {
+			Expect(os.WriteFile(
+				taskPath,
+				[]byte("---\ntitle: Alpha\nstatus: "+status+"\nphase: execution\n---\n\nBody\n"),
+				0o600,
+			)).To(Succeed())
+		}
+		write("next")
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		storageConfig.TopicsDir = "23 Topics"
+		store := storage.NewPageStorage(storageConfig)
+		index := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: root,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+			TopicsDir: "23 Topics",
+		}, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		cache := newListCache()
+		fetch := func() []byte {
+			recorder := httptest.NewRecorder()
+			writeCachedTaskList(
+				ctx, recorder, index, cache,
+				vaultapi.TaskFilter{}, nil, url.Values{},
+			)
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+			return recorder.Body.Bytes()
+		}
+
+		first := fetch()
+		gen1 := index.TaskPartVersions()[0].Generation
+		Expect(cache.entries).NotTo(BeEmpty())
+		for _, entry := range cache.entries {
+			gen, ok := entry.version.Generation()
+			Expect(ok).To(BeTrue())
+			Expect(gen).To(Equal(gen1))
+		}
+
+		// A rebuild moves the generation; the next list request must drop the old body.
+		write("completed")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		gen2 := index.TaskPartVersions()[0].Generation
+		Expect(gen2).NotTo(Equal(gen1))
+		second := fetch()
+		Expect(second).NotTo(Equal(first))
+		Expect(cache.entries).NotTo(BeEmpty())
+		for _, entry := range cache.entries {
+			gen, ok := entry.version.Generation()
+			Expect(ok).To(BeTrue())
+			Expect(gen).To(Equal(gen2))
+		}
+		var cached int
+		for _, entry := range cache.entries {
+			cached += len(entry.body)
+		}
+		Expect(cache.totalBytes).To(Equal(cached))
+		Expect(cached).To(BeNumerically("<", len(second)))
+	})
+
+	It("serves concurrent reads during eviction without a race", func() {
+		cache := newListCache()
+		for i := 0; i < 8; i++ {
+			cache.put("q"+strconv.Itoa(i)+"\x000", vaultapi.NewListVersion(1), []byte("one"), 1)
+		}
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		for r := 0; r < 8; r++ {
+			wg.Add(1)
+			go func(r int) {
+				defer wg.Done()
+				key := "q" + strconv.Itoa(r) + "\x000"
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if body, _, ok := cache.get(key, vaultapi.NewListVersion(1)); ok {
+						_ = len(body)
+					}
+					if body, _, ok := cache.get(key, vaultapi.NewListVersion(2)); ok {
+						_ = len(body)
+					}
+				}
+			}(r)
+		}
+		for gen := uint64(2); gen < 50; gen++ {
+			cache.retain([]vaultapi.TaskPartVersion{{Generation: gen}})
+			for i := 0; i < 8; i++ {
+				cache.put("q"+strconv.Itoa(i)+"\x000", vaultapi.NewListVersion(gen), []byte("body"), 1)
+			}
+		}
+		close(stop)
+		wg.Wait()
 	})
 })
