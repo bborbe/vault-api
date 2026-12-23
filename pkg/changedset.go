@@ -633,44 +633,6 @@ func frontmatterParses(ctx context.Context, content []byte) bool {
 	return err == nil
 }
 
-// markInvalidTopic is markInvalidTask for topics.
-func (i *Index) markInvalidTopic(name, reason string) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.invalidTopics == nil {
-		i.invalidTopics = map[string]string{}
-	}
-	if markInvalidEntry(i.invalidTopics, name, reason) {
-		i.topicWarnings++
-	}
-	i.generation++
-}
-
-// markInvalidTask records a page as invalid under its name and slug, counting it
-// once — the same bookkeeping buildTasks writes — and is idempotent, so a page
-// the refresh re-reads while it stays broken is not counted again.
-func (i *Index) markInvalidTask(name, reason string) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if markInvalidEntry(i.invalidTasks, name, reason) {
-		i.taskWarnings++
-	}
-	i.generation++
-}
-
-// markInvalidGoal is markInvalidTask for goals.
-func (i *Index) markInvalidGoal(name, reason string) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.invalidGoals == nil {
-		i.invalidGoals = map[string]string{}
-	}
-	if markInvalidEntry(i.invalidGoals, name, reason) {
-		i.goalWarnings++
-	}
-	i.generation++
-}
-
 // markInvalidEntry records name and its slug and reports whether the page was
 // new to the map, which is when the caller counts a warning.
 func markInvalidEntry(invalid map[string]string, name, reason string) bool {

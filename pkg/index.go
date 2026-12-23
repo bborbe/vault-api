@@ -2397,7 +2397,7 @@ func (i *Index) upsertTopicPage(page *domain.Page, batch *refreshBatch) {
 		return
 	}
 	// A page that failed to parse is indexed now, so its warning entry has to go —
-	// the counterpart of markInvalidTopic, and the reason topics carry an invalid map
+	// the counterpart of the refresh path's invalid marking, and the reason topics carry an invalid map
 	// rather than a bare count.
 	i.mu.Lock()
 	topics := make([]TopicItem, 0, len(i.topics)+1)
