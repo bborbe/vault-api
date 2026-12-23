@@ -19,7 +19,7 @@ import (
 )
 
 var _ = Describe("Readiness write-stall signal", func() {
-	It("fails readiness while a git-rest round-trip is stalled", func() {
+	It("reports a sustained stall without failing readiness", func() {
 		ctx := context.Background()
 		vaultPath, err := os.MkdirTemp("", "vault-api-write-stall-test")
 		Expect(err).To(BeNil())
@@ -32,13 +32,14 @@ var _ = Describe("Readiness write-stall signal", func() {
 		storageConfig.TasksDir = "25 Tasks"
 		storageConfig.GoalsDir = "24 Goals"
 		store := storage.NewPageStorage(storageConfig)
+		metrics := &testMetrics{reads: map[string]int64{}}
 		index := vaultapi.NewIndex(vaultapi.Config{
 			VaultPath:  vaultPath,
 			VaultName:  "test",
 			TasksDir:   "25 Tasks",
 			GoalsDir:   "24 Goals",
 			StaleAfter: 5 * time.Minute,
-		}, &testMetrics{reads: map[string]int64{}})
+		}, metrics)
 		Expect(index.Build(ctx, store)).To(Succeed())
 		index.Verify()
 
@@ -47,17 +48,30 @@ var _ = Describe("Readiness write-stall signal", func() {
 		index.SetWriteHealth(health)
 		Expect(index.Readiness().Ready).To(BeTrue())
 
+		// One slow call is a blip: neither the stall flag nor the gauge trips.
 		health.Record("put claim ref", 10*time.Second, nil)
 		readiness := index.Readiness()
-		Expect(readiness.Ready).To(BeFalse())
+		Expect(readiness.Ready).To(BeTrue())
+		Expect(readiness.WriteStall).To(BeFalse())
+		Expect(metrics.writeStalled).To(BeFalse())
+
+		// A sustained stall sets the separate signal while readiness stays ready,
+		// so the single replica stays in its Service endpoints.
+		for i := 1; i < gitrest.DefaultWriteStallMinStalls; i++ {
+			health.Record("put claim ref", 10*time.Second, nil)
+		}
+		readiness = index.Readiness()
+		Expect(readiness.Ready).To(BeTrue())
 		Expect(readiness.WriteStall).To(BeTrue())
 		Expect(readiness.WriteStallReason).To(ContainSubstring("put claim ref"))
+		Expect(metrics.writeStalled).To(BeTrue())
 
-		// Control run: the stall window expires and readiness turns green again.
+		// Control run: the stall window expires and the signal clears.
 		now = now.Add(gitrest.DefaultWriteStallWindow + time.Second)
 		readiness = index.Readiness()
 		Expect(readiness.Ready).To(BeTrue())
 		Expect(readiness.WriteStall).To(BeFalse())
 		Expect(readiness.WriteStallReason).To(BeEmpty())
+		Expect(metrics.writeStalled).To(BeFalse())
 	})
 })

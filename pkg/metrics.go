@@ -81,6 +81,11 @@ type OpenTaskKey struct {
 type Metrics interface {
 	AddFileReads(kind string, count int64)
 	SetOpenTasks(counts map[OpenTaskKey]int)
+	// SetGitRestWriteStalled publishes whether the git-rest write path is
+	// currently stalled (1) or healthy (0). It is a dependency-level gauge, not
+	// a readiness gate: a single replica draining on a transient git-rest
+	// slowdown would remove the only Service endpoint.
+	SetGitRestWriteStalled(stalled bool)
 }
 
 // NewMetrics creates the service metrics and registers them. The file-read
@@ -111,17 +116,37 @@ func NewMetrics(instanceStage string, vault string) Metrics {
 			// to exported_job by the scrape — the series would read correctly on
 			// /metrics and wrongly in Prometheus.
 		}, []string{"stage", "task_type", "phase", "job_state", "pr_state", "assignee"}),
+		writeStalled: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vault_api_gitrest_write_stalled",
+			Help: "Whether the git-rest write path is currently stalled after a sustained run of slow or timed-out round-trips (1 = stalled, 0 = healthy). A dependency-level signal, not a readiness gate. Unit: boolean.",
+			ConstLabels: prometheus.Labels{
+				"instance_stage": instanceStage,
+				"vault":          vault,
+			},
+		}),
 	}
-	prometheus.MustRegister(m.fileReads, m.openTasks)
+	prometheus.MustRegister(m.fileReads, m.openTasks, m.writeStalled)
 	for _, kind := range []string{FileReadKindList, FileReadKindRead} {
 		m.fileReads.WithLabelValues(kind).Add(0)
 	}
+	// Pre-initialise the stall gauge at 0 so the series exists from boot and an
+	// alert on `== 1` has a healthy baseline to compare against.
+	m.writeStalled.Set(0)
 	return m
 }
 
 type metrics struct {
-	fileReads *prometheus.CounterVec
-	openTasks *prometheus.GaugeVec
+	fileReads    *prometheus.CounterVec
+	openTasks    *prometheus.GaugeVec
+	writeStalled prometheus.Gauge
+}
+
+func (m *metrics) SetGitRestWriteStalled(stalled bool) {
+	if stalled {
+		m.writeStalled.Set(1)
+		return
+	}
+	m.writeStalled.Set(0)
 }
 
 func (m *metrics) AddFileReads(kind string, count int64) {
