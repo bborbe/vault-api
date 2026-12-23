@@ -1,0 +1,134 @@
+---
+spec: ["001-archive-task-index"]
+status: draft
+created: "2026-12-23T22:30:00Z"
+---
+
+# Reopen and write move-back: archive occupant checks, git-rest delete, heal and race safety
+
+<!--
+Open questions (resolved from the repo and the sibling git-rest service, listed for the reviewer):
+- git-rest's file list route is `GET /api/v1/files/?glob=<pattern>` and answers a JSON array of
+  vault-relative paths (git-rest `pkg/handler/files_list.go`, `pkg/git/files.go` `ListFiles`). Its
+  glob is matched with Go `filepath.Match` against the full path, where `*` does not cross `/` —
+  so `<tasksDir>/archive/*/*/*/<title>.md` is valid (one `*` per date segment) and the glob must be
+  URL-escaped (the tasks dir name contains a space). The prompt requires the client to escape it.
+- git-rest's delete route is `DELETE /api/v1/files/{path}` and answers 200 `{"ok":true}`, or 404 when
+  the file is missing. The client must treat a 404 delete as "already gone" so a retried or stale
+  sweep is idempotent.
+- The spec's evidence command `go test -race ./pkg/... -run TestArchiveMoveRacesReopen -count=1 -v`
+  and `go test ./pkg/... -run TestArchivedReopenFromAnotherClusterIsHealed -count=1 -v` match plain
+  top-level Go test functions. Put the two named test functions in `pkg/handler` (it has the
+  `NewHandler` router and throwaway-vault fixture), so `./pkg/...` picks them up. The Ginkgo suite
+  name there is `TestHandler`, not `TestSuite`.
+- A `ListFiles` failure during the post-reopen sweep is not covered by the spec's failure table. The
+  requirement below logs it and still answers 200 (the page is live); the next write retries the
+  sweep. Flagged for review.
+- `TaskDocument` (returned by `PATCH`, `PUT …/content`) has no `path` field; the responses that do
+  carry a path (`writeResponse.Path`, error bodies) must name the live path, and the on-disk state is
+  the live path. Flagged for review.
+-->
+
+<summary>
+- A create for a task that already exists in the archive is refused and names the archived path, so no second file is written.
+- A reopen of a finished archived task writes the live page first and then deletes the archived copy, leaving exactly one file.
+- An archived page that was reopened elsewhere and ended up in the archive is healed back to the live folder by its first write.
+- Every write to an archived task (patch, body replace, status, phase, approve, readdress, field delete, answer) moves the page back to the live folder before it is rewritten.
+- A failed delete after a successful live write answers 500 naming the archived path, and the next write removes the leftover copy.
+- A concurrent archive move and reopen ends with exactly one live file carrying the reopened content.
+- The git-rest client can delete a file and list files, with the same gateway headers as a write.
+</summary>
+
+<objective>
+Make every write that reaches an archived task safe: a create that would duplicate an archived page is refused with 409 naming the archived path, a reopen or any write moves the page back into the live tasks folder first (write live, then delete archive), and the move-back survives a stale index and a race with the cleanup runner's move — so a finished task is never silently duplicated and never rewritten inside `archive/`.
+</objective>
+
+<context>
+Read CLAUDE.md for project conventions.
+
+Read before changing anything:
+- `pkg/archive.go`, the archive state on `Index` and the handler lookup fallback from prompt 1 (`GetArchivedTask`, `ArchiveState`, `ArchivedEntries`, `parseArchivePath`, `scanArchive`, `resolveArchivedTask`).
+- `pkg/gitrest/client.go` — `Client`, `WriteFile`, `encodePath`, `NewClient`, `StatusError`, `HeaderGatewayInitator`, `HeaderGatewaySecret`, `health.Start`.
+- `pkg/gitrest/refs.go` — `newRequest`, `do` (the shared request/decoding helper pattern with `*StatusError` and `ErrClaimConflict`).
+- `pkg/gitrest/client_test.go` — the `httptest.Server` client fixture.
+- `pkg/indexing_writer.go` — `indexingWriter`, `WriteFile`, `apply`, `kindOf`, `var _ gitrest.Client = &indexingWriter{}`.
+- `pkg/pull.go` — `FileWriter` interface (separate from `gitrest.Client`; leave it unchanged).
+- `pkg/handler/task_content.go` — `handleCreateTask`, `answerOccupiedPath`, `occupantAtPath`, `prepareCreateFrontmatter`, `reopenTerminalTask`, `indexCreatedTask`, `writeTaskExists`, `handlePatchTask`, `handleReaddressTask`, `handlePutTaskContent`, `serveWorkingTreeDocument`, `loadCommittedDocument`.
+- `pkg/handler/write.go` — `document`, `loadDocument`, `readDocument`, `persist`, `write`, `handlePatchStatus`, `handlePatchPhase`, `handleApprove`.
+- `pkg/handler/task_answer.go` — `handlePatchTaskAnswers` (writes `document.writer.WriteFile` directly, not through `persist`).
+- `pkg/handler/delete_field.go` — `handleDeleteField` (goes through `loadDocument` + `persist`).
+- `pkg/handler/write_test.go` — `fakeWriter`, `writeCall`; `pkg/handler/task_content_test.go` — the throwaway-vault HTTP fixture; `pkg/index_test.go` — `initGitRepo`, `commitAll`, `runGit` for real git fixtures.
+- `pkg/handler/multi_vault_write_test.go` and `pkg/handler/goal_topic_multi_vault_write_test.go` — other test types implementing `gitrest.Client`.
+
+Patterns: errors wrapped with `github.com/bborbe/errors`; exported items carry GoDoc; Ginkgo v2 / Gomega; `.golangci.yml` funlen 80 / gocognit 20.
+</context>
+
+<requirements>
+1. git-rest client (`pkg/gitrest/client.go`):
+   - Add to the `Client` interface, each with GoDoc:
+     - `DeleteFile(ctx context.Context, path string) error` — sends `DELETE {baseURL}/api/v1/files/{encodePath(path)}` with `HeaderGatewayInitator` and (when set) `HeaderGatewaySecret`, feeds `health.Start("delete file")` when health is attached, returns nil on 2xx and a wrapped `*StatusError` on non-2xx.
+     - `ListFiles(ctx context.Context, glob string) ([]string, error)` — sends `GET {baseURL}/api/v1/files/?glob=<url.QueryEscape(glob)>` with the same headers, decodes the JSON array of vault-relative paths, feeds `health.Start("list files")`, returns a wrapped `*StatusError` on non-2xx. Document in the GoDoc that git-rest matches `glob` with Go `filepath.Match` against the full vault-relative path, so `*` does not cross `/` and one `*` per path segment is required.
+   - Implement both on `client` reusing the existing header/health/error handling shape from `WriteFile` and `refs.go` `do`. Add specs in `pkg/gitrest/client_test.go`: delete escapes the path (`/api/v1/files/25%20Tasks/...`) and sends both headers; a non-2xx becomes `*StatusError`; list escapes the glob query (`glob=25+Tasks%2Farchive%2F*%2F*%2F*%2FBeta.md` or the equivalent `QueryEscape` form) and decodes the array.
+   - Implement `DeleteFile` and `ListFiles` on `indexingWriter` (`pkg/indexing_writer.go`) so `var _ gitrest.Client = &indexingWriter{}` still compiles. `DeleteFile` deletes through the inner writer and then applies the deletion to the index: an archive path drops its archive entry, a live task path removes the task row (use `RemoveTask` / the archive removal helper from prompt 2). `ListFiles` delegates to the inner writer; if the inner `FileWriter` does not expose it, widen the inner interface to the subset the decorator needs.
+   - Update every test type implementing `gitrest.Client` (`fakeWriter`, the attached-vault writer fakes) so the suite compiles; add delete/list recording to `fakeWriter` (e.g. `deletes []string`, `files []string` / `listErr`).
+
+2. Create against an archived occupant (`handleCreateTask` / `answerOccupiedPath` / `prepareCreateFrontmatter` in `pkg/handler/task_content.go`):
+   - When the live path is free, before writing anything, check the archive table for an occupant matching the request's `title`, its slug, or a `task_identifier` in `request.Frontmatter`.
+   - If the archive state is not `ArchiveReady` and no live occupant exists → 503 `{"error":"archive_index_unavailable"}` and write nothing.
+   - Archived occupant found:
+     - `Unreadable` entry → 409 `task_exists` naming the archived `path` and the entry's title; write nothing.
+     - Readable terminal entry (or a non-terminal entry) WITHOUT `reopen: "terminal"` → 409 `task_exists` naming the archived path, identifier and status; write nothing.
+     - Readable terminal entry WITH `reopen: "terminal"` → reopen: write the live page `<tasksDir>/<title>.md` with the request's frontmatter and body (same path as `reopenTerminalTask`), then delete the archived file with `DeleteFile`, then run the sweep in requirement 4. Answer 200 with `reopened: true`. The index drops the archive entry and upserts the live row.
+     - Readable non-terminal entry WITH `reopen: "terminal"` → heal first (write live, delete archive, sweep), then answer 409 `task_exists` naming the now-live path and its non-terminal status.
+   - The supplied-identifier guard in `prepareCreateFrontmatter` (`deps.index.GetTask(identifier)`) must also consult the archive table: an identifier matching an archived entry's `TaskIdentifier`, or appearing as bytes in an `Unreadable` entry's `Raw`, is refused with 409 `task_exists` naming that archived path. This check runs even when the live path is free.
+   - No archive occupant and archive ready → create exactly as today (201).
+   - `answerOccupiedPath` (live path taken) keeps today's behaviour for live occupants.
+
+3. Move-back before any write. Implement it once in the shared document write path rather than per handler:
+   - A document loaded from an archive entry (prompt 1's lookup fallback) records the archived path and the target live path `<tasksDir>/<entry.Title>.md`.
+   - Before the content is written, if the document came from the archive: write the new content to the live path with `WriteFile` (first), then delete the archived path with `DeleteFile` (second). Exactly two git-rest calls, write first so a failure never loses the page.
+   - Write failure → existing 502 `git_rest_failed`; nothing changed; the page stays archived.
+   - Write succeeds, delete fails → 500 `{"error":"archive_move_failed","archived_path":"<archived path>"}`; the live copy holds the new content; the next write to the task deletes the leftover archive copy (requirement 4's sweep).
+   - A delete that answers 404 counts as success (already gone).
+   - On success the document's path becomes the live path, the index drops the archive entry and upserts the live row, and responses that carry a path (`writeResponse.Path`, error bodies) name the live path.
+   - This must cover every id-addressed write: `PATCH /api/v1/tasks/{id}`, `PUT …/content`, `PATCH …/status`, `PATCH …/phase`, `POST …/approve`, `POST …/readdress`, `PATCH …/answers`, `DELETE …/fields/{key}`. The two routes that write through `document.writer.WriteFile` directly (`handlePutTaskContent`, `handlePatchTaskAnswers`) must go through the same move-back helper.
+
+4. Stale-index sweep (exactly one copy after a race). After a successful live write for a reopened or moved-back page, call `ListFiles` with `<tasksDir>/archive/*/*/*/<title>.md` (built from the live title, URL-escaped by the client) and `DeleteFile` every returned path (ignore 404). A `ListFiles` failure is logged at Warning and the write still answers success; the next write retries the sweep. Run the sweep on every reopen and on every move-back so a leftover copy from a failed delete or a stale index is removed.
+
+5. Tests:
+   - `pkg/handler` Ginkgo spec (full text contains `Archive`) covering AC3: fixture with live `25 Tasks/Alpha.md` and archived `25 Tasks/archive/2026/12/01/Beta.md` (status `completed`, identifier `11111111-2222-3333-4444-555555555555`). `POST /api/v1/tasks` with `{"title":"Beta","reopen":"terminal","frontmatter":{"status":"in_progress","phase":"execution"},"body":"reopened"}` → 200 with `reopened: true`; `25 Tasks/Beta.md` exists with the new body; `25 Tasks/archive/2026/12/01/Beta.md` does not exist; `find <vault> -name 'Beta.md'` prints exactly one line, the live path. Without `reopen` the same POST → 409 `task_exists` naming the archived path and writes nothing. A `PATCH /api/v1/tasks/{id}`, `PUT …/content`, `PATCH …/status` and `POST …/approve` on an archived task each leave exactly one file, the live path, and the response (where it carries a path) names the live path. Also a spec for the write-succeeds-delete-fails path: 500 `archive_move_failed` with the archived path, and the next write removes the leftover.
+   - `pkg/handler` top-level Go test `func TestArchiveMoveRacesReopenLeavesOneCopy(t *testing.T)` (real git vault fixture + a git-rest stub that writes, deletes and commits in that repo, and serves `ListFiles` from the repo's files): drives both interleavings — (a) the move commits first while the index is stale: reopen writes the live page, finds the archive copy through `ListFiles` (a tree read, not the index) and deletes it; (b) the reopen commits first: the modelled move is skipped because the page is no longer terminal. After each interleaving `find <vault> -path '*<name>.md'` prints exactly one line, the live path with the reopened content. Logs the interleaving names. Must pass under `-race`.
+   - `pkg/handler` top-level Go test `func TestArchivedReopenFromAnotherClusterIsHealed(t *testing.T)`: two real git clones of one vault; clone A commits the move `25 Tasks/Delta.md` → `25 Tasks/archive/2026/12/01/Delta.md`; clone B on the old head reopens `Delta` (status `in_progress`) and pushes; the merge carries B's edit into the archive copy so the page exists only at the archive path with a non-terminal status. Drive vault-api against that vault: before any write, `GET /api/v1/tasks?status=in_progress` contains `Delta` with its archived path, `vault_api_archive_nonterminal_pages{vault}` reads 1, and `GET /api/v1/tasks/Delta` returns 200 with the reopened content; a `PATCH /api/v1/tasks/Delta` (or `POST /api/v1/tasks` with `reopen: "terminal"`) moves the page back; afterwards `find <vault> -name 'Delta.md'` prints exactly one line, the live path with the reopened content, the archive path is gone, the gauge reads 0, and a second write on the task succeeds.
+   - `pkg/gitrest` specs for `DeleteFile` and `ListFiles` as in requirement 1.
+   - Tests log the observed status codes, the `find` count and the gauge readings they assert.
+
+6. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criteria AC3, AC4 and AC5 against the change.
+</requirements>
+
+<constraints>
+- The live task path is untouched: the live task rows, the list encoder, the list cache and the list response shape keep their current behaviour and memory profile.
+- No new HTTP route and no new request parameter; the only new responses are the 503 `archive_index_unavailable` error body on the existing task routes, the 500 `archive_move_failed` body on a failed move-back delete, and the existing 409 `task_exists` / 422 `invalid_frontmatter` bodies naming an archived path. Two new gauges: `vault_api_archive_unreadable_pages{vault}` and `vault_api_archive_nonterminal_pages{vault}`.
+- No new configuration and no dependency on a new `vault-cli` release.
+- The git-rest client can delete a file at a vault-relative path through `DELETE /api/v1/files/{path}` (the existing git-rest delete route); the write call stays. Both calls use the existing gateway secret and initiator header.
+- A move-back is exactly two git-rest calls (write live, delete archive); the write comes first so a failure never loses the page. Between them both files exist and the live copy wins lookups.
+- Archive layout matching is exact: `<tasks_dir>/archive/` followed by three numeric segments `YYYY/MM/DD`, then a safe base name ending `.md`. Anything else under `tasks_dir` is ignored.
+- The archive scan and the lookup table come from prompt 1; do not change the live task path or the list shape.
+- Lock fields (`lock_*`) are neither read nor written here.
+- Tests use throwaway vaults in a temp folder and a real git repository, never a real vault.
+- Every new exported type and method carries GoDoc; errors are wrapped with `github.com/bborbe/errors`; tests use Ginkgo v2 / Gomega.
+- Keep new functions under the `.golangci.yml` funlen 80 / gocognit 20 limits.
+- Do NOT commit — dark-factory handles git.
+- Existing tests must still pass.
+</constraints>
+
+<verification>
+Run `make precommit` — must pass.
+
+Run `go test -mod=mod -race ./pkg/handler -run TestArchiveMoveRacesReopen -count=1 -v` — must pass and print the interleaving names.
+
+Run `go test -mod=mod ./pkg/handler -run TestArchivedReopenFromAnotherClusterIsHealed -count=1 -v` — must pass and log the `find` count, the live path and the gauge readings.
+
+Run `go test -mod=mod ./pkg/gitrest -run TestGitRest -ginkgo.focus=Archive -ginkgo.v` — must report at least one spec passed.
+
+Run `go test -mod=mod ./pkg/handler -run TestHandler -ginkgo.focus=Archive -ginkgo.v` — must report at least one spec passed and list the archive cases.
+</verification>
