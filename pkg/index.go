@@ -1388,6 +1388,12 @@ func taskOwnsKey(task TaskItem, key string) bool {
 // every task. On a busy attached vault the O(tasks) rebuild per changed page was
 // the dominant cost of ApplyPageChange.
 func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
+	i.upsertTaskPage(ctx, page, nil)
+}
+
+// upsertTaskPage is UpsertTask's body. A non-nil batch records the mutation for
+// the refresh tick's single commit instead of copying the task slice per page.
+func (i *Index) upsertTaskPage(ctx context.Context, page *domain.Page, batch *refreshBatch) {
 	// The full build reads each body's Open Questions from the page index, which
 	// parses them while reading the file. This path holds the page's body already,
 	// so it parses the same section from those bytes — the two indexing paths must
@@ -1410,7 +1416,16 @@ func (i *Index) UpsertTask(ctx context.Context, page *domain.Page) {
 		// A page the full build would exclude must not enter through the write
 		// path either, and a page that just became invalid must leave the index.
 		// RemoveTask publishes the delete so a consumer drops the stale row.
-		i.RemoveTask(relPath(i.cfg.VaultPath, page.FilePath))
+		path := relPath(i.cfg.VaultPath, page.FilePath)
+		if batch != nil {
+			batch.removeTask(path)
+			return
+		}
+		i.RemoveTask(path)
+		return
+	}
+	if batch != nil {
+		batch.upsertTask(item)
 		return
 	}
 	i.upsertTaskItem(item)
@@ -1546,12 +1561,18 @@ func (i *Index) RemoveTask(path string) (TaskItem, bool) {
 // identifier (the board does) see the delete before the create, so the later
 // delete cannot erase the new row. It is a no-op when no moved row exists.
 func (i *Index) RemoveTaskMovedFrom(page *domain.Page) {
-	task := domain.NewTask(page.RawMap(), page.FileMetadata, page.Content)
-	id := task.TaskIdentifier()
-	if id == "" {
-		id = slugify(page.Name)
-	}
+	i.removeTaskMovedFromPage(page, nil)
+}
+
+// removeTaskMovedFromPage is RemoveTaskMovedFrom's body; a non-nil batch defers
+// the lookup and removal to the refresh tick's single commit.
+func (i *Index) removeTaskMovedFromPage(page *domain.Page, batch *refreshBatch) {
+	id := taskIdentifierOfPage(page)
 	path := relPath(i.cfg.VaultPath, page.FilePath)
+	if batch != nil {
+		batch.removeTaskMovedFrom(id, path)
+		return
+	}
 	i.mu.RLock()
 	moved := ""
 	for _, t := range i.tasks {
@@ -1564,6 +1585,17 @@ func (i *Index) RemoveTaskMovedFrom(page *domain.Page) {
 	if moved != "" {
 		i.RemoveTask(moved)
 	}
+}
+
+// taskIdentifierOfPage is the identifier a page is indexed under: its
+// task_identifier when present, else its slugged name.
+func taskIdentifierOfPage(page *domain.Page) string {
+	task := domain.NewTask(page.RawMap(), page.FileMetadata, page.Content)
+	id := task.TaskIdentifier()
+	if id == "" {
+		id = slugify(page.Name)
+	}
+	return id
 }
 
 // removeByPath removes the first item whose path equals path, returning the new
@@ -2202,10 +2234,20 @@ func registerTopicKeys(byID map[string]int, item TopicItem, idx int) {
 // the full build would reject (unknown status) is not indexed: its entry is
 // dropped and recorded invalid, as Build would.
 func (i *Index) UpsertGoal(ctx context.Context, page *domain.Page) {
+	i.upsertGoalPage(ctx, page, nil)
+}
+
+// upsertGoalPage is UpsertGoal's body; a non-nil batch defers the mutation to
+// the refresh tick's single commit.
+func (i *Index) upsertGoalPage(ctx context.Context, page *domain.Page, batch *refreshBatch) {
 	item := i.goalItem(page, i.cfg.VaultPath)
 	rejected := false
 	if item.Status != "" {
 		rejected = domain.GoalStatus(item.Status).Validate(ctx) != nil
+	}
+	if batch != nil {
+		batch.upsertGoal(page.Name, item, rejected)
+		return
 	}
 	i.mu.Lock()
 	goals := make([]GoalItem, 0, len(i.goals)+1)
@@ -2343,9 +2385,19 @@ func nonNilStringMap(in map[string]string) map[string]string {
 // UpsertTopic applies one edited topic page in place, replacing the entry at the
 // same Path or appending.
 func (i *Index) UpsertTopic(_ context.Context, page *domain.Page) {
+	i.upsertTopicPage(page, nil)
+}
+
+// upsertTopicPage is UpsertTopic's body; a non-nil batch defers the mutation to
+// the refresh tick's single commit.
+func (i *Index) upsertTopicPage(page *domain.Page, batch *refreshBatch) {
 	item := i.topicItem(page, i.cfg.VaultPath)
+	if batch != nil {
+		batch.upsertTopic(page.Name, item)
+		return
+	}
 	// A page that failed to parse is indexed now, so its warning entry has to go —
-	// the counterpart of markInvalidTopic, and the reason topics carry an invalid map
+	// the counterpart of the refresh path's invalid marking, and the reason topics carry an invalid map
 	// rather than a bare count.
 	i.mu.Lock()
 	topics := make([]TopicItem, 0, len(i.topics)+1)
