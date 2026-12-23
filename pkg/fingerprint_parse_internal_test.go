@@ -49,7 +49,10 @@ func buildBulkRecord(
 	binary.LittleEndian.PutUint32(ret[8:12], dirattr)
 	binary.LittleEndian.PutUint32(ret[12:16], fileattr)
 	// Name attrreference: offset is relative to the attrreference's own start.
-	binary.LittleEndian.PutUint32(rec[pos:], uint32(int32(nameStart-pos))) // #nosec G115 -- test fixture
+	binary.LittleEndian.PutUint32(
+		rec[pos:],
+		uint32(int32(nameStart-pos)),
+	) // #nosec G115 -- test fixture
 	binary.LittleEndian.PutUint32(rec[pos+4:], uint32(len(name)+1))
 	pos += attrRefLen
 	binary.LittleEndian.PutUint32(rec[pos:], objType)
@@ -137,7 +140,10 @@ var _ = Describe("parseBulkFingerprintRecord", func() {
 	It("rejects a name reference whose offset points outside the record", func() {
 		rec := buildBulkRecord("a.md", 1, base, 1, false, true)
 		pos := attrRecordHeaderLen + attrReturnedSetLen
-		binary.LittleEndian.PutUint32(rec[pos:], uint32(int32(1_000_000))) // #nosec G115 -- test fixture
+		binary.LittleEndian.PutUint32(
+			rec[pos:],
+			uint32(int32(1_000_000)),
+		) // #nosec G115 -- test fixture
 		_, err := parseBulkFingerprintRecord(ctx, rec)
 		Expect(err).To(HaveOccurred())
 	})
@@ -171,18 +177,31 @@ var _ = Describe("parseBulkFingerprintRecord", func() {
 	})
 
 	It("rejects a record truncated before the modtime", func() {
-		_, err := parseBulkFingerprintRecord(ctx, rawBulkRecord("a", 0, 0, make([]byte, attrObjTypeLen)))
+		_, err := parseBulkFingerprintRecord(
+			ctx,
+			rawBulkRecord("a", 0, 0, make([]byte, attrObjTypeLen)),
+		)
 		Expect(err).To(HaveOccurred())
 	})
 
 	It("rejects a record truncated before a declared file size", func() {
-		rec := rawBulkRecord("a", 0, attrFileDataLength, make([]byte, attrObjTypeLen+attrTimespecLen))
+		rec := rawBulkRecord(
+			"a",
+			0,
+			attrFileDataLength,
+			make([]byte, attrObjTypeLen+attrTimespecLen),
+		)
 		_, err := parseBulkFingerprintRecord(ctx, rec)
 		Expect(err).To(HaveOccurred())
 	})
 
 	It("rejects a record truncated before a declared directory size", func() {
-		rec := rawBulkRecord("a", attrDirDataLength, 0, make([]byte, attrObjTypeLen+attrTimespecLen))
+		rec := rawBulkRecord(
+			"a",
+			attrDirDataLength,
+			0,
+			make([]byte, attrObjTypeLen+attrTimespecLen),
+		)
 		_, err := parseBulkFingerprintRecord(ctx, rec)
 		Expect(err).To(HaveOccurred())
 	})

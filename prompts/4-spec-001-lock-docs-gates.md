@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 spec: [001-task-file-lock]
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:39:12Z"

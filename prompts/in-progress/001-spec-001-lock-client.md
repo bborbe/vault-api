@@ -1,8 +1,11 @@
 ---
-status: approved
+status: executing
 spec: [001-task-file-lock]
+execution_id: vault-api-task-lock-exec-001-spec-001-lock-client
+dark-factory-version: v0.201.8
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:38:57Z"
+started: "2026-12-23T21:58:54Z"
 ---
 
 # Git-rest lock client
