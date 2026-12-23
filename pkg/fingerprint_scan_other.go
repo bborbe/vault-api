@@ -16,3 +16,9 @@ import (
 func bulkScanFingerprintDir(_ context.Context, _ string) ([]fingerprintEntry, error) {
 	return nil, stderrors.New("bulk directory scan unsupported")
 }
+
+// bulkScanFingerprintDirUnsorted reports that no bulk directory scan exists on
+// this platform; scanPageDirEntriesUnsorted falls back to the per-entry path.
+func bulkScanFingerprintDirUnsorted(_ context.Context, _ string) ([]fingerprintEntry, error) {
+	return nil, stderrors.New("bulk directory scan unsupported")
+}
