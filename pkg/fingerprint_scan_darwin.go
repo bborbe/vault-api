@@ -30,6 +30,18 @@ const bulkScanBufferSize = 64 * 1024
 // (directories). Each record is parsed against the returned-attributes bitmap
 // because the kernel omits attributes that do not apply to an entry's type.
 func bulkScanFingerprintDir(ctx context.Context, dir string) ([]fingerprintEntry, error) {
+	entries, err := bulkScanFingerprintDirUnsorted(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	return entries, nil
+}
+
+// bulkScanFingerprintDirUnsorted is bulkScanFingerprintDir without the sort:
+// callers that build a page state map need no stable order (only the
+// fingerprint digest does), so they skip the sort over every entry.
+func bulkScanFingerprintDirUnsorted(ctx context.Context, dir string) ([]fingerprintEntry, error) {
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "open %s failed", dir)
@@ -80,7 +92,6 @@ func bulkScanFingerprintDir(ctx context.Context, dir string) ([]fingerprintEntry
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(filled, func(i, j int) bool { return filled[i].Name < filled[j].Name })
 	return filled, nil
 }
 
