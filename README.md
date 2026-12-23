@@ -20,6 +20,8 @@ Typed read API over an Obsidian vault working tree. It serves typed tasks and go
 | `GET /readiness` | 200 with `vault`, `index_age_seconds`, `tree_age_seconds`, `head`, `warnings` (plus `write_stall` / `write_stall_reason` when the git-rest write path is stalled, which does **not** change the status); 503 until the first index build, and again whenever either freshness signal leaves `--stale-after`. `?vault=<name>` scopes the answer to one named vault (the primary or an attached vault) |
 | `GET /healthz`, `/metrics`, `/setloglevel/{level}`, `/gc` | Fleet admin endpoints |
 
+`GET /metrics` exposes `vault_api_build_info{version="<resolved>"} 1`, where the version is the link-time version, otherwise `BUILD_GIT_VERSION`, otherwise `dev`.
+
 List responses carry `items`, `total`, `warnings`, `index_age_seconds` and `vaults`. A file whose frontmatter does not parse, or whose `status`/`phase` is present but not a known value, is excluded from list results and counted in `warnings` — never coerced.
 
 Task, goal and topic projections carry `running` — the page's `running:` frontmatter, a real boolean meaning "a session should be alive on this page". Start sets it, so does setting an operator flag (see Writes), Stop clears it, and a fleet tick reopens any row carrying it that has no live session, flagged or not. It is served so that tick reads the positive signal from the index instead of re-parsing every page. A terminal status (`completed` / `aborted`) clears it at write time, so a finished row is never reopened.

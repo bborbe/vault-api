@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- feat: **every vault-api instance reports its release through a `vault_api_build_info` gauge on `/metrics`.** `pkg/version` registers a gauge named `vault_api_build_info` with a single `version` label and value always `1`; the version resolves in the order link-time `version.Version`, `BUILD_GIT_VERSION`, then `dev` via `version.Resolve`, so release archives report their link-time version, container images report `BUILD_GIT_VERSION`, and local builds report `dev`. `version.NewBuildInfoCollector` builds the gauge and the package `init()` registers it with the default registry so no wiring is needed. Change set: `pkg/version/build_info.go`, `pkg/version/version_suite_test.go`, `pkg/version/build_info_test.go`, `README.md`, `CHANGELOG.md`.
+
 ## v0.94.5
 
 - perf: **full task-list responses encode in 512-row chunks from the published task slice instead of one json.Marshal over a copied result.** `Index.TaskPartRows` returns the served index's immutable `[]TaskItem` slice and the matching positions under its read lock, so `writeCachedTaskList` no longer calls `filterTasks` to copy every matching row and encodes outside the index lock in fixed chunks (`marshalTaskPartRows`); a 40k-row full list's output is byte-for-byte identical (verified against the old encoder on the real 40,266-page private-agent copy for all six list queries and field projections, plus empty/filtered/special-character/field-projection edge cases), response headers and cache semantics are unchanged, and a chunk marshal failure returns no body so the handler falls back to the uncached path instead of a truncated 200. Measured locally on the 40,266-page private-agent copy (30 s refresh ticks with 2–30 changed pages, six list keys, 1/8 concurrent readers, GOGC=100, cache cap 192 MiB): 15-min peak RSS 823.5 → 534.6 MiB (prune+encoder), peak heap 688.7 → 309.7 MiB, CPU 19.5 → 19.2 s, hit rate 0.09 → 0.10. Change set: `pkg/index.go`, `pkg/handler/list_cache.go`, `pkg/handler/list_cache_encode_internal_test.go`, `CHANGELOG.md`. Task: 5dde890b-65ca-4d0e-8cad-655f0d4dcf3e

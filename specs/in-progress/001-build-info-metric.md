@@ -1,7 +1,10 @@
 ---
-status: approved
+status: prompted
 approved: "2026-12-23T13:11:11Z"
+generating: "2026-12-23T21:27:42Z"
+prompted: "2026-12-23T21:34:33Z"
 branch: dark-factory/build-info-metric
+task: 14c0d271-c7ff-55e9-aaae-541729036361
 ---
 
 ## Summary

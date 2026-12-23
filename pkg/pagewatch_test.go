@@ -588,7 +588,9 @@ var _ = Describe("ScanPageStateAndFingerprint", func() {
 		))
 		writeFile(filepath.Join(root, "goals"), "Goal One", "---\ntitle: Goal One\n---\n")
 		writeFile(filepath.Join(root, "topics"), "Topic One", "---\ntitle: Topic One\n---\n")
-		Expect(os.WriteFile(filepath.Join(root, "tasks", "notes.txt"), []byte("x"), 0o600)).To(Succeed())
+		Expect(
+			os.WriteFile(filepath.Join(root, "tasks", "notes.txt"), []byte("x"), 0o600),
+		).To(Succeed())
 		Expect(os.MkdirAll(filepath.Join(root, "tasks", "subdir"), 0o700)).To(Succeed())
 		cfg := vaultapi.Config{
 			VaultPath: root, VaultName: "v",

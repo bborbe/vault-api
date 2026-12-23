@@ -333,48 +333,51 @@ var _ = Describe("Index.UpsertTask", func() {
 			"an incrementally indexed task must be indistinguishable from a built one")
 	})
 
-	It("re-points a shared identifier to the last remaining owner and drops a changed identifier's key", func() {
-		// UpsertTask replaces by path, so a path-preserving replace keeps the title
-		// (the page name) and can change the task identifier. Two pages sharing one
-		// task_identifier share the byID key, and the full build lets the last one
-		// win. Replacing the last owner with a new identifier must re-point the
-		// shared key to the remaining owner, and replacing that one too must drop
-		// the key instead of leaving it addressable.
-		pageFor := func(name, id string) *domain.Page {
-			return domain.NewPage(
-				map[string]any{"task_identifier": id, "status": "in_progress"},
-				domain.FileMetadata{
-					Name:     name,
-					FilePath: filepath.Join(vaultPath, "25 Tasks", name+".md"),
-				},
-				domain.Content("---\ntask_identifier: "+id+
-					"\nstatus: in_progress\n---\nbody\n"),
-			)
-		}
-		index.UpsertTask(ctx, pageFor("Alpha", "shared-id"))
-		index.UpsertTask(ctx, pageFor("Bravo", "shared-id"))
+	It(
+		"re-points a shared identifier to the last remaining owner and drops a changed identifier's key",
+		func() {
+			// UpsertTask replaces by path, so a path-preserving replace keeps the title
+			// (the page name) and can change the task identifier. Two pages sharing one
+			// task_identifier share the byID key, and the full build lets the last one
+			// win. Replacing the last owner with a new identifier must re-point the
+			// shared key to the remaining owner, and replacing that one too must drop
+			// the key instead of leaving it addressable.
+			pageFor := func(name, id string) *domain.Page {
+				return domain.NewPage(
+					map[string]any{"task_identifier": id, "status": "in_progress"},
+					domain.FileMetadata{
+						Name:     name,
+						FilePath: filepath.Join(vaultPath, "25 Tasks", name+".md"),
+					},
+					domain.Content("---\ntask_identifier: "+id+
+						"\nstatus: in_progress\n---\nbody\n"),
+				)
+			}
+			index.UpsertTask(ctx, pageFor("Alpha", "shared-id"))
+			index.UpsertTask(ctx, pageFor("Bravo", "shared-id"))
 
-		task, found, _ := index.GetTask("shared-id")
-		Expect(found).To(BeTrue())
-		Expect(task.Title).To(Equal("Bravo"), "the last task with the identifier owns the key")
+			task, found, _ := index.GetTask("shared-id")
+			Expect(found).To(BeTrue())
+			Expect(task.Title).To(Equal("Bravo"), "the last task with the identifier owns the key")
 
-		index.UpsertTask(ctx, pageFor("Bravo", "unique-2"))
-		task, found, _ = index.GetTask("shared-id")
-		Expect(found).To(BeTrue())
-		Expect(task.Title).To(Equal("Alpha"), "the remaining owner keeps the shared key")
-		renamed, found, _ := index.GetTask("unique-2")
-		Expect(found).To(BeTrue())
-		Expect(renamed.Title).To(Equal("Bravo"))
-		all, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
-		Expect(all).To(HaveLen(2), "the same page must not be indexed twice")
+			index.UpsertTask(ctx, pageFor("Bravo", "unique-2"))
+			task, found, _ = index.GetTask("shared-id")
+			Expect(found).To(BeTrue())
+			Expect(task.Title).To(Equal("Alpha"), "the remaining owner keeps the shared key")
+			renamed, found, _ := index.GetTask("unique-2")
+			Expect(found).To(BeTrue())
+			Expect(renamed.Title).To(Equal("Bravo"))
+			all, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+			Expect(all).To(HaveLen(2), "the same page must not be indexed twice")
 
-		index.UpsertTask(ctx, pageFor("Alpha", "unique-1"))
-		_, found, _ = index.GetTask("shared-id")
-		Expect(found).To(BeFalse(), "no task carries the old identifier any more")
-		final, found, _ := index.GetTask("unique-1")
-		Expect(found).To(BeTrue())
-		Expect(final.Title).To(Equal("Alpha"))
-	})
+			index.UpsertTask(ctx, pageFor("Alpha", "unique-1"))
+			_, found, _ = index.GetTask("shared-id")
+			Expect(found).To(BeFalse(), "no task carries the old identifier any more")
+			final, found, _ := index.GetTask("unique-1")
+			Expect(found).To(BeTrue())
+			Expect(final.Title).To(Equal("Alpha"))
+		},
+	)
 
 	It("keeps a shared identifier on a later task when an earlier owner is replaced", func() {
 		// The full build registers tasks in slice order, so the last task carrying a
