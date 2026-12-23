@@ -1,5 +1,7 @@
 ---
-status: draft
+status: approved
+approved: "2026-12-23T21:10:26Z"
+branch: dark-factory/archive-task-index
 ---
 
 ## Summary
