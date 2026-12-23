@@ -47,8 +47,8 @@ Coding guides (in-container paths):
 
 1.1 Add the four routes to the `## Endpoints` table (or an adjacent short section linked from it), keeping the existing table style:
 
-- `POST /api/v1/tasks/{id}/lock` — take the lock inside the task file; body `lock_cluster`, `lock_job`, `lock_id`, `lock_valid_until`, `lock_keys`; off by default (`--lock-enabled`), 404 when off.
-- `GET /api/v1/tasks/{id}/lock` — read the lock fresh from the remote (git-rest's real fetch); empty `lock_id`/`lock_valid_until` when unlocked; no derived boolean.
+- `POST /api/v1/tasks/{id}/lock` — take the lock inside the task file; body `lock_cluster`, `lock_job`, `lock_id`, `lock_valid_until`, `lock_keys`; 200 answers `task_id`, `path`, `lock_id`, `lock_valid_until`, `status`, `phase`, `head_sha`; off by default (`--lock-enabled`), 404 when off.
+- `GET /api/v1/tasks/{id}/lock` — read the lock fresh from the remote (git-rest's real fetch); 200 answers `task_id`, `path`, `lock_id`, `lock_valid_until`, `lock_job`, `status`, `phase`, `head_sha`; empty `lock_id`/`lock_valid_until`/`lock_job` when unlocked, empty `status`/`phase` when the page lacks them; no derived boolean.
 - `DELETE /api/v1/tasks/{id}/lock?lock_id=<id>` — release the holder's lock.
 - `GET /api/v1/locks` — list every live lock with its keys, served from the primary index.
 
@@ -56,6 +56,7 @@ Coding guides (in-container paths):
 
 - Flags: `--lock-enabled` / `LOCK_ENABLED` (default `false`; when off the four routes answer `404`, no lock fields are projected and no git-rest lock call is made) and `--lock-timeout` / `LOCK_TIMEOUT` (default `60s`, must be `> 0`; HTTP client timeout for take and release; the check keeps the 10 s timeout; the lock client does not feed the write-stall tracker).
 - The list response shape: `items` (each with `task_id`, `title`, `path`, `lock_cluster`, `lock_job`, `lock_id`, `lock_valid_until`, `lock_keys`), `total`, `vault`, `head`, `index_age_seconds`, `as_of`. Explain that a lock is live while `lock_valid_until + 2 minutes >= now` on vault-api's clock and that an absent or unparseable `lock_valid_until` counts as live (fail closed), `items` is sorted by `path`, and `lock_keys` is `[]` when absent.
+- The take/check reply shapes and where `status` and `phase` (and `lock_job` on the check) come from: relayed from git-rest's answer read at the fetched remote head (git-rest is the source); empty only when the task page itself lacks the field (for `lock_job`, when the file has no lock); a git-rest answer missing one of those keys answers `503 LOCK_UPSTREAM_FAILED`.
 - The error codes: `LOCK_HELD`, `LOCK_CONFLICT`, `LOCK_ID_MISMATCH`, `MISSING_FRONTMATTER` (relayed from git-rest byte-for-byte), and `LOCK_UPSTREAM_FAILED`, `INVALID_BODY`, `NOT_FOUND` (produced by vault-api). State that every lock error body is `{"error":{"code":"...","message":"..."}}` and that a failed read or upstream failure is never reported as free or taken.
 - Link git-rest's lock endpoint contract rather than duplicating its status table: `https://github.com/bborbe/git-rest/blob/master/docs/locks.md`.
 
@@ -95,7 +96,7 @@ lock_keys:
 </requirements>
 
 <constraints>
-- The README names the four routes, `--lock-enabled` and `--lock-timeout`, the lock list response shape (`items`, `total`, `vault`, `head`, `index_age_seconds`, `as_of`) and the error codes (`LOCK_HELD`, `LOCK_CONFLICT`, `LOCK_ID_MISMATCH`, `MISSING_FRONTMATTER`, `LOCK_UPSTREAM_FAILED`, `INVALID_BODY`, `NOT_FOUND`), and links git-rest's `docs/locks.md` rather than duplicating the endpoint contract.
+- The README names the four routes, `--lock-enabled` and `--lock-timeout`, the take/check reply shapes (`status`, `phase`; `lock_job` on the check — relayed from git-rest, missing key → `503`), the lock list response shape (`items`, `total`, `vault`, `head`, `index_age_seconds`, `as_of`) and the error codes (`LOCK_HELD`, `LOCK_CONFLICT`, `LOCK_ID_MISMATCH`, `MISSING_FRONTMATTER`, `LOCK_UPSTREAM_FAILED`, `INVALID_BODY`, `NOT_FOUND`), and links git-rest's `docs/locks.md` rather than duplicating the endpoint contract.
 - `CHANGELOG.md` gains a bullet under `## Unreleased` (create the heading if absent), above the newest version section.
 - Memory: the lock fields are five fields on the task row type (empty for unlocked rows); no new retained map and no body retained. The 40,000-task rebuild peak with `--lock-enabled=true` is within 10% of the flag-off build, the retained heap delta of the five fields is at most 150 bytes per task row (measured, never a constant), and the existing `TestBuildPeakAllocation` bar (`buildPeakBaselineBytes * 60 / 100`) still passes.
 - With `--lock-enabled=false` (default) the routes answer `404`, the task list carries no `lock_*` fields, and existing tests pass with no existing test file edited.
@@ -120,6 +121,7 @@ All must exit 0. Then every line must print `ok`:
 grep -q 'tasks/{id}/lock' README.md && echo ok
 grep -q 'lock-enabled' README.md && echo ok
 grep -q 'lock-timeout' README.md && echo ok
+grep -q 'lock_job' README.md && echo ok
 grep -q 'index_age_seconds' README.md && echo ok
 grep -q 'as_of' README.md && echo ok
 for code in LOCK_HELD LOCK_CONFLICT LOCK_ID_MISMATCH MISSING_FRONTMATTER LOCK_UPSTREAM_FAILED INVALID_BODY NOT_FOUND; do grep -q "$code" README.md || { echo "missing $code"; exit 1; }; done && echo ok

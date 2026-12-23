@@ -41,8 +41,9 @@ Read before changing anything:
 
 The git-rest lock contract (fixed by git-rest spec 028):
 
-- `POST /api/v1/locks/{path}` body `{"lock_cluster","lock_job","lock_id","lock_valid_until","lock_keys"}` → `200 {"lock_id","lock_valid_until","head_sha"}`; `409` (`LOCK_HELD` with `lock_id`/`lock_valid_until`/`lock_keys` sibling to `error`, or `LOCK_CONFLICT`), `422 MISSING_FRONTMATTER`, `404`, `400`, `503`.
-- `GET /api/v1/locks/{path}` → `200 {"lock_id","lock_valid_until","head_sha"}`; `404`, `400`, `503`.
+- `POST /api/v1/locks/{path}` body `{"lock_cluster","lock_job","lock_id","lock_valid_until","lock_keys"}` → `200 {"lock_id","lock_valid_until","status","phase","head_sha"}`; `409` (`LOCK_HELD` with `lock_id`/`lock_valid_until`/`lock_keys` sibling to `error`, or `LOCK_CONFLICT`), `422 MISSING_FRONTMATTER`, `404`, `400`, `503`.
+- `GET /api/v1/locks/{path}` → `200 {"lock_id","lock_valid_until","lock_job","status","phase","head_sha"}`; `404`, `400`, `503`.
+- `status` and `phase` are the task file's frontmatter at the fetched remote head (`lock_job` on the read is the lock's job from the same head). git-rest is the source: a JSON key absent from git-rest's answer is an unexpected shape (the client must reject it as `ErrLockUpstream` → `503`); a key present with an empty string value is valid and relayed empty (the page itself lacks the field).
 - `DELETE /api/v1/locks/{path}?lock_id=<id>` → `200 {"head_sha"}`; `409` (`LOCK_ID_MISMATCH` or `LOCK_CONFLICT`), `404`, `400`, `503`.
 
 Coding guides (in-container paths):
@@ -135,12 +136,17 @@ const (
 - Decode the JSON body with `json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024))` and `decoder.DisallowUnknownFields()` into a struct with the five fields `lock_cluster`, `lock_job`, `lock_id`, `lock_valid_until`, `lock_keys`.
 - Validate: `lock_cluster`, `lock_job`, `lock_id` non-empty strings; `lock_valid_until` non-empty and parses with `time.Parse(time.RFC3339, ...)`; `lock_keys` non-empty and every entry non-empty. Any decode error (including unknown fields) or validation failure answers `400` `INVALID_BODY` and makes no git-rest call.
 - Call `deps.lock.Client.TakeLock(r.Context(), item.Path, gitrest.LockRequest{LockCluster: ..., LockJob: ..., LockID: ..., LockValidUntil: ..., LockKeys: ...})` with the five values verbatim.
-- On success answer `200` with `{"task_id": item.ID, "path": item.Path, "lock_id": result.LockID, "lock_valid_until": result.LockValidUntil, "head_sha": result.HeadSHA}` (git-rest's idempotent `200` for the same `lock_id` flows through the same path).
+- On success answer `200` with `{"task_id": item.ID, "path": item.Path, "lock_id": result.LockID, "lock_valid_until": result.LockValidUntil, "status": result.Status, "phase": result.Phase, "head_sha": result.HeadSHA}` (git-rest's idempotent `200` for the same `lock_id` flows through the same path).
 
 3.2 Check — `GET /api/v1/tasks/{id}/lock`:
 - Resolve the path first (404 `NOT_FOUND`, no git-rest call).
 - Call `deps.lock.Client.ReadLock(r.Context(), item.Path)`.
-- On success answer `200` with `{"task_id": item.ID, "path": item.Path, "lock_id": state.LockID, "lock_valid_until": state.LockValidUntil, "head_sha": state.HeadSHA}` verbatim — empty strings stay empty strings, an unparseable `lock_valid_until` is relayed as-is, no boolean is derived.
+- On success answer `200` with `{"task_id": item.ID, "path": item.Path, "lock_id": state.LockID, "lock_valid_until": state.LockValidUntil, "lock_job": state.LockJob, "status": state.Status, "phase": state.Phase, "head_sha": state.HeadSHA}` verbatim — empty strings stay empty strings, an unparseable `lock_valid_until` is relayed as-is, no boolean is derived.
+
+3.2a Extend the git-rest client from prompt 1 (`pkg/gitrest/locks.go`) for the new reply fields — additive, existing prompt-1 tests keep passing:
+- Add `Status string` and `Phase string` to `LockResult`; add `LockJob string`, `Status string`, `Phase string` to `LockState`.
+- Decode the git-rest `200` through a wire struct whose `status`, `phase` and `lock_job` fields are `*string`, so presence is distinguishable: a key absent from git-rest's JSON is `ErrLockUpstream` (wrapped, `<call>: missing <key>`), a key present with `""` yields the empty string. Take requires `status` and `phase`; Read requires `status`, `phase` and `lock_job`. Validate `lock_id`/`lock_valid_until` as prompt 1 does (unchanged). Never default a missing key to an empty string.
+- Add the matching client cases to `pkg/gitrest/locks_test.go` (extend the file prompt 1 created): a take `200` and a read `200` carrying `status`/`phase`/`lock_job` decode into the fields; a take or read `200` missing `status` or `phase`, and a read `200` missing `lock_job`, return `ErrLockUpstream`; a `200` with `"status":""`, `"phase":""` and `"lock_job":""` present decodes to empty strings with no error.
 
 3.3 Release — `DELETE /api/v1/tasks/{id}/lock?lock_id=<id>`:
 - Resolve the path first (404 `NOT_FOUND`, no git-rest call).
@@ -155,7 +161,7 @@ const (
   - `400` → `400` structured `INVALID_BODY`.
   - any other status (`500`, `502`, `503`, any unexpected code) → `503` structured `LOCK_UPSTREAM_FAILED`.
 - any other error (wraps `gitrest.ErrLockUpstream`, transport/timeout/decode/shape validation) → `503` structured `LOCK_UPSTREAM_FAILED`.
-- Every `LOCK_UPSTREAM_FAILED` body carries only `{"error":{"code":"LOCK_UPSTREAM_FAILED","message":"..."}}` — never `lock_id`, `lock_valid_until`, `head_sha` or any lock data.
+- Every `LOCK_UPSTREAM_FAILED` body carries only `{"error":{"code":"LOCK_UPSTREAM_FAILED","message":"..."}}` — never `lock_id`, `lock_valid_until`, `lock_job`, `status`, `phase`, `head_sha` or any lock data.
 
 ## 4. Flags and wiring (`main.go`)
 
@@ -177,9 +183,11 @@ LockTimeout libtime.Duration `required:"false" arg:"lock-timeout" env:"LOCK_TIME
 Ginkgo v2 / Gomega. New file `pkg/handler/lock_test.go` (package `handler_test`), top-level `Describe("Lock handlers", ...)` so `-ginkgo.focus 'Lock'` selects every spec. Use a plain `fakeLockClient` (a hand-written struct recording the last call and returning configurable results/errors, like `fakeRefClient` in `claims_test.go`) — no Counterfeiter mock. New file `main_lock_internal_test.go` (package `main`) for the timeout validation.
 
 5.1 AC1 — relay contract with a test git-rest server: an `httptest.NewServer` implementing spec 028's three endpoints (recording method, `EscapedPath()`, `RawQuery`, decoded body; answering per test case) + a real `gitrest.NewLockClient(server.URL, secret, &http.Client{Timeout: 10*time.Second}, time.Minute)` + a fixture vault with one task file with frontmatter (`25 Tasks/Alpha.md`, identifier `task-1`) + `NewHandlerWithLocks` enabled:
-- `POST /api/v1/tasks/task-1/lock` with `{"lock_cluster":"nukeprod","lock_job":"job-1","lock_id":"<uuid>","lock_valid_until":"<RFC3339 later than now>","lock_keys":["task/task-1","pr/Seibert-Data/agent/60","repo/Seibert-Data/agent"]}` → `200` with `task_id`, `path`, `lock_id`, `lock_valid_until`, `head_sha`; the test server recorded `POST /api/v1/locks/25%20Tasks/Alpha.md` whose JSON body carries the five fields unchanged.
-- `GET /api/v1/tasks/task-1/lock` → `200` with the same `lock_id`, `lock_valid_until`, `head_sha`; the test server recorded `GET` on the escaped path.
+- `POST /api/v1/tasks/task-1/lock` with `{"lock_cluster":"nukeprod","lock_job":"job-1","lock_id":"<uuid>","lock_valid_until":"<RFC3339 later than now>","lock_keys":["task/task-1","pr/Seibert-Data/agent/60","repo/Seibert-Data/agent"]}` → `200` with `task_id`, `path`, `lock_id`, `lock_valid_until`, `status`, `phase`, `head_sha`; the test server recorded `POST /api/v1/locks/25%20Tasks/Alpha.md` whose JSON body carries the five fields unchanged.
+- `GET /api/v1/tasks/task-1/lock` → `200` with the same `lock_id`, `lock_valid_until`, `lock_job`, `status`, `phase` and `head_sha`; the test server recorded `GET` on the escaped path.
 - a check whose server answer has `lock_id` with empty `lock_valid_until` → `200` verbatim; a check whose answer has `lock_id` with an unparseable `lock_valid_until` → `200` verbatim.
+- a server answer with `"status":""`, `"phase":""` (and `"lock_job":""` on the check) present → `200` with empty strings (a page without `status`/`phase`, and no lock for `lock_job`).
+- a server answer missing `status` or `phase` (take or check) or missing `lock_job` (check) — an older git-rest — → `503 LOCK_UPSTREAM_FAILED` with no lock data; vault-api never invents an empty value.
 - `DELETE /api/v1/tasks/task-1/lock?lock_id=<id>` → `200` with `task_id`, `path`, `head_sha`; the server recorded `DELETE /api/v1/locks/25%20Tasks/Alpha.md?lock_id=<id>`.
 - a second `POST` with a different `lock_id` while held → `409` with git-rest's body relayed byte-for-byte (`error.code` `LOCK_HELD` with top-level `lock_id`, `lock_valid_until`, `lock_keys`).
 - a repeat `POST` with the same `lock_id` → `200` with `head_sha` equal to the fetched head and the server recorded no new commit.
@@ -188,7 +196,7 @@ Ginkgo v2 / Gomega. New file `pkg/handler/lock_test.go` (package `handler_test`)
 5.2 AC2 — failed read / lost reply with the fake lock client (each case returns `503` with `{"error":{"code":"LOCK_UPSTREAM_FAILED","message":"..."}}` and no `lock_id`, `lock_valid_until` or `head_sha` in the body):
 - unreachable git-rest (fake returns a wrapped `gitrest.ErrLockUpstream` carrying a dial/connection error).
 - timeout (fake returns a wrapped `context.DeadlineExceeded` / `gitrest.ErrLockUpstream`).
-- unknown answer (fake returns a wrapped `gitrest.ErrLockUpstream`; plus a handler test with the real `gitrest.NewLockClient` against a test server answering a `200` that is not JSON, a `200` missing `head_sha`, a `200` with `lock_id` empty and `lock_valid_until` set, and a `500`, each → `503 LOCK_UPSTREAM_FAILED`).
+- unknown answer (fake returns a wrapped `gitrest.ErrLockUpstream`; plus a handler test with the real `gitrest.NewLockClient` against a test server answering a `200` that is not JSON, a `200` missing `head_sha`, a `200` missing `status`/`phase`/`lock_job`, a `200` with `lock_id` empty and `lock_valid_until` set, and a `500`, each → `503 LOCK_UPSTREAM_FAILED`).
 - the same three categories on take and release → `503 LOCK_UPSTREAM_FAILED` and no `head_sha`.
 
 5.3 AC5 — validation and status relay:
@@ -211,6 +219,7 @@ Ginkgo v2 / Gomega. New file `pkg/handler/lock_test.go` (package `handler_test`)
 - With `--lock-enabled=false` (default) no lock route is registered (`POST`, `GET`, `DELETE` on `/api/v1/tasks/{id}/lock` answer `404`) and no git-rest lock call is made.
 - `{id}` resolves through the primary index as `GET /api/v1/tasks/{id}` does (task identifier or filename slug); an unknown id or a row outside the tasks directory's top level answers `404 NOT_FOUND` with no git-rest call.
 - The five lock fields are forwarded verbatim; an invalid body answers `400 INVALID_BODY` with no git-rest call; `DELETE` without `lock_id` answers `400 INVALID_BODY` with no git-rest call.
+- Reply shapes: take `200` carries `task_id`, `path`, `lock_id`, `lock_valid_until`, `status`, `phase`, `head_sha`; check `200` carries `task_id`, `path`, `lock_id`, `lock_valid_until`, `lock_job`, `status`, `phase`, `head_sha`; release `200` carries `task_id`, `path`, `head_sha`. `status`, `phase` and `lock_job` are relayed from git-rest's answer (git-rest is the source); a git-rest `200` missing one of those keys is an unexpected shape → `503 LOCK_UPSTREAM_FAILED`, never an invented empty value; an empty string value is relayed empty (for `status`/`phase` the page lacks the field; for `lock_job` the file has no lock).
 - Error codes: vault-api's own are `INVALID_BODY`, `NOT_FOUND` and `LOCK_UPSTREAM_FAILED`; relayed git-rest codes stay verbatim — `LOCK_HELD`, `LOCK_CONFLICT`, `LOCK_ID_MISMATCH`, `MISSING_FRONTMATTER`. A git-rest `404` becomes `404 NOT_FOUND`, a git-rest `400` becomes `400 INVALID_BODY`, a git-rest `503` (and any other non-relayed status) becomes `503 LOCK_UPSTREAM_FAILED`.
 - Every error body vault-api produces on a lock route has the shape `{"error":{"code":"...","message":"..."}}`; relayed git-rest bodies keep their fields verbatim byte-for-byte.
 - `--lock-timeout` (default 60 s, must be > 0; `<= 0` is a startup error) applies to take and release; the check keeps the existing 10 s timeout; the inbound request context still bounds every call. The lock client does not feed the shared write-stall tracker.
@@ -246,6 +255,9 @@ grep -q 'NOT_FOUND' pkg/handler/lock.go && echo ok
 grep -q 'validateLockConfig' main.go && echo ok
 grep -q 'func (a \*application) lockClient' main.go && echo ok
 ! grep -A8 'func (a \*application) lockClient' main.go | grep -q 'gitRestOptions' && echo ok
+grep -q 'LockJob' pkg/gitrest/locks.go && echo ok
+grep -q 'LockJob' pkg/handler/lock.go && echo ok
+grep -q '"phase"' pkg/handler/lock.go && echo ok
 ```
 
 Before you finish, re-run `<verification>` and confirm it passes; walk AC1, AC2 (handler half), AC4 (routes), AC5 and AC6 (handler gate) against the change.
