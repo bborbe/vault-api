@@ -1658,7 +1658,7 @@ func (i *Index) taskItem(
 	if goals == nil {
 		goals = []string{}
 	}
-	return TaskItem{
+	item := TaskItem{
 		ID:                     id,
 		TaskIdentifierPrevious: task.GetString("task_identifier_previous"),
 		Title:                  page.Name,
@@ -1725,45 +1725,45 @@ func (i *Index) taskItem(
 		FlagSetBy:       task.GetString("flag_set_by"),
 		FlagSetAt:       task.GetTime("flag_set_at"),
 		OpenQuestions:   nonNilOpenQuestions(openQuestions),
-		// The four fields a consumer would otherwise read out of the record
-		// endpoint's untyped frontmatter map. Projected from the same parsed page
-		// as everything above, so carrying them costs no additional read.
-		Cwd:             optionalString(task.GetString("cwd")),
-		ManagedBy:       managedByValue(task),
-		Launcher:        optionalString(task.GetString("launcher")),
-		GoalLoop:        task.GetBool("goal_loop"),
-		Target:          optionalString(task.GetString("target")),
-		Shipping:        task.GetBool("shipping"),
-		MetricsSessions: metricsSessionIDs(task.MetricsSessions()),
-		// The sweep gate's three fields. ProgressHash and Met are body-derived and
-		// are computed here from the page's own body — the alternative is one record
-		// read per tracked row on every list call, which is the N+1 this projection
-		// exists to remove. DeclaredWait is frontmatter and rides along so one row
-		// answers all three.
-		//
-		// body is passed in rather than read from page.Content: the page index drops
-		// every body it parses, so a page handed over by ListEntries carries an EMPTY
-		// Content. Hashing that would serve the empty-string hash for every page and
-		// silently report "no progress recorded" for the whole vault.
-		ProgressHash: ProgressHash(body),
-		Met:          CheckboxCount(body, ""),
-		DeclaredWait: task.GetString("declared_wait"),
-		// The five fields claude-supervisor's unclaimable / expired-defer readers
-		// parse locally today. Projected from the same parsed page, so they cost no
-		// additional read. The two dates are passed through as written rather than
-		// parsed: the consumer only needs their first ten characters, and a parse
-		// would introduce a failure mode the raw value does not have.
-		TargetVault:  task.GetString("target_vault"),
-		CreatedBy:    task.GetString("created_by"),
-		Recurring:    task.GetString("recurring"),
-		CreatedDate:  optionalString(task.GetString("created_date")),
-		JobStartedAt: optionalString(task.GetString("job_started_at")),
-		// The three task-page fields pkg/decisionresolve reads; TaskIdentifier is the
-		// raw frontmatter value, not ID.
-		TaskIdentifier:    task.GetString("task_identifier"),
-		RequiredDecision:  task.GetString("required_decision"),
-		WideReachDecision: task.GetString("wide_reach_decision"),
-	}, "", true
+	}
+	applyTaskRecordAndSweepFields(&item, task, body)
+	return item, "", true
+}
+
+// applyTaskRecordAndSweepFields fills the trailing TaskItem fields: the ones a
+// consumer would otherwise read out of the record endpoint's untyped frontmatter
+// map, the body-derived sweep-gate fields, and the fields claude-supervisor's
+// unclaimable / expired-defer readers parse locally today. Projected from the
+// same parsed page, so carrying them costs no additional read.
+//
+// body is passed in rather than read from page.Content: the page index drops
+// every body it parses, so a page handed over by ListEntries carries an EMPTY
+// Content. Hashing that would serve the empty-string hash for every page and
+// silently report "no progress recorded" for the whole vault.
+func applyTaskRecordAndSweepFields(item *TaskItem, task *domain.Task, body string) {
+	item.Cwd = optionalString(task.GetString("cwd"))
+	item.ManagedBy = managedByValue(task)
+	item.Launcher = optionalString(task.GetString("launcher"))
+	item.GoalLoop = task.GetBool("goal_loop")
+	item.Target = optionalString(task.GetString("target"))
+	item.Shipping = task.GetBool("shipping")
+	item.MetricsSessions = metricsSessionIDs(task.MetricsSessions())
+	item.ProgressHash = ProgressHash(body)
+	item.Met = CheckboxCount(body, "")
+	item.DeclaredWait = task.GetString("declared_wait")
+	// The two dates are passed through as written rather than parsed: the
+	// consumer only needs their first ten characters, and a parse would
+	// introduce a failure mode the raw value does not have.
+	item.TargetVault = task.GetString("target_vault")
+	item.CreatedBy = task.GetString("created_by")
+	item.Recurring = task.GetString("recurring")
+	item.CreatedDate = optionalString(task.GetString("created_date"))
+	item.JobStartedAt = optionalString(task.GetString("job_started_at"))
+	// The three task-page fields pkg/decisionresolve reads; TaskIdentifier is
+	// the raw frontmatter value, not ID.
+	item.TaskIdentifier = task.GetString("task_identifier")
+	item.RequiredDecision = task.GetString("required_decision")
+	item.WideReachDecision = task.GetString("wide_reach_decision")
 }
 
 // normalizeTaskPhase returns the task's normalised phase and the raw value when

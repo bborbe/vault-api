@@ -4,6 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- fix: **`make precommit`'s golangci-lint gate is green again on master.** Five golangci-lint v2.14.0 findings are cleared by extraction and a taint-cause fix, with no suppression and no config change: `pkg/index.go` `taskItem` (funlen 92 > 80) moves its trailing record/sweep fields into `applyTaskRecordAndSweepFields`; `main.go` `(*application).attachedTick` (gocognit 21 > 20) moves the backstop changed-set refresh into `backstopAttached`; `ownership_grep_guard_test.go` `ogWriteExprs` and `ogCall` (gocognit 23 > 20 each) split per-extension helpers and an `ogCallScan` step scanner; and `pkg/handler/list_cache.go` (gosec G705) escapes the query-derived cache key with `url.QueryEscape` before the cache lookup so the cached fragment cannot carry raw request text. `make lint` prints `0 issues.` and `make test` stays green. Change set: `pkg/index.go`, `main.go`, `ownership_grep_guard_test.go`, `pkg/handler/list_cache.go`, `CHANGELOG.md`. Task: 87d43d45-ebf4-45c3-abad-b4d23cef450a
 - test: name the new code folder in the task fixture
 
 ## v0.94.1
