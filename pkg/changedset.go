@@ -470,6 +470,10 @@ func (i *Index) applyChangedWork(
 ) (int, map[changedPage]struct{}, error) {
 	parsed := 0
 	unapplied := make(map[changedPage]struct{})
+	batch := i.newRefreshBatch()
+	// Commit on every exit, including an interrupted tick: the pages applied
+	// before the deadline must not be dropped on the floor.
+	defer batch.commit()
 	for idx, page := range work {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			for _, rest := range work[idx:] {
@@ -477,7 +481,7 @@ func (i *Index) applyChangedWork(
 			}
 			return parsed, unapplied, errors.Wrap(ctx, ctxErr, "refresh apply interrupted")
 		}
-		if i.applyChangedPage(ctx, store, page) {
+		if i.applyChangedPage(ctx, store, page, batch) {
 			parsed++
 			continue
 		}
@@ -520,6 +524,7 @@ func (i *Index) applyChangedPage(
 	ctx context.Context,
 	store storage.PageStorage,
 	page changedPage,
+	batch *refreshBatch,
 ) bool {
 	path := filepath.Join(i.cfg.VaultPath, page.dir, page.name+".md")
 	info, statErr := os.Stat(path)
@@ -529,7 +534,7 @@ func (i *Index) applyChangedPage(
 			return false
 		}
 		i.forgetPageStat(page)
-		i.removeChangedPage(page)
+		i.removeChangedPage(page, batch)
 		return true
 	}
 	// The diff re-lists every dirty page on every tick until something commits
@@ -544,7 +549,7 @@ func (i *Index) applyChangedPage(
 		// A file that reads but does not parse is not a transient failure: retrying
 		// it re-fails on every tick, keeps its stale pre-break row served, and holds
 		// the refresh partial forever. Treat it the way a full build does.
-		if i.applyUnparseablePage(ctx, page, path) {
+		if i.applyUnparseablePage(ctx, page, path, batch) {
 			i.rememberPageStat(page, info)
 			return true
 		}
@@ -557,14 +562,14 @@ func (i *Index) applyChangedPage(
 	}
 	switch page.dir {
 	case i.cfg.GoalsDir:
-		i.UpsertGoal(ctx, read)
+		i.upsertGoalPage(ctx, read, batch)
 	case i.cfg.TopicsDir:
-		i.UpsertTopic(ctx, read)
+		i.upsertTopicPage(read, batch)
 	default:
 		// A rename's create can arrive before its delete; drop the moved-from row
 		// first so a consumer keyed by identifier sees the delete first.
-		i.RemoveTaskMovedFrom(read)
-		i.UpsertTask(ctx, read)
+		i.removeTaskMovedFromPage(read, batch)
+		i.upsertTaskPage(ctx, read, batch)
 	}
 	i.rememberPageStat(page, info)
 	return true
@@ -583,6 +588,7 @@ func (i *Index) applyUnparseablePage(
 	ctx context.Context,
 	page changedPage,
 	path string,
+	batch *refreshBatch,
 ) bool {
 	// #nosec G304 -- path is built from the configured vault path and a page
 	// name the git diff of that same vault returned.
@@ -593,21 +599,21 @@ func (i *Index) applyUnparseablePage(
 	relPath := filepath.Join(page.dir, page.name+".md")
 	switch page.dir {
 	case i.cfg.GoalsDir:
-		i.RemoveGoal(relPath)
-		i.markInvalidGoal(page.name, "unparseable frontmatter")
+		batch.removeGoal(relPath)
+		batch.markInvalidGoal(page.name, "unparseable frontmatter")
 	case i.cfg.TopicsDir:
 		// The stale row goes and the page is recorded invalid, counted once. The
 		// invalid map is what lets a later repair clear both, and what a snapshot
 		// carries so a warm start reports the same warning count.
-		i.RemoveTopic(relPath)
-		i.markInvalidTopic(page.name, "unparseable frontmatter")
+		batch.removeTopic(relPath)
+		batch.markInvalidTopic(page.name, "unparseable frontmatter")
 	default:
-		i.RemoveTask(relPath)
+		batch.removeTask(relPath)
 		if item, ok := i.degradedTaskItem(page.name, i.cfg.VaultPath); ok {
-			i.upsertTaskItem(item)
+			batch.upsertTask(item)
 			return true
 		}
-		i.markInvalidTask(page.name, "unparseable frontmatter")
+		batch.markInvalidTask(page.name, "unparseable frontmatter")
 	}
 	return true
 }
@@ -706,17 +712,17 @@ func (i *Index) forgetPageStat(page changedPage) {
 // removers key on the VAULT-RELATIVE path a row carries ("25 Tasks/Alpha.md"), not
 // on a filesystem path: passing the absolute one matched nothing, so a deleted page
 // kept its row while the base advanced and no later diff re-listed it.
-func (i *Index) removeChangedPage(page changedPage) {
+func (i *Index) removeChangedPage(page changedPage, batch *refreshBatch) {
 	relPath := filepath.Join(page.dir, page.name+".md")
 	switch page.dir {
 	case i.cfg.GoalsDir:
-		i.RemoveGoal(relPath)
-		i.ClearInvalidGoal(page.name)
+		batch.removeGoal(relPath)
+		batch.clearInvalidGoal(page.name)
 	case i.cfg.TopicsDir:
-		i.RemoveTopic(relPath)
-		i.ClearInvalidTopic(page.name)
+		batch.removeTopic(relPath)
+		batch.clearInvalidTopic(page.name)
 	default:
-		i.RemoveTask(relPath)
-		i.ClearInvalidTask(page.name)
+		batch.removeTask(relPath)
+		batch.clearInvalidTask(page.name)
 	}
 }
