@@ -33,6 +33,8 @@ type LockRequest struct {
 type LockResult struct {
 	LockID         string `json:"lock_id"`
 	LockValidUntil string `json:"lock_valid_until"`
+	Status         string `json:"status"`
+	Phase          string `json:"phase"`
 	HeadSHA        string `json:"head_sha"`
 }
 
@@ -40,7 +42,33 @@ type LockResult struct {
 type LockState struct {
 	LockID         string `json:"lock_id"`
 	LockValidUntil string `json:"lock_valid_until"`
+	LockJob        string `json:"lock_job"`
+	Status         string `json:"status"`
+	Phase          string `json:"phase"`
 	HeadSHA        string `json:"head_sha"`
+}
+
+// lockResultWire decodes the take answer with presence-distinguishable fields
+// for status and phase. A key absent from git-rest's JSON is an unexpected
+// shape, while a key present with an empty string is a valid page without that
+// field.
+type lockResultWire struct {
+	LockID         string  `json:"lock_id"`
+	LockValidUntil string  `json:"lock_valid_until"`
+	Status         *string `json:"status"`
+	Phase          *string `json:"phase"`
+	HeadSHA        string  `json:"head_sha"`
+}
+
+// lockStateWire decodes the read answer with presence-distinguishable fields for
+// status, phase and lock_job.
+type lockStateWire struct {
+	LockID         string  `json:"lock_id"`
+	LockValidUntil string  `json:"lock_valid_until"`
+	LockJob        *string `json:"lock_job"`
+	Status         *string `json:"status"`
+	Phase          *string `json:"phase"`
+	HeadSHA        string  `json:"head_sha"`
 }
 
 // LockReleaseResult is the DELETE /api/v1/locks/{path} 200 response body.
@@ -137,19 +165,31 @@ func (c *lockClient) TakeLock(
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
 
-	var result LockResult
-	if err := c.do(ctx, c.lockHTTPClient, httpRequest, "TakeLock", &result, func() error {
-		if result.HeadSHA == "" {
+	var wire lockResultWire
+	if err := c.do(ctx, c.lockHTTPClient, httpRequest, "TakeLock", &wire, func() error {
+		if wire.HeadSHA == "" {
 			return stderrors.New("response has no head_sha")
 		}
-		if result.LockID == "" {
+		if wire.LockID == "" {
 			return stderrors.New("response has no lock_id")
+		}
+		if wire.Status == nil {
+			return stderrors.New("missing status")
+		}
+		if wire.Phase == nil {
+			return stderrors.New("missing phase")
 		}
 		return nil
 	}); err != nil {
 		return LockResult{}, err
 	}
-	return result, nil
+	return LockResult{
+		LockID:         wire.LockID,
+		LockValidUntil: wire.LockValidUntil,
+		Status:         *wire.Status,
+		Phase:          *wire.Phase,
+		HeadSHA:        wire.HeadSHA,
+	}, nil
 }
 
 // ReadLock performs git-rest's fresh remote read at the lock route.
@@ -164,19 +204,35 @@ func (c *lockClient) ReadLock(ctx context.Context, path string) (LockState, erro
 		return LockState{}, err
 	}
 
-	var state LockState
-	if err := c.do(ctx, c.httpClient, httpRequest, "ReadLock", &state, func() error {
-		if state.HeadSHA == "" {
+	var wire lockStateWire
+	if err := c.do(ctx, c.httpClient, httpRequest, "ReadLock", &wire, func() error {
+		if wire.HeadSHA == "" {
 			return stderrors.New("response has no head_sha")
 		}
-		if state.LockID == "" && state.LockValidUntil != "" {
+		if wire.LockID == "" && wire.LockValidUntil != "" {
 			return stderrors.New("response has lock_valid_until without lock_id")
+		}
+		if wire.Status == nil {
+			return stderrors.New("missing status")
+		}
+		if wire.Phase == nil {
+			return stderrors.New("missing phase")
+		}
+		if wire.LockJob == nil {
+			return stderrors.New("missing lock_job")
 		}
 		return nil
 	}); err != nil {
 		return LockState{}, err
 	}
-	return state, nil
+	return LockState{
+		LockID:         wire.LockID,
+		LockValidUntil: wire.LockValidUntil,
+		LockJob:        *wire.LockJob,
+		Status:         *wire.Status,
+		Phase:          *wire.Phase,
+		HeadSHA:        wire.HeadSHA,
+	}, nil
 }
 
 // ReleaseLock deletes the lock at git-rest's release route.

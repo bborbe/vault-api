@@ -92,6 +92,9 @@ type writeDeps struct {
 	// docCache memoises the serialised working-tree task document keyed on the
 	// page's path, size and mtime. A nil cache disables it.
 	docCache *documentCache
+	// lock carries the git-rest lock client and the flag that gates the
+	// task-file lock routes.
+	lock LockDeps
 }
 
 // vaultParam returns the vault a write names, from the ?vault= query parameter.

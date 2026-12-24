@@ -17,6 +17,7 @@ Typed read API over an Obsidian vault working tree. It serves typed tasks and go
 | `GET/POST/DELETE /api/v1/tasks/{id}/claim` | Read, acquire or release a task claim |
 | `GET/POST/DELETE /api/v1/repos/{owner}/{repo}/claim` | Read, acquire or release a repository claim |
 | `GET/POST/DELETE /api/v1/repos/{owner}/{repo}/pulls/{number}/claim` | Read, acquire or release a per-pull-request claim |
+| `POST/GET/DELETE /api/v1/tasks/{id}/lock` | Take, check or release the lock inside a task file through git-rest (requires `--lock-enabled=true`; answers 404 when disabled) |
 | `GET /readiness` | 200 with `vault`, `index_age_seconds`, `tree_age_seconds`, `head`, `warnings` (plus `write_stall` / `write_stall_reason` when the git-rest write path is stalled, which does **not** change the status); 503 until the first index build, and again whenever either freshness signal leaves `--stale-after`. `?vault=<name>` scopes the answer to one named vault (the primary or an attached vault) |
 | `GET /healthz`, `/metrics`, `/setloglevel/{level}`, `/gc` | Fleet admin endpoints |
 
@@ -31,6 +32,8 @@ Task projections also carry the sweep gate's three fields: `progress_hash` — t
 `vaults` names every vault this instance serves — the primary first, then each attached vault. It exists because a list query cannot express **coverage**: a vault this instance does not index and a vault it does index but which has no matching rows both answer with `items: []`. A consumer joining its own configured set against `vaults` is the only way to tell "no source for that vault" from "nothing in that vault". It is the *configured* set, not a liveness claim — an attached vault whose last build failed still appears, so read `/readiness`'s `unavailable_vaults` for the freshness half.
 
 `GET /api/v1/claims` is the one list that reads live rather than from the index, so its envelope is `items`, `total` and `skipped` instead: there is no index whose age could describe a claim, and reporting one would be a number a caller might gate on. `skipped` counts refs under the `claims/` prefix that are not addressable claims — the redrive streak keys are counters, never acquired or released. A claim carries `scope`, `id`, `holder`, `task_id`, `lease_until`, `renew_before` and `lease_token`, and never the transport key: a caller addresses a claim by `scope` and `id`, which is what the renew and release routes accept.
+
+The task-file lock surface is off by default: `--lock-enabled` (env `LOCK_ENABLED`, default `false`) registers `POST`/`GET`/`DELETE /api/v1/tasks/{id}/lock` and projects lock fields on task rows; when off the routes answer `404`. `--lock-timeout` (env `LOCK_TIMEOUT`, default `60s`, must be > 0) bounds take and release, while the check keeps the 10 s git-rest timeout; the lock client never feeds the write-stall tracker. Relayed git-rest codes keep their vocabulary (`LOCK_HELD`, `LOCK_CONFLICT`, `LOCK_ID_MISMATCH`, `MISSING_FRONTMATTER`); vault-api's own codes are `INVALID_BODY`, `NOT_FOUND` and `LOCK_UPSTREAM_FAILED`. The endpoint contract is git-rest's `docs/locks.md`.
 
 ## Writes
 

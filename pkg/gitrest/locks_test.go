@@ -43,7 +43,7 @@ var _ = Describe("LockClient", func() {
 	BeforeEach(func() {
 		ctx = context.Background()
 		status = http.StatusOK
-		answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","head_sha":"abc123"}`
+		answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","lock_job":"job-1","status":"in_progress","phase":"planning","head_sha":"abc123"}`
 		delay = 0
 		lockTimeout = 5 * time.Second
 		baseHTTPTimeout = 0
@@ -120,6 +120,8 @@ var _ = Describe("LockClient", func() {
 			Expect(result).To(Equal(gitrest.LockResult{
 				LockID:         "lock-1",
 				LockValidUntil: "2026-12-23T12:00:00Z",
+				Status:         "in_progress",
+				Phase:          "planning",
 				HeadSHA:        "abc123",
 			}))
 		})
@@ -135,7 +137,7 @@ var _ = Describe("LockClient", func() {
 
 		It("reads the lock on the escaped path and decodes the state", func() {
 			client = newClient()
-			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","head_sha":"abc123"}`
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","lock_job":"job-1","status":"in_progress","phase":"planning","head_sha":"abc123"}`
 			state, err := client.ReadLock(ctx, "25 Tasks/Name.md")
 			Expect(err).To(BeNil())
 			Expect(methodSeen).To(Equal(http.MethodGet))
@@ -145,6 +147,9 @@ var _ = Describe("LockClient", func() {
 			Expect(state).To(Equal(gitrest.LockState{
 				LockID:         "lock-1",
 				LockValidUntil: "2026-12-23T12:00:00Z",
+				LockJob:        "job-1",
+				Status:         "in_progress",
+				Phase:          "planning",
 				HeadSHA:        "abc123",
 			}))
 		})
@@ -166,36 +171,45 @@ var _ = Describe("LockClient", func() {
 	Describe("read answers relayed verbatim", func() {
 		It("accepts a lock id with an empty expiry", func() {
 			client = newClient()
-			answer = `{"lock_id":"lock-1","lock_valid_until":"","head_sha":"abc123"}`
+			answer = `{"lock_id":"lock-1","lock_valid_until":"","lock_job":"job-1","status":"in_progress","phase":"planning","head_sha":"abc123"}`
 			state, err := client.ReadLock(ctx, "25 Tasks/Name.md")
 			Expect(err).To(BeNil())
 			Expect(state).To(Equal(gitrest.LockState{
 				LockID:         "lock-1",
 				LockValidUntil: "",
+				LockJob:        "job-1",
+				Status:         "in_progress",
+				Phase:          "planning",
 				HeadSHA:        "abc123",
 			}))
 		})
 
 		It("accepts a lock id with an unparseable expiry verbatim", func() {
 			client = newClient()
-			answer = `{"lock_id":"lock-1","lock_valid_until":"not-a-time","head_sha":"abc123"}`
+			answer = `{"lock_id":"lock-1","lock_valid_until":"not-a-time","lock_job":"job-1","status":"in_progress","phase":"planning","head_sha":"abc123"}`
 			state, err := client.ReadLock(ctx, "25 Tasks/Name.md")
 			Expect(err).To(BeNil())
 			Expect(state).To(Equal(gitrest.LockState{
 				LockID:         "lock-1",
 				LockValidUntil: "not-a-time",
+				LockJob:        "job-1",
+				Status:         "in_progress",
+				Phase:          "planning",
 				HeadSHA:        "abc123",
 			}))
 		})
 
 		It("accepts an empty lock id and empty expiry as a free file", func() {
 			client = newClient()
-			answer = `{"lock_id":"","lock_valid_until":"","head_sha":"abc123"}`
+			answer = `{"lock_id":"","lock_valid_until":"","lock_job":"","status":"","phase":"","head_sha":"abc123"}`
 			state, err := client.ReadLock(ctx, "25 Tasks/Name.md")
 			Expect(err).To(BeNil())
 			Expect(state).To(Equal(gitrest.LockState{
 				LockID:         "",
 				LockValidUntil: "",
+				LockJob:        "",
+				Status:         "",
+				Phase:          "",
 				HeadSHA:        "abc123",
 			}))
 		})
@@ -357,6 +371,91 @@ var _ = Describe("LockClient", func() {
 			Expect(err).NotTo(BeNil())
 			Expect(errors.Is(err, gitrest.ErrLockUpstream)).To(BeTrue())
 			Expect(result).To(Equal(gitrest.LockReleaseResult{}))
+		})
+	})
+
+	Describe("status, phase and lock_job presence", func() {
+		It("decodes take status and phase", func() {
+			client = newClient()
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","status":"in_progress","phase":"planning","head_sha":"abc123"}`
+			result, err := client.TakeLock(ctx, "25 Tasks/Name.md", gitrest.LockRequest{
+				LockID: "lock-1",
+			})
+			Expect(err).To(BeNil())
+			Expect(result.Status).To(Equal("in_progress"))
+			Expect(result.Phase).To(Equal("planning"))
+		})
+
+		It("decodes read status, phase and lock_job", func() {
+			client = newClient()
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","lock_job":"job-1","status":"in_progress","phase":"planning","head_sha":"abc123"}`
+			state, err := client.ReadLock(ctx, "25 Tasks/Name.md")
+			Expect(err).To(BeNil())
+			Expect(state.LockJob).To(Equal("job-1"))
+			Expect(state.Status).To(Equal("in_progress"))
+			Expect(state.Phase).To(Equal("planning"))
+		})
+
+		It("rejects a take answer missing status", func() {
+			client = newClient()
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","phase":"planning","head_sha":"abc123"}`
+			_, err := client.TakeLock(ctx, "25 Tasks/Name.md", gitrest.LockRequest{
+				LockID: "lock-1",
+			})
+			Expect(errors.Is(err, gitrest.ErrLockUpstream)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("TakeLock: missing status"))
+		})
+
+		It("rejects a take answer missing phase", func() {
+			client = newClient()
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","status":"in_progress","head_sha":"abc123"}`
+			_, err := client.TakeLock(ctx, "25 Tasks/Name.md", gitrest.LockRequest{
+				LockID: "lock-1",
+			})
+			Expect(errors.Is(err, gitrest.ErrLockUpstream)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("TakeLock: missing phase"))
+		})
+
+		It("rejects a read answer missing status", func() {
+			client = newClient()
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","lock_job":"job-1","phase":"planning","head_sha":"abc123"}`
+			_, err := client.ReadLock(ctx, "25 Tasks/Name.md")
+			Expect(errors.Is(err, gitrest.ErrLockUpstream)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ReadLock: missing status"))
+		})
+
+		It("rejects a read answer missing phase", func() {
+			client = newClient()
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","lock_job":"job-1","status":"in_progress","head_sha":"abc123"}`
+			_, err := client.ReadLock(ctx, "25 Tasks/Name.md")
+			Expect(errors.Is(err, gitrest.ErrLockUpstream)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ReadLock: missing phase"))
+		})
+
+		It("rejects a read answer missing lock_job", func() {
+			client = newClient()
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","status":"in_progress","phase":"planning","head_sha":"abc123"}`
+			_, err := client.ReadLock(ctx, "25 Tasks/Name.md")
+			Expect(errors.Is(err, gitrest.ErrLockUpstream)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("ReadLock: missing lock_job"))
+		})
+
+		It("relays empty status, phase and lock_job present as empty strings", func() {
+			client = newClient()
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","lock_job":"","status":"","phase":"","head_sha":"abc123"}`
+			state, err := client.ReadLock(ctx, "25 Tasks/Name.md")
+			Expect(err).To(BeNil())
+			Expect(state.LockJob).To(Equal(""))
+			Expect(state.Status).To(Equal(""))
+			Expect(state.Phase).To(Equal(""))
+
+			answer = `{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z","status":"","phase":"","head_sha":"abc123"}`
+			result, err := client.TakeLock(ctx, "25 Tasks/Name.md", gitrest.LockRequest{
+				LockID: "lock-1",
+			})
+			Expect(err).To(BeNil())
+			Expect(result.Status).To(Equal(""))
+			Expect(result.Phase).To(Equal(""))
 		})
 	})
 

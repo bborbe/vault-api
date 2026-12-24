@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [002-task-file-lock]
+summary: Added the lock-enabled task-file lock handlers (take/check/release), extended the git-rest lock client with status/phase/lock_job presence checks, wired --lock-enabled and --lock-timeout flags, and added tests, README and CHANGELOG updates.
+execution_id: 81be29ac-6305-5f00-ad95-836521a8307f-exec-003-spec-002-lock-handlers
+dark-factory-version: dev
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:39:01Z"
+started: "2026-12-24T09:19:43Z"
+completed: "2026-12-24T09:34:54Z"
 ---
 
 # Task lock handlers behind the lock-enabled flag
