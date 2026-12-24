@@ -1,6 +1,6 @@
 ---
 status: approved
-spec: [001-task-file-lock]
+spec: [002-task-file-lock]
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:39:09Z"
 ---
@@ -27,8 +27,8 @@ Read `docs/dod.md` for the project Definition of Done. There is no repo-root `CL
 
 Read before changing anything:
 
-- `specs/in-progress/001-task-file-lock.md` — Desired Behavior 1, 7, Constraints, Failure Modes, Security / Abuse, AC3, AC4.
-- `prompts/2-spec-001-lock-handlers.md` and `pkg/handler/lock.go` — `LockDeps`, `NewHandlerWithLocks`, `registerLockRoutes`, `writeLockError`, structured error codes.
+- `specs/in-progress/002-task-file-lock.md` — Desired Behavior 1, 7, Constraints, Failure Modes, Security / Abuse, AC3, AC4.
+- `prompts/003-spec-002-lock-handlers.md` and `pkg/handler/lock.go` — `LockDeps`, `NewHandlerWithLocks`, `registerLockRoutes`, `writeLockError`, structured error codes.
 - `pkg/model.go` — `TaskItem` (fields with `omitempty`), `ListResponse[T]`.
 - `pkg/index.go` — `Config`, `Index` (`tasks`, `verifiedAt`, `head`, `cfg`), `NewIndex`, `taskItem`, `applyTaskRecordAndSweepFields`, `GetTask`, `Head()`, `VaultName()`, `nonNilStrings`, `Verify`; the degraded-page path `degradedTaskItem`, `degradedTaskItemFromContent` and `scanFrontmatterFields` (the line scanner used when YAML parsing fails). Note: `ageSeconds` uses the wall clock, not the injected clock — do not reuse it for `index_age_seconds`.
 - `pkg/index_snapshot.go` — `IndexSnapshotHeader`, `ExportSnapshot`, `ValidateSnapshotHeader`, `ErrSnapshotRejected`, `IsSnapshotRejected`.

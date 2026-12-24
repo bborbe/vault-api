@@ -1,6 +1,6 @@
 ---
 status: approved
-spec: [001-task-file-lock]
+spec: [002-task-file-lock]
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:38:57Z"
 ---
@@ -27,7 +27,7 @@ Read `docs/dod.md` for the project Definition of Done. There is no repo-root `CL
 
 Read before changing anything:
 
-- `specs/in-progress/001-task-file-lock.md` — Assumptions, Desired Behavior 1, 6, 8, Constraints, Failure Modes, AC2 (client half), AC6.
+- `specs/in-progress/002-task-file-lock.md` — Assumptions, Desired Behavior 1, 6, 8, Constraints, Failure Modes, AC2 (client half), AC6.
 - `pkg/gitrest/client.go` — `HeaderGatewaySecret`, `HeaderGatewayInitator`, `Initiator`, `encodePath`, `StatusError`, `Option` / `WithHealth`, `clientOptions`, `NewClient`.
 - `pkg/gitrest/refs.go` — `NewRefClient`, `newRequest`, `do`, `ErrClaimConflict`, the raw-status handling and decode style to follow.
 - `pkg/gitrest/health.go` — `Health`, `NewHealth`, `NewHealthWithBounds`, `WithHealth`, `Stalled`.

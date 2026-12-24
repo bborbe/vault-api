@@ -1,6 +1,6 @@
 ---
 status: approved
-spec: [001-task-file-lock]
+spec: [002-task-file-lock]
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:39:01Z"
 ---
@@ -28,8 +28,8 @@ Read `docs/dod.md` for the project Definition of Done. There is no repo-root `CL
 
 Read before changing anything:
 
-- `specs/in-progress/001-task-file-lock.md` — Desired Behavior 1–6 and 8, Constraints, Failure Modes, Security / Abuse, AC1, AC2 (handler half), AC4 (routes), AC5, AC6.
-- `prompts/1-spec-001-lock-client.md` and `pkg/gitrest/locks.go` — `LockClient` (`TakeLock`, `ReadLock`, `ReleaseLock`), `LockRequest`, `LockResult`, `LockState`, `LockReleaseResult`, `LockError{StatusCode, Body}`, `ErrLockUpstream`, `NewLockClient`.
+- `specs/in-progress/002-task-file-lock.md` — Desired Behavior 1–6 and 8, Constraints, Failure Modes, Security / Abuse, AC1, AC2 (handler half), AC4 (routes), AC5, AC6.
+- `prompts/002-spec-002-lock-client.md` and `pkg/gitrest/locks.go` — `LockClient` (`TakeLock`, `ReadLock`, `ReleaseLock`), `LockRequest`, `LockResult`, `LockState`, `LockReleaseResult`, `LockError{StatusCode, Body}`, `ErrLockUpstream`, `NewLockClient`.
 - `pkg/handler/claims.go` — handler style, `claimBodyLimit` (64 KiB), `DisallowUnknownFields`, mux `{id}` resolution through `index.GetTask`, structured error mapping, `writeJSON`.
 - `pkg/handler/handler.go` — `NewHandler`, `writeDeps`, `registerAPIRoutes`, `registerClaimRoutes`, `gatewaySecretMiddleware`, `writeJSON`.
 - `pkg/handler/write.go` — `writeDeps` (carries `index`, `tasksDir`, `clock`).

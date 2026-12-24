@@ -1,6 +1,6 @@
 ---
 status: approved
-spec: [001-task-file-lock]
+spec: [002-task-file-lock]
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:39:12Z"
 ---
@@ -24,8 +24,8 @@ Read `docs/dod.md` for the project Definition of Done. There is no repo-root `CL
 
 Read before changing anything:
 
-- `specs/in-progress/001-task-file-lock.md` — AC8, Constraints (README/CHANGELOG, memory), Failure Modes (lock fields projected on 40,000 rows), Verification (container-executable and operator-executable rungs).
-- `prompts/1-spec-001-lock-client.md`, `prompts/2-spec-001-lock-handlers.md`, `prompts/3-spec-001-lock-list.md` — the implemented surface this prompt documents.
+- `specs/in-progress/002-task-file-lock.md` — AC8, Constraints (README/CHANGELOG, memory), Failure Modes (lock fields projected on 40,000 rows), Verification (container-executable and operator-executable rungs).
+- `prompts/002-spec-002-lock-client.md`, `prompts/003-spec-002-lock-handlers.md`, `prompts/004-spec-002-lock-list.md` — the implemented surface this prompt documents.
 - `README.md` — the `## Endpoints` table, `## Writes` table, `## Run` flags section, the `### Persisted index` subsection under `## Run`, and style (terse prose, backticked flags).
 - `CHANGELOG.md` — the top `## v0.94.5` section; the new `## Unreleased` heading goes above the newest version section.
 - `pkg/build_peak_allocation_test.go` — `buildPeakBaselineBytes`, `startPeakHeapSampler`, `readHeapObjects`, `gitCommitFixture`, `writePeakFixture`, the `TestBuildPeakAllocation` bar (`buildPeakBaselineBytes * 60 / 100`).
