@@ -16,7 +16,8 @@ import (
 
 // Fingerprint is a cheap change signal for a vault's page directories: the
 // newest modification time, the number of *.md files, their total size and a
-// digest of their names across the tasks, goals and topics directories. A write
+// digest of their names across the tasks, goals and topics directories plus the
+// archived task pages under <tasksDir>/archive/YYYY/MM/DD/. A write
 // moves the newest mtime or the total size, a create or delete moves the count,
 // and a rename moves the name digest — a same-directory `mv` preserves the
 // file's mtime and keeps the count, so without the digest a rename would read

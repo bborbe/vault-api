@@ -539,12 +539,12 @@ func loadAttachedWriteDocument(
 
 // writeVaultWriteUnavailable answers a write naming an attached vault this
 // instance has no writer for.
-func writeVaultWriteUnavailable(w http.ResponseWriter, vault, path string) {
+func writeVaultWriteUnavailable(w http.ResponseWriter, vault, pagePath string) {
 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
 		"error":  "vault_write_unavailable",
 		"reason": "this instance has no writer for the named vault",
 		"vault":  vault,
-		"path":   path,
+		"path":   pagePath,
 	})
 }
 

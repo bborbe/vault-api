@@ -159,6 +159,140 @@ var _ = Describe("Archive index state", func() {
 
 		Expect(index.ExcludedTasks(nil)).To(HaveLen(1))
 	})
+	It("keeps both archived pages when two share a title without an identifier", func() {
+		writeArchived("2026/12/01", "Dup", taskFrontmatter("status: in_progress"))
+		writeArchived("2026/12/02", "Dup", taskFrontmatter("status: in_progress"))
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		entries := index.ArchivedEntries()
+		Expect(entries).To(HaveLen(2))
+		Expect(entries[0].Path).To(Equal("25 Tasks/archive/2026/12/01/Dup.md"))
+		Expect(entries[1].Path).To(Equal("25 Tasks/archive/2026/12/02/Dup.md"))
+		Expect(index.ArchiveNonTerminalCount()).To(Equal(2))
+
+		// The later path wins the shared title key, deterministically.
+		entry, found := index.GetArchivedTask("Dup")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/02/Dup.md"))
+
+		items, _, _ := index.QueryTasks(ctx, vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(2))
+		paths := []string{items[0].Path, items[1].Path}
+		Expect(paths).To(ConsistOf(
+			"25 Tasks/archive/2026/12/01/Dup.md",
+			"25 Tasks/archive/2026/12/02/Dup.md",
+		))
+	})
+
+	It("keeps both unreadable pages sharing a title and counts them consistently", func() {
+		writeArchived("2026/12/01", "Broken", "---\nbad: [unclosed\n---\nBody\n")
+		writeArchived("2026/12/02", "Broken", "---\nbad: [unclosed\n---\nBody\n")
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		Expect(index.ArchivedEntries()).To(HaveLen(2))
+		Expect(index.ArchiveUnreadableCount()).To(Equal(2))
+		Expect(index.ArchiveNonTerminalCount()).To(Equal(0))
+	})
+
+	It("searches unreadable frontmatter only, in path order, and exact keys separately", func() {
+		writeArchived(
+			"2026/12/01",
+			"Alpha",
+			"---\ntask_identifier: id-dup\nbad: [unclosed\n---\nBody\n",
+		)
+		writeArchived(
+			"2026/12/02",
+			"Zulu",
+			"---\ntask_identifier: id-dup\nbad: [unclosed\n---\nBody\n",
+		)
+		writeArchived(
+			"2026/12/01",
+			"BodyOnly",
+			"---\nbad: [unclosed\n---\nbody-identifier-only\n",
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		// Deterministic: the sorted-first path wins every call.
+		for i := 0; i < 5; i++ {
+			entry, found := index.GetArchivedTask("id-dup")
+			Expect(found).To(BeTrue())
+			Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Alpha.md"))
+		}
+		// Body text never matches, and a miss is a miss.
+		_, found := index.GetArchivedTask("body-identifier-only")
+		Expect(found).To(BeFalse())
+		_, found = index.GetArchivedTask("no-such-identifier")
+		Expect(found).To(BeFalse())
+		// The exact-key lookup never searches content at all.
+		_, found = index.GetArchivedTaskByKey("id-dup")
+		Expect(found).To(BeFalse())
+	})
+
+	It("reads an archived row from the commit its entry was scanned from, not the dirty working tree", func() {
+		initGitRepo(vaultPath)
+		writeArchived(
+			"2026/12/01",
+			"Beta",
+			taskFrontmatter(
+				"task_identifier: task-beta",
+				"status: in_progress",
+				"assignee: head-assignee",
+			),
+		)
+		commitAll(vaultPath, "commit beta")
+		// Dirty working tree: uncommitted content for the same archived page.
+		writeArchived(
+			"2026/12/01",
+			"Beta",
+			taskFrontmatter(
+				"task_identifier: task-beta",
+				"status: in_progress",
+				"assignee: dirty-assignee",
+			),
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		entries := index.ArchivedEntries()
+		Expect(entries).To(HaveLen(1))
+		Expect(entries[0].SourceHead).NotTo(BeEmpty())
+		items, _, _ := index.QueryTasks(ctx, vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+		Expect(items[0].Assignee).To(Equal("head-assignee"))
+
+		// Even with the page removed from the working tree, the row still comes
+		// from the commit the entry was scanned from.
+		Expect(os.Remove(
+			filepath.Join(tasksDir, "archive", "2026", "12", "01", "Beta.md"),
+		)).To(Succeed())
+		items, _, _ = index.QueryTasks(ctx, vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Assignee).To(Equal("head-assignee"))
+	})
+
+	It("reports no generation and ok=false when an archived row cannot be read", func() {
+		writeArchived(
+			"2026/12/01",
+			"Delta",
+			taskFrontmatter("task_identifier: task-delta", "status: in_progress"),
+		)
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		_, _, _, _, ok := index.TaskPartRows(cancelled, vaultapi.TaskFilter{}, 0)
+		Expect(ok).To(BeFalse())
+
+		Expect(os.Remove(
+			filepath.Join(tasksDir, "archive", "2026", "12", "01", "Delta.md"),
+		)).To(Succeed())
+		_, _, _, _, ok = index.TaskPartRows(ctx, vaultapi.TaskFilter{}, 0)
+		Expect(ok).To(BeFalse())
+		_, _, gen, ok := index.QueryTaskPart(ctx, vaultapi.TaskFilter{}, 0)
+		Expect(ok).To(BeTrue())
+		Expect(gen).To(Equal(uint64(0)))
+	})
+
 })
 
 var _ = Describe("Archive page storage reads", func() {

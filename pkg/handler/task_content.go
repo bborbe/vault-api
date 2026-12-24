@@ -190,7 +190,7 @@ func serveWorkingTreeDocument(
 	id string,
 	vault string,
 ) {
-	if body, ok := cachedWorkingTreeDocument(r.Context(), deps, id, vault); ok {
+	if body, ok := cachedWorkingTreeDocument(deps, id, vault); ok {
 		writeCachedDocument(w, body)
 		return
 	}
@@ -469,6 +469,17 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
+		if entry, archived := readdressArchivedOccupant(deps, document, next); archived {
+			// An archived page already holds the target identifier; minting it on
+			// a live page would leave two pages sharing one identifier, the live
+			// row shadowing the archived one.
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": "task_exists",
+				"id":    next,
+				"path":  entry.Path,
+			})
+			return
+		}
 		document.set("task_identifier", next)
 		// Recorded in the same patch as the identifier, so the move and the
 		// in-flight address are one commit rather than two.
@@ -503,6 +514,23 @@ func readdressOccupant(
 	}
 	item, _, _, found := deps.index.GetAttachedTaskInVault(ctx, doc.vault, next)
 	return item, found
+}
+
+// readdressArchivedOccupant reports an archived page that already holds the
+// target identifier, inside the vault the task being moved belongs to.
+func readdressArchivedOccupant(
+	deps writeDeps,
+	doc document,
+	next string,
+) (vaultapi.ArchiveEntry, bool) {
+	if deps.isPrimaryVault(doc.vault) {
+		return deps.index.GetArchivedTask(next)
+	}
+	target, ok := deps.index.VaultIndex(doc.vault)
+	if !ok {
+		return vaultapi.ArchiveEntry{}, false
+	}
+	return target.GetArchivedTask(next)
 }
 
 // The metrics_ namespace is not defined here either. lib.TaskPatchFieldAdmitted
@@ -741,17 +769,18 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		path := filepath.ToSlash(filepath.Join(deps.tasksDir, title+".md"))
-		// A create must not land while the archive has not been scanned: an
-		// unscanned archive cannot prove the new task is not a duplicate of a
-		// finished one, so the route fails closed and writes nothing.
-		if !archiveReadyForCreate(w, deps) {
-			return
-		}
 		if _, err := os.Stat(filepath.Join(deps.vaultPath, filepath.FromSlash(path))); err == nil {
 			answerOccupiedPath(ctx, w, deps, request, title, path)
 			return
 		}
-		if entry, archived := deps.index.GetArchivedTask(title); archived {
+		// A create that found no live occupant must not land while the archive
+		// has not been scanned: an unscanned archive cannot prove the new task is
+		// not a duplicate of a finished one, so the route fails closed and writes
+		// nothing.
+		if !archiveReadyForCreate(w, deps) {
+			return
+		}
+		if entry, archived := deps.index.GetArchivedTaskByKey(title); archived {
 			writeTaskExists(w, entry.Path, archivedOccupant(entry), true)
 			return
 		}
@@ -1045,12 +1074,10 @@ func archiveReadyForCreate(w http.ResponseWriter, deps writeDeps) bool {
 // archived page, so the caller can tell which archived record holds the title or
 // identifier.
 func archivedOccupant(entry vaultapi.ArchiveEntry) vaultapi.TaskItem {
-	id := entry.TaskIdentifier
-	if id == "" {
-		id = entry.Slug
-	}
+	// ID stays empty when the page carries no task_identifier: writeTaskExists
+	// then omits task_identifier from the payload, as the live occupant path does.
 	return vaultapi.TaskItem{
-		ID:     id,
+		ID:     entry.TaskIdentifier,
 		Title:  entry.Title,
 		Path:   entry.Path,
 		Status: entry.Status,

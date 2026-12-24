@@ -264,6 +264,14 @@ func (i *Index) validateRestoredPages(ctx context.Context, snap *IndexSnapshot) 
 				name,
 			)
 		}
+		if entry.SourceHead != "" && !commitIDPattern.MatchString(entry.SourceHead) {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored archive source commit %q is not a commit id",
+				entry.SourceHead,
+			)
+		}
 	}
 	return nil
 }
@@ -305,9 +313,6 @@ func (i *Index) WarmStart(
 	if err := i.ValidateSnapshotHeader(ctx, snap.Header, build); err != nil {
 		return 0, err
 	}
-	i.mu.Lock()
-	i.archiveStore = store
-	i.mu.Unlock()
 	switch snap.Body.ArchiveState {
 	case ArchiveReady:
 	case ArchiveUnavailable, ArchiveNotLoaded:
@@ -369,6 +374,9 @@ func (i *Index) WarmStart(
 		}
 	}
 
+	i.mu.Lock()
+	i.archiveStore = store
+	i.mu.Unlock()
 	i.installSnapshot(snap)
 	// The catch-up does not gate on a fingerprint, so it skips the walk.
 	_, parsed, err := i.RefreshChangedNoFingerprint(ctx, store)

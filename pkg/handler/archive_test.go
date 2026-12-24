@@ -419,3 +419,123 @@ var _ = Describe("Archived task writes stay refused until the write side moves t
 		Expect(string(archived)).To(Equal(content))
 	})
 })
+
+var _ = Describe("Archived task list caching and write guards", func() {
+	It("keeps archived rows in the cached list when the first request is cancelled", func() {
+		ctx := context.Background()
+		metrics, vaultName := sharedArchiveMetrics()
+		fixture := newArchiveFixture(ctx, vaultName, metrics)
+		defer fixture.cleanup()
+
+		fixture.writeArchived(
+			"2026/12/01",
+			"Delta",
+			"---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n",
+		)
+		fixture.build()
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
+		request.Header.Set("X-Gateway-Secret", "test-secret")
+		fixture.router.ServeHTTP(httptest.NewRecorder(), request.WithContext(cancelled))
+
+		list := fixture.call(http.MethodGet, "/api/v1/tasks", "")
+		Expect(list.Code).To(Equal(http.StatusOK))
+		Expect(list.Body.String()).To(ContainSubstring("Delta"))
+	})
+
+	It("does not cache a list built with a failed archived row read", func() {
+		ctx := context.Background()
+		metrics, vaultName := sharedArchiveMetrics()
+		fixture := newArchiveFixture(ctx, vaultName, metrics)
+		defer fixture.cleanup()
+
+		content := "---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"
+		fixture.writeArchived("2026/12/01", "Delta", content)
+		fixture.build()
+		archivedPath := filepath.Join(
+			fixture.tasksDir, "archive", "2026", "12", "01", "Delta.md",
+		)
+		Expect(os.Remove(archivedPath)).To(Succeed())
+
+		first := fixture.call(http.MethodGet, "/api/v1/tasks", "")
+		Expect(first.Code).To(Equal(http.StatusOK))
+		Expect(first.Body.String()).NotTo(ContainSubstring("Delta"))
+
+		Expect(os.WriteFile(archivedPath, []byte(content), 0o600)).To(Succeed())
+		second := fixture.call(http.MethodGet, "/api/v1/tasks", "")
+		Expect(second.Code).To(Equal(http.StatusOK))
+		Expect(second.Body.String()).To(ContainSubstring("Delta"))
+	})
+
+	It("refuses a readdress to an identifier an archived page holds", func() {
+		ctx := context.Background()
+		metrics, vaultName := sharedArchiveMetrics()
+		fixture := newArchiveFixture(ctx, vaultName, metrics)
+		defer fixture.cleanup()
+
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n",
+		)
+		fixture.writeArchived(
+			"2026/12/01",
+			"Beta",
+			"---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n",
+		)
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPost, "/api/v1/tasks/Alpha/readdress", `{"task_identifier":"task-beta"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		body := fixture.decode(recorder)
+		Expect(body["error"]).To(Equal("task_exists"))
+		Expect(body["path"]).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+	})
+
+	It("does not refuse a create whose title appears only in an unreadable archived page body", func() {
+		ctx := context.Background()
+		metrics, vaultName := sharedArchiveMetrics()
+		fixture := newArchiveFixture(ctx, vaultName, metrics)
+		defer fixture.cleanup()
+
+		fixture.writeArchived("2026/12/01", "Broken", "---\nbad: [unclosed\n---\nBodyOnlyTitle\n")
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPost,
+			"/api/v1/tasks",
+			`{"title":"BodyOnlyTitle","frontmatter":{"status":"next"},"body":"Body\n"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusCreated))
+	})
+
+	It("answers the live occupant while the archive has not been scanned", func() {
+		ctx := context.Background()
+		metrics, vaultName := sharedArchiveMetrics()
+		fixture := newArchiveFixture(ctx, vaultName, metrics)
+		defer fixture.cleanup()
+
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n",
+		)
+		Expect(os.WriteFile(
+			filepath.Join(fixture.tasksDir, "archive"), []byte("x"), 0o600,
+		)).To(Succeed())
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPost,
+			"/api/v1/tasks",
+			`{"title":"Alpha","frontmatter":{"status":"next"},"body":"Body\n"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		body := fixture.decode(recorder)
+		Expect(body["error"]).To(Equal("task_exists"))
+		Expect(body["path"]).To(Equal("25 Tasks/Alpha.md"))
+	})
+})

@@ -58,6 +58,7 @@ var _ = Describe("Archive path matching", func() {
 		Entry("missing .md suffix", "25 Tasks/archive/2026/12/01/x.txt"),
 		Entry("empty stem", "25 Tasks/archive/2026/12/01/.md"),
 		Entry("traversal segment", "25 Tasks/archive/2026/12/01/../x.md"),
+		Entry("dot-dot inside name", "25 Tasks/archive/2026/12/01/x..y.md"),
 		Entry("backslash in name", `25 Tasks/archive/2026/12/01/x\y.md`),
 		Entry("live top-level page", "25 Tasks/Beta.md"),
 		Entry("other directory", "24 Goals/archive/2026/12/01/x.md"),
@@ -101,7 +102,7 @@ var _ = Describe("Archive scan", func() {
 	})
 
 	It("treats a missing archive folder as an empty ready archive", func() {
-		entries, unreadable, err := index.scanArchive(ctx, vaultPath)
+		entries, unreadable, err := index.scanArchive(ctx, vaultPath, "")
 		Expect(err).To(BeNil())
 		Expect(entries).To(BeEmpty())
 		Expect(unreadable).To(Equal(0))
@@ -113,7 +114,7 @@ var _ = Describe("Archive scan", func() {
 			[]byte("not a directory"),
 			0o600,
 		)).To(Succeed())
-		_, _, err := index.scanArchive(ctx, vaultPath)
+		_, _, err := index.scanArchive(ctx, vaultPath, "")
 		Expect(err).NotTo(BeNil())
 	})
 
@@ -135,7 +136,7 @@ var _ = Describe("Archive scan", func() {
 			0o600,
 		)).To(Succeed())
 
-		entries, unreadable, err := index.scanArchive(ctx, vaultPath)
+		entries, unreadable, err := index.scanArchive(ctx, vaultPath, "")
 		Expect(err).To(BeNil())
 		Expect(unreadable).To(Equal(2))
 		brokenEntry, ok := entries["Broken"]

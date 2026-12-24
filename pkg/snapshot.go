@@ -419,8 +419,10 @@ func readTarEntries(
 }
 
 // handleTarEntry validates one tar entry's target and dispatches it: a top-level
-// page file of captureDir goes to memory, a nested or non-markdown file under
-// captureDir is skipped, and every other regular file goes to the workers.
+// page file of captureDir goes to memory, an exact archive page under
+// captureDir/archive/YYYY/MM/DD/ is written to the export root for the archive
+// scan, any other nested or non-markdown file under captureDir is skipped, and
+// every other regular file goes to the workers.
 func handleTarEntry(
 	ctx context.Context,
 	reader *tar.Reader,

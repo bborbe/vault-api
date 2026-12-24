@@ -4,6 +4,7 @@ summary: Emitter change implemented by hand on the branch in commit 2cc93a9 (pkg
 spec: [003-archive-task-index]
 created: "2026-12-24T14:40:00Z"
 queued: "2026-12-24T14:40:00Z"
+completed: "2026-12-24T15:00:00Z"
 ---
 
 # Archive moves: no task event for a move into the archive, one upsert for a move back
@@ -55,4 +56,3 @@ Run `go test -mod=mod ./pkg -run TestVaultApi -ginkgo.focus="Emitter" -ginkgo.v`
 
 Run `go test -mod=mod ./pkg -run TestVaultApi -ginkgo.focus="GitDiffer" -ginkgo.v` — must pass, including the real move-into-archive and move-back case.
 </verification>
-completed: "2026-12-24T14:25:00Z"

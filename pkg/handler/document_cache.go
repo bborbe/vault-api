@@ -5,7 +5,6 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -237,14 +236,13 @@ func workingTreeDocumentAbsPath(vaultPath, itemPath string) string {
 // resolves the task through the index without reading the page, so a hit skips
 // the page read as well as the encoding.
 func cachedWorkingTreeDocument(
-	ctx context.Context,
 	deps writeDeps,
 	id, vault string,
 ) ([]byte, bool) {
 	if deps.docCache == nil {
 		return nil, false
 	}
-	item, vaultPath, vaultName, ok := resolveWorkingTreeTask(ctx, deps, id, vault)
+	item, vaultPath, vaultName, ok := resolveWorkingTreeTask(deps, id, vault)
 	if !ok {
 		return nil, false
 	}
@@ -266,7 +264,9 @@ func writeCachedDocument(w http.ResponseWriter, body []byte) {
 // for the next read. The entry is tagged with the stat captured before the page
 // was read, never a fresh stat of its own.
 func writeWorkingTreeDocument(w http.ResponseWriter, deps writeDeps, document document) {
-	if deps.docCache != nil && document.absPath != "" && document.absStat.ok {
+	// An archived document is never resolved by cachedWorkingTreeDocument (the
+	// cache serves live rows only), so caching it would store a dead entry.
+	if !document.archived && deps.docCache != nil && document.absPath != "" && document.absStat.ok {
 		body, err := json.Marshal(document.view())
 		if err == nil {
 			body = append(body, '\n')
@@ -289,13 +289,12 @@ func writeWorkingTreeDocument(w http.ResponseWriter, deps writeDeps, document do
 // order mirrors serveWorkingTreeDocument: a named vault is resolved there and
 // only there; an unnamed read tries the primary vault, then attached vaults.
 func resolveWorkingTreeTask(
-	ctx context.Context,
 	deps writeDeps,
 	id string,
 	vault string,
 ) (vaultapi.TaskItem, string, string, bool) {
 	if vault != "" {
-		return resolveNamedWorkingTreeTask(ctx, deps, id, vault)
+		return resolveNamedWorkingTreeTask(deps, id, vault)
 	}
 	item, found, invalid := deps.index.GetTask(id)
 	if found {
@@ -304,12 +303,23 @@ func resolveWorkingTreeTask(
 	if invalid != "" {
 		return vaultapi.TaskItem{}, "", "", false
 	}
-	return resolveAttachedWorkingTreeTask(ctx, deps, id)
+	// Live rows only: an archived row (primary or attached) is served by the load
+	// path, which applies the archive precedence and fail-closed answers.
+	for _, extra := range deps.index.AttachedIndexes() {
+		item, found, invalid := extra.GetTask(id)
+		if found {
+			cfg := extra.Config()
+			return item, cfg.VaultPath, cfg.VaultName, true
+		}
+		if invalid != "" {
+			return vaultapi.TaskItem{}, "", "", false
+		}
+	}
+	return vaultapi.TaskItem{}, "", "", false
 }
 
 // resolveNamedWorkingTreeTask resolves a task in the vault the read named.
 func resolveNamedWorkingTreeTask(
-	ctx context.Context,
 	deps writeDeps,
 	id string,
 	vault string,
@@ -321,23 +331,14 @@ func resolveNamedWorkingTreeTask(
 		}
 		return item, deps.vaultPath, deps.vault, true
 	}
-	item, cfg, invalid, found := deps.index.GetAttachedTaskInVault(ctx, vault, id)
+	target, ok := deps.index.VaultIndex(vault)
+	if !ok {
+		return vaultapi.TaskItem{}, "", "", false
+	}
+	item, found, invalid := target.GetTask(id)
 	if !found || invalid != "" {
 		return vaultapi.TaskItem{}, "", "", false
 	}
-	return item, cfg.VaultPath, cfg.VaultName, true
-}
-
-// resolveAttachedWorkingTreeTask resolves a task that lives in an attached
-// vault.
-func resolveAttachedWorkingTreeTask(
-	ctx context.Context,
-	deps writeDeps,
-	id string,
-) (vaultapi.TaskItem, string, string, bool) {
-	item, cfg, found := deps.index.GetAttachedTask(ctx, id)
-	if !found {
-		return vaultapi.TaskItem{}, "", "", false
-	}
+	cfg := target.Config()
 	return item, cfg.VaultPath, cfg.VaultName, true
 }

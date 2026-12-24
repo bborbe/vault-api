@@ -574,18 +574,10 @@ func applyArchivePageChange(
 }
 
 // pageDirKind maps a vault-relative page path to the configured page directory
-// and its entity kind. An exact archive path is a task page whose directory is
-// the archive date directory; a path whose directory matches none of the
-// configured directories or the archive layout is not a page this index serves.
+// and its entity kind. An archive path is handled before this by
+// ApplyPageChange; a path whose directory matches none of the configured
+// directories is not a page this index serves.
 func (i *Index) pageDirKind(path string) (dir, kind string, ok bool) {
-	if i.cfg.TasksDir != "" {
-		if dateDir, _, archiveOK := parseArchivePath(
-			i.cfg.TasksDir,
-			filepath.ToSlash(path),
-		); archiveOK {
-			return dateDir, "task", true
-		}
-	}
 	// Clean both sides: ScanPageState builds the path with filepath.Join (already
 	// clean), but a configured directory may carry a trailing slash or a leading
 	// "./", and a raw comparison would silently defeat the incremental path for

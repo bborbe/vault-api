@@ -493,6 +493,11 @@ func writeCachedTaskList(
 	fragments := make([][]byte, 0, len(versions))
 	total := 0
 	var age int64
+	// The build may run on a shared flight goroutine or fill the generation-keyed
+	// cache, so it must not inherit the leader request's cancellation: a
+	// cancelled leader would otherwise drop archived rows from a body that is
+	// then cached for every later request.
+	buildCtx := context.WithoutCancel(ctx)
 	for pos, version := range versions {
 		age = max(age, version.AgeSeconds)
 		partKey := taskPartCacheKey(key, pos)
@@ -501,7 +506,7 @@ func writeCachedTaskList(
 			partKey,
 			vaultapi.NewListVersion(version.Generation),
 			func() ([]byte, int, uint64, int64, bool) {
-				tasks, indexes, partAge, gen, ok := index.TaskPartRows(ctx, filter, pos)
+				tasks, indexes, partAge, gen, ok := index.TaskPartRows(buildCtx, filter, pos)
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
@@ -523,7 +528,7 @@ func writeCachedTaskList(
 			if ctx.Err() != nil {
 				return
 			}
-			items, _, queryAge := index.QueryTasks(ctx, filter)
+			items, _, queryAge := index.QueryTasks(buildCtx, filter)
 			writeTaskList(w, index, items, excluded, queryAge, fields)
 			return
 		}

@@ -546,7 +546,11 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 		return err
 	}
 	pages := newBuildPageIndex(store)
-	result, err := i.readPages(ctx, pages, snap.root, snap.taskPages)
+	archiveSourceHead := ""
+	if snap.fromExport {
+		archiveSourceHead = snap.head
+	}
+	result, err := i.readPages(ctx, pages, snap.root, snap.taskPages, archiveSourceHead)
 	// The exported task bodies are held only for the read; dropping the set here
 	// makes the bulk of the export reclaimable as soon as the build finishes.
 	snap.taskPages = nil
@@ -689,6 +693,7 @@ func (i *Index) readPages(
 	pages pageindex.PageIndex,
 	root string,
 	taskPages *taskPageSet,
+	archiveSourceHead string,
 ) (*buildResult, error) {
 	result := &buildResult{}
 	err := run.CancelOnFirstErrorWait(
@@ -722,7 +727,7 @@ func (i *Index) readPages(
 			return err
 		},
 		func(ctx context.Context) error {
-			entries, unreadable, err := i.scanArchive(ctx, root)
+			entries, unreadable, err := i.scanArchive(ctx, root, archiveSourceHead)
 			if err != nil {
 				// An archive scan failure must not fail the build: the rest of the
 				// index keeps serving, Readiness is unaffected, and a lookup that
@@ -2517,15 +2522,28 @@ func (i *Index) RemoveTopic(path string) (TopicItem, bool) {
 // every capacity step on the full unfiltered list (0.75 s growslice + 0.39 s
 // typedslicecopy over a 30 s driven load, measured 2026-12-20).
 func (i *Index) QueryTasks(ctx context.Context, filter TaskFilter) ([]TaskItem, int, int64) {
-	items, warnings, age := i.queryOwnTasks(ctx, filter)
+	items, warnings, age, _ := i.queryTasksChecked(ctx, filter)
+	return items, warnings, age
+}
+
+// queryTasksChecked is QueryTasks plus whether every archived non-terminal row
+// could be built across the served indexes. ok is false when the context is
+// done or an archived page could not be read; the returned items then omit the
+// archived rows that failed.
+func (i *Index) queryTasksChecked(
+	ctx context.Context,
+	filter TaskFilter,
+) ([]TaskItem, int, int64, bool) {
+	items, warnings, age, ok := i.queryOwnTasksChecked(ctx, filter)
 	extras := i.attachedIndexes()
 	if len(extras) == 0 {
-		return items, warnings, age
+		return items, warnings, age, ok
 	}
 	parts := make([][]TaskItem, 0, len(extras))
 	total := len(items)
 	for _, extra := range extras {
-		extraItems, extraWarnings, extraAge := extra.queryOwnTasks(ctx, filter)
+		extraItems, extraWarnings, extraAge, extraOK := extra.queryOwnTasksChecked(ctx, filter)
+		ok = ok && extraOK
 		parts = append(parts, extraItems)
 		total += len(extraItems)
 		warnings += extraWarnings
@@ -2535,7 +2553,7 @@ func (i *Index) QueryTasks(ctx context.Context, filter TaskFilter) ([]TaskItem, 
 	for _, part := range parts {
 		items = append(items, part...)
 	}
-	return items, warnings, age
+	return items, warnings, age, ok
 }
 
 // TaskPart is one index's share of a task list query: the rows one vault
@@ -2590,7 +2608,12 @@ func (i *Index) queryOwnTasksWithGeneration(
 	gen := i.generation
 	i.mu.RUnlock()
 	if len(entries) > 0 {
-		items = append(items, i.archiveListItems(ctx, entries, filter)...)
+		archived, ok := i.archiveListItems(ctx, entries, filter)
+		if !ok {
+			// No generation is reported for a row set missing an archived row.
+			return items, age, 0
+		}
+		items = append(items, archived...)
 	}
 	return items, age, gen
 }
@@ -2661,7 +2684,12 @@ func (i *Index) TaskPartRows(
 	if len(entries) == 0 {
 		return liveTasks, indexes, age, gen, true
 	}
-	archived := target.archiveListItems(ctx, entries, filter)
+	archived, complete := target.archiveListItems(ctx, entries, filter)
+	if !complete {
+		// A row set missing an archived row must not be cached or carry a
+		// generation: ok=false sends the caller to the uncached path.
+		return nil, nil, 0, 0, false
+	}
 	if len(archived) == 0 {
 		return liveTasks, indexes, age, gen, true
 	}
@@ -2780,10 +2808,15 @@ func excludedPagesOf(vault string, invalid map[string]string) []ExcludedPage {
 	return excluded
 }
 
-// queryOwnTasks answers the task query from this index alone, without the
-// attached vaults. Readable non-terminal archived rows are built on demand from
-// the pages on disk and appended after the live rows.
-func (i *Index) queryOwnTasks(ctx context.Context, filter TaskFilter) ([]TaskItem, int, int64) {
+// queryOwnTasksChecked answers the task query from this index alone, without
+// the attached vaults: readable non-terminal archived rows are built on demand
+// from the same source their entries came from and appended after the live
+// rows. ok is false when the context is done or an archived page cannot be
+// read; the returned items then hold the live rows only.
+func (i *Index) queryOwnTasksChecked(
+	ctx context.Context,
+	filter TaskFilter,
+) ([]TaskItem, int, int64, bool) {
 	i.mu.RLock()
 	items := i.filterTasks(filter)
 	warnings := i.taskWarnings + i.archiveUnreadable
@@ -2791,9 +2824,17 @@ func (i *Index) queryOwnTasks(ctx context.Context, filter TaskFilter) ([]TaskIte
 	entries := i.nonTerminalArchiveEntriesLocked()
 	i.mu.RUnlock()
 	if len(entries) > 0 {
-		items = append(items, i.archiveListItems(ctx, entries, filter)...)
+		archived, ok := i.archiveListItems(ctx, entries, filter)
+		if !ok {
+			glog.Warningf(
+				"task list: reading archived non-terminal rows failed for vault %q",
+				i.cfg.VaultName,
+			)
+			return items, warnings, age, false
+		}
+		items = append(items, archived...)
 	}
-	return items, warnings, age
+	return items, warnings, age, true
 }
 
 // archiveExcludedPages turns one index's unreadable archived entries into

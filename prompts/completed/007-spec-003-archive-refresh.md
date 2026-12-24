@@ -81,18 +81,18 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; exported items have Go
    - A fingerprint / page-state test: the fingerprint and the page state change on a live→archive move and on the reverse.
    - A no-archive-folder test: fingerprint, page state and `QueryTasks` are identical to the pre-change behaviour.
 
-5. Snapshot warm start (`pkg/index_snapshot.go`):
+6. Snapshot warm start (`pkg/index_snapshot.go`):
    - `IndexSnapshotBody` gains `Archive []ArchiveEntry` and `ArchiveState ArchiveState`; bump `IndexSnapshotFormat` from 2 to 3 (a shape change; old snapshots are discarded and rebuilt once — update the fixtures in `pkg/index_snapshot_test.go` that build a header by hand so they use `IndexSnapshotFormat`).
    - `ExportSnapshot` copies `archiveByID` entries sorted by `Path` and `archiveState`; nothing else changes in the header (the `LockEnabled` check stays as it is — archive entries carry no lock fields).
    - `installSnapshot` restores `archiveByID`, `archiveState`, `archiveUnreadable` and `archiveNonTerminal` (recomputed from the restored entries) and publishes the two archive gauges after releasing the lock, the same way `SetOpenTasks` is published today.
    - `WarmStart` rejects a snapshot whose `ArchiveState != ArchiveReady` with `ErrSnapshotRejected` (so the caller runs a full build and scans the archive); a snapshot whose `ArchiveState` is not one of the three defined values is rejected too. The catch-up (`RefreshChangedNoFingerprint`) then applies any archive pages in the change set through requirement 2.
    - `validateRestoredPages` accepts a `RefreshSeen` page whose `Dir` is either a configured page directory or an exact archive date directory `<tasksDir>/archive/YYYY/MM/DD` that `parseArchivePath` accepts (the same rule `pageFromPath` enforces), and rejects anything else. Also reject an archive entry whose `Path` does not satisfy `parseArchivePath` or whose `Title` is not a bare page name — the snapshot file is untrusted input.
-6. Tests (Ginkgo v2 / Gomega), added to requirement 5's list and named so their full text contains `Archive`:
+7. Tests (Ginkgo v2 / Gomega), added to requirement 5's list and named so their full text contains `Archive`:
    - A warm start from a snapshot written by a built index that has archived pages: `GetArchivedTask` resolves the archived page after `WarmStart`, `ArchiveState()` is `ArchiveReady`, the two archive gauges read the restored counts, and a handler read of the archived title answers 200 (never 503 `archive_index_unavailable`).
    - A snapshot whose `ArchiveState` is `ArchiveUnavailable` or `ArchiveNotLoaded` is rejected by `WarmStart` with `IsSnapshotRejected`.
    - `validateRestoredPages` accepts a `RefreshSeen` entry in `25 Tasks/archive/2026/12/01` and rejects one in `25 Tasks/archive/notes` or `25 Tasks/archive/2026/12/01/deeper`; a snapshot archive entry with a path outside the exact archive shape is rejected.
 
-7. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criteria AC4 and AC5 (the no-archive-folder behaviour is checked too) against the change.
+8. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criteria AC4 and AC5 (the no-archive-folder behaviour is checked too) against the change.
 </requirements>
 
 <constraints>

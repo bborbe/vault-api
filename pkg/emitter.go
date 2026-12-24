@@ -68,9 +68,13 @@ func (e *emitter) Emit(ctx context.Context, oldHead string, newHead string) erro
 	// agent vault). Collect the identifiers added under archive/ in this diff so
 	// the matching live-path tombstone is suppressed; the archive add itself is
 	// skipped as a non-task path.
-	archivedAdded, err := e.archivedAddedIdentifiers(ctx, changes, newHead)
-	if err != nil {
-		return err
+	archivedAdded := map[lib.TaskIdentifier]struct{}{}
+	if e.hasDeletedLiveTask(changes) {
+		var err error
+		archivedAdded, err = e.archivedAddedIdentifiers(ctx, changes, newHead)
+		if err != nil {
+			return err
+		}
 	}
 	ordered := deletionsFirst(changes)
 	// Two passes: every tombstone of the batch goes out before any upsert. A
@@ -114,17 +118,31 @@ func (e *emitter) taskStep(
 	return action(ctx, change, oldHead, newHead)
 }
 
+// hasDeletedLiveTask reports whether the diff deletes a live top-level task
+// page. Only such a delete consults the archived-added identifiers, so a diff
+// that merely adds archive pages pays no git read per page.
+func (e *emitter) hasDeletedLiveTask(changes []Change) bool {
+	for _, change := range changes {
+		if change.Status == ChangeDeleted && e.isTaskPath(change.Path) {
+			return true
+		}
+	}
+	return false
+}
+
 // archivedAddedIdentifiers returns the task identifiers of the pages added
 // under <tasksDir>/archive/ in this diff, read from newHead. A move into the
 // archive keeps the page's identifier, so a deleted live path whose identifier
 // appears here is a move, not a deletion. An unparseable archive page yields no
-// identifier and leaves the matching live-path tombstone in place.
+// identifier and leaves the matching live-path tombstone in place; those are
+// counted and reported in one line after the loop, never per page.
 func (e *emitter) archivedAddedIdentifiers(
 	ctx context.Context,
 	changes []Change,
 	newHead string,
 ) (map[lib.TaskIdentifier]struct{}, error) {
 	ids := make(map[lib.TaskIdentifier]struct{})
+	skipped := 0
 	for _, change := range changes {
 		if change.Status != ChangeAdded || !e.isArchivePath(change.Path) {
 			continue
@@ -135,10 +153,17 @@ func (e *emitter) archivedAddedIdentifiers(
 		}
 		task, err := e.taskFromContent(ctx, change.Path, content)
 		if err != nil {
-			glog.Warningf("skip added archive page %s while matching moves: %v", change.Path, err)
+			skipped++
 			continue
 		}
 		ids[task.TaskIdentifier] = struct{}{}
+	}
+	if skipped > 0 {
+		glog.Warningf(
+			"skip %d added archive page(s) while matching moves at %s",
+			skipped,
+			newHead,
+		)
 	}
 	return ids, nil
 }

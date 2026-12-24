@@ -13,8 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
@@ -559,5 +561,45 @@ var _ = Describe("listCache generation retention", func() {
 		}
 		close(stop)
 		wg.Wait()
+	})
+	It("builds and caches archived rows even when the leader request context is cancelled", func() {
+		vaultPath, err := os.MkdirTemp("", "vault-api-list-cancel")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		archiveDir := filepath.Join(vaultPath, "25 Tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Delta.md"),
+			[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
+			0o600,
+		)).To(Succeed())
+		index := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		Expect(index.Build(context.Background(), storage.NewPageStorage(storageConfig))).
+			To(Succeed())
+
+		cache := newListCache()
+		filter := vaultapi.TaskFilter{}
+		query := url.Values{}
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		writeCachedTaskList(
+			cancelled, httptest.NewRecorder(), index, cache, filter, nil, query,
+		)
+
+		key := url.QueryEscape(taskListCacheKey(query, filter)) + "\x00" + "0"
+		version := vaultapi.NewListVersion(index.TaskPartVersions()[0].Generation)
+		Eventually(func() bool {
+			body, _, ok := cache.get(key, version)
+			return ok && strings.Contains(string(body), "Delta")
+		}, 2*time.Second).Should(BeTrue())
 	})
 })

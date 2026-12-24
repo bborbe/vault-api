@@ -52,7 +52,12 @@ func (i *Index) RebuildFreshQuery(
 	if err := i.rebuildFreshLocked(ctx, store); err != nil {
 		return nil, 0, 0, err
 	}
-	items, warnings, age := i.QueryTasks(ctx, filter)
+	items, warnings, age, ok := i.queryTasksChecked(ctx, filter)
+	if !ok {
+		return nil, 0, 0, errors.Errorf(
+			ctx, "fresh task read: an archived non-terminal row could not be read",
+		)
+	}
 	return items, warnings, age, nil
 }
 

@@ -513,13 +513,18 @@ func (c *batchCommit) finishLocked() (map[OpenTaskKey]int, bool) {
 	if c.archiveChanged {
 		entries := uniqueArchiveEntries(c.i.archiveByID)
 		unreadable := 0
+		nonTerminal := 0
 		for _, entry := range entries {
 			if entry.Unreadable {
 				unreadable++
+				continue
+			}
+			if !IsTerminalStatus(entry.Status) {
+				nonTerminal++
 			}
 		}
 		c.i.archiveUnreadable = unreadable
-		c.i.archiveNonTerminal = countArchiveNonTerminal(c.i.archiveByID)
+		c.i.archiveNonTerminal = nonTerminal
 	}
 	if !c.tasksCopied {
 		return nil, false
