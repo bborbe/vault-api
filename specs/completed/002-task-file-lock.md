@@ -1,10 +1,12 @@
 ---
-task: 81be29ac-6305-5f00-ad95-836521a8307f
-status: prompted
+status: completed
 approved: "2026-12-23T21:05:53Z"
 generating: "2026-12-23T21:32:16Z"
 prompted: "2026-12-23T21:32:16Z"
+verifying: "2026-12-24T09:52:33Z"
+completed: "2026-12-24T09:52:41Z"
 branch: dark-factory/task-file-lock
+task: 81be29ac-6305-5f00-ad95-836521a8307f
 ---
 
 ## Summary
