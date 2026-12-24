@@ -95,7 +95,9 @@ var _ = Describe("PageFingerprint bulk and fallback parity", func() {
 		Expect(os.WriteFile(filepath.Join(pages, "a.md"), []byte("one"), 0o600)).To(Succeed())
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		Expect(PageFingerprint(cancelled, Config{VaultPath: root, TasksDir: "T"})).To(Equal(Fingerprint{}))
+		Expect(
+			PageFingerprint(cancelled, Config{VaultPath: root, TasksDir: "T"}),
+		).To(Equal(Fingerprint{}))
 	})
 
 	It("compares bulk and fallback modtimes as equal instants", func() {

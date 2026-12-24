@@ -44,7 +44,9 @@ var _ = Describe("PageFingerprint", func() {
 
 	It("is zero for empty or missing directories", func() {
 		cfg.TopicsDir = "missing"
-		Expect(vaultapi.PageFingerprint(context.Background(), cfg)).To(Equal(vaultapi.Fingerprint{}))
+		Expect(
+			vaultapi.PageFingerprint(context.Background(), cfg),
+		).To(Equal(vaultapi.Fingerprint{}))
 	})
 
 	It("counts only markdown files across the three directories", func() {

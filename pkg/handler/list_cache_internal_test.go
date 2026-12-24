@@ -549,7 +549,12 @@ var _ = Describe("listCache generation retention", func() {
 		for gen := uint64(2); gen < 50; gen++ {
 			cache.retain([]vaultapi.TaskPartVersion{{Generation: gen}})
 			for i := 0; i < 8; i++ {
-				cache.put("q"+strconv.Itoa(i)+"\x000", vaultapi.NewListVersion(gen), []byte("body"), 1)
+				cache.put(
+					"q"+strconv.Itoa(i)+"\x000",
+					vaultapi.NewListVersion(gen),
+					[]byte("body"),
+					1,
+				)
 			}
 		}
 		close(stop)

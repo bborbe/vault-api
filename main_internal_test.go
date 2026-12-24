@@ -707,50 +707,55 @@ var _ = Describe("skipIdleTick", func() {
 		Expect(skipIdle(app, extra, "01234567", &cursor)).To(BeFalse())
 	})
 
-	It("skips without walking the fingerprint when HEAD has not moved, and returns it after a HEAD move", func() {
-		ctx := context.Background()
-		root := GinkgoT().TempDir()
-		for _, dir := range []string{"T", "G", "P"} {
-			Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
-		}
-		Expect(os.WriteFile(filepath.Join(root, "T", "A.md"), []byte("one"), 0o600)).To(Succeed())
-		cfg := vaultapi.Config{
-			VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
-		}
-		storageConfig := storage.DefaultConfig()
-		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
-		store := storage.NewPageStorage(storageConfig)
-		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
-		Expect(index.Build(ctx, store)).To(Succeed())
-		app := &application{}
-		extra := attachedVault{index: index, store: store, cfg: cfg}
-		cursor := attachedScanCursor{
-			lastFull:         time.Now(),
-			lastWalk:         time.Now(),
-			lastWorktreeDiff: time.Now(),
-			lastHead:         "01234567",
-		}
+	It(
+		"skips without walking the fingerprint when HEAD has not moved, and returns it after a HEAD move",
+		func() {
+			ctx := context.Background()
+			root := GinkgoT().TempDir()
+			for _, dir := range []string{"T", "G", "P"} {
+				Expect(os.MkdirAll(filepath.Join(root, dir), 0o750)).To(Succeed())
+			}
+			Expect(
+				os.WriteFile(filepath.Join(root, "T", "A.md"), []byte("one"), 0o600),
+			).To(Succeed())
+			cfg := vaultapi.Config{
+				VaultPath: root, VaultName: "v", TasksDir: "T", GoalsDir: "G", TopicsDir: "P",
+			}
+			storageConfig := storage.DefaultConfig()
+			storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "T", "G", "P"
+			store := storage.NewPageStorage(storageConfig)
+			index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+			Expect(index.Build(ctx, store)).To(Succeed())
+			app := &application{}
+			extra := attachedVault{index: index, store: store, cfg: cfg}
+			cursor := attachedScanCursor{
+				lastFull:         time.Now(),
+				lastWalk:         time.Now(),
+				lastWorktreeDiff: time.Now(),
+				lastHead:         "01234567",
+			}
 
-		// HEAD unchanged and every cadence fresh: the tick skips without walking
-		// the page directories.
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeTrue())
+			// HEAD unchanged and every cadence fresh: the tick skips without walking
+			// the page directories.
+			Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeTrue())
 
-		// A HEAD move never skips on a fingerprint: the tick proceeds to the
-		// tree-to-tree diff that decides what the commit changed.
-		Expect(app.skipIdleTick(extra, "89abcdef", &cursor)).To(BeFalse())
-		Expect(cursor.lastHead).To(Equal("01234567"))
+			// A HEAD move never skips on a fingerprint: the tick proceeds to the
+			// tree-to-tree diff that decides what the commit changed.
+			Expect(app.skipIdleTick(extra, "89abcdef", &cursor)).To(BeFalse())
+			Expect(cursor.lastHead).To(Equal("01234567"))
 
-		Expect(app.skipIdleTick(extra, "", &cursor)).To(BeFalse())
+			Expect(app.skipIdleTick(extra, "", &cursor)).To(BeFalse())
 
-		cursor.lastWorktreeDiff = time.Time{}
-		Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
-		cursor.lastWorktreeDiff = time.Now()
+			cursor.lastWorktreeDiff = time.Time{}
+			Expect(app.skipIdleTick(extra, "01234567", &cursor)).To(BeFalse())
+			cursor.lastWorktreeDiff = time.Now()
 
-		// The tick that applies the tree diff advances the cursor to the new head
-		// (scanTreeDiff); the next tick with that head then skips.
-		cursor.lastHead = "89abcdef"
-		Expect(app.skipIdleTick(extra, "89abcdef", &cursor)).To(BeTrue())
-	})
+			// The tick that applies the tree diff advances the cursor to the new head
+			// (scanTreeDiff); the next tick with that head then skips.
+			cursor.lastHead = "89abcdef"
+			Expect(app.skipIdleTick(extra, "89abcdef", &cursor)).To(BeTrue())
+		},
+	)
 
 	It("applies an in-place edit that leaves the page directory mtime unchanged", func() {
 		ctx := context.Background()
