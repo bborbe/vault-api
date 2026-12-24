@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -215,6 +216,71 @@ var _ = Describe("Task content endpoints", func() {
 			Expect(second.Body.Bytes()).To(Equal(first.Body.Bytes()))
 			Expect(metrics.reads).To(Equal(int64(1)))
 		})
+
+		It(
+			"serves a repeat read over a working set larger than the old cache without re-reading pages",
+			func() {
+				// attention-controller's task-index build reads GET /api/v1/tasks/{id}
+				// for every anchored task: 8,837 in private-personal on 2026-12-24. A
+				// 256-entry cache thrashed on that scan — every scan evicted what the
+				// previous one cached, so every read re-read the page and re-parsed its
+				// frontmatter. 300 distinct documents is the old cap plus a margin: the
+				// repeat read over all of them must do no page read at all.
+				const count = 300
+				for i := range count {
+					Expect(os.WriteFile(
+						filepath.Join(tasksDir, fmt.Sprintf("Task %03d.md", i)),
+						[]byte(fmt.Sprintf(
+							"---\ntask_identifier: task-%03d\nstatus: in_progress\n---\nbody %d\n",
+							i, i,
+						)),
+						0o600,
+					)).To(Succeed())
+				}
+				Expect(index.Build(ctx, store())).To(Succeed())
+
+				metrics := &countingMetrics{}
+				counting := handler.NewHandler(
+					ctx,
+					index,
+					vaultapi.NewCountingPageStorage(newTestStore(), metrics),
+					secret,
+					vaultPath,
+					"25 Tasks",
+					"test",
+					writer,
+					libtime.NewCurrentDateTime(),
+					&recordingPublisher{},
+					&fakeRefClient{}, nil,
+				)
+				read := func(id string) *httptest.ResponseRecorder {
+					request := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/"+id, nil)
+					request.Header.Set("X-Gateway-Secret", secret)
+					recorder := httptest.NewRecorder()
+					counting.ServeHTTP(recorder, request)
+					return recorder
+				}
+
+				first := make([][]byte, count)
+				for i := range count {
+					recorder := read(fmt.Sprintf("task-%03d", i))
+					Expect(recorder.Code).To(Equal(http.StatusOK))
+					first[i] = recorder.Body.Bytes()
+				}
+				Expect(
+					metrics.reads,
+				).To(Equal(int64(count)), "each document is read once on the first pass")
+
+				for i := range count {
+					recorder := read(fmt.Sprintf("task-%03d", i))
+					Expect(recorder.Code).To(Equal(http.StatusOK))
+					Expect(recorder.Body.Bytes()).To(Equal(first[i]))
+				}
+				Expect(
+					metrics.reads,
+				).To(Equal(int64(count)), "a repeat read over the working set must not re-read any page")
+			},
+		)
 
 		It("serves the updated document after the page changes on disk", func() {
 			seed("task_identifier: task-1\nstatus: in_progress\n")

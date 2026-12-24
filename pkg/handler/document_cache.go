@@ -18,13 +18,24 @@ import (
 const (
 	// documentCacheMaxEntries bounds how many rendered task documents one
 	// handler keeps.
-	documentCacheMaxEntries = 256
+	//
+	// It is sized to the caller's working set, not to a few hundred pages:
+	// attention-controller's task-index build reads GET /api/v1/tasks/{id} for
+	// every anchored task (8,837 in private-personal on 2026-12-24), and a
+	// cache smaller than that scan thrashes — every scan evicts what the
+	// previous one cached, so every read re-reads the page and re-parses its
+	// frontmatter (measured 3.52% of one core in a 30 s profile, 2026-12-24).
+	// 16,384 entries leaves room for the anchored set plus ordinary detail
+	// reads.
+	documentCacheMaxEntries = 16384
 	// documentCacheMaxEntryBytes skips caching a response larger than this.
 	documentCacheMaxEntryBytes = 8 << 20
 	// documentCacheMaxTotalBytes bounds the memory all cached documents together
-	// hold. A task document is a few KB, so this leaves room for hundreds of
-	// tasks while an adversarial id set cannot grow the cache without bound.
-	documentCacheMaxTotalBytes = 32 << 20
+	// hold. The 8,837 anchored task documents in private-personal render to
+	// roughly 265 MB (mean ~30 KB each; their pages total 209 MB), so this
+	// budget holds the whole working set while an adversarial id set still
+	// cannot grow the cache without bound.
+	documentCacheMaxTotalBytes = 512 << 20
 )
 
 // documentPageStat is the page's size and modification time, captured no later
@@ -73,11 +84,18 @@ type documentCacheEntry struct {
 // after: a body is therefore never paired with a stat newer than itself. If the
 // page changes between the stat and the read, the entry carries the older stat
 // and the next get sees a mismatch (a miss), never a stale hit.
+//
+// The budgets are sized to the caller's working set rather than to a few
+// hundred pages: attention-controller's task-index build reads GET
+// /api/v1/tasks/{id} for every anchored task (8,837 in private-personal on
+// 2026-12-24, ~265 MB rendered), so a smaller cache evicts what the previous
+// scan cached and the next scan re-reads every page again.
 type documentCache struct {
 	mu            sync.Mutex
 	entries       map[string]documentCacheEntry
 	order         []string
 	totalBytes    int
+	maxEntries    int
 	maxEntryBytes int
 	maxTotalBytes int
 }
@@ -85,6 +103,7 @@ type documentCache struct {
 func newDocumentCache() *documentCache {
 	return &documentCache{
 		entries:       map[string]documentCacheEntry{},
+		maxEntries:    documentCacheMaxEntries,
 		maxEntryBytes: documentCacheMaxEntryBytes,
 		maxTotalBytes: documentCacheMaxTotalBytes,
 	}
@@ -127,7 +146,7 @@ func (c *documentCache) put(key, path string, stat documentPageStat, body []byte
 		delete(c.entries, key)
 		c.dropOrderLocked(key)
 	}
-	for len(c.order) >= documentCacheMaxEntries ||
+	for len(c.order) >= c.maxEntries ||
 		(c.totalBytes+len(body) > c.maxTotalBytes && len(c.order) > 0) {
 		oldest := c.order[0]
 		c.order = c.order[1:]
