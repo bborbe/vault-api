@@ -105,7 +105,7 @@ var _ = Describe("Index rebuild change stream", func() {
 	It("publishes a task delete when a rebuild no longer sees the page", func() {
 		writePage(tasksDir(), "Gone Task", taskFrontmatter("status: in_progress"))
 		Expect(index.Build(ctx, store)).To(Succeed())
-		tasks, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		tasks, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(tasks).To(HaveLen(1))
 		goneID := tasks[0].ID
 		sink.events = nil

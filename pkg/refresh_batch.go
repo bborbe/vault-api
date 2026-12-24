@@ -466,7 +466,9 @@ func (c *batchCommit) upsertArchive(entry ArchiveEntry) {
 	for _, key := range archiveKeys(entry) {
 		c.i.archiveByID[key] = entry
 	}
-	c.i.archiveState = ArchiveReady
+	// archiveState is owned by the full build scan: an incremental upsert must
+	// never turn an unavailable or never-scanned archive ready with a partial
+	// table, which would answer 404 instead of the fail-closed 503.
 	c.archiveChanged = true
 	c.i.generation++
 }

@@ -88,7 +88,7 @@ var _ = Describe("Archive refresh", func() {
 		Expect(changed).To(Equal(2))
 		Expect(parsed).To(Equal(2))
 
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(BeEmpty(), "the archived page is not a live row")
 		_, live, _ := index.GetTask("task-gamma")
 		Expect(live).To(BeFalse())
@@ -98,6 +98,33 @@ var _ = Describe("Archive refresh", func() {
 		Expect(entries[0].Title).To(Equal("Gamma"))
 		Expect(entries[0].Path).To(Equal("25 Tasks/archive/2026/12/01/Gamma.md"))
 		Expect(entries[0].Status).To(Equal("completed"))
+		Expect(index.ArchiveState()).To(Equal(vaultapi.ArchiveReady))
+	})
+
+	It("keeps the archive unavailable after an incremental upsert until a full build scans it", func() {
+		Expect(os.WriteFile(filepath.Join(tasksDir, "archive"), []byte("x"), 0o600)).
+			To(Succeed())
+		commitAll(vaultPath, "archive path is a file")
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.ArchiveState()).To(Equal(vaultapi.ArchiveUnavailable))
+
+		Expect(os.Remove(filepath.Join(tasksDir, "archive"))).To(Succeed())
+		writeArchived("2026/12/01", "Gamma", taskFrontmatter(
+			"task_identifier: task-gamma",
+			"status: completed",
+			"phase: execution",
+		))
+		commitAll(vaultPath, "archive dir with gamma")
+
+		_, _, err := index.RefreshChanged(ctx, store)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.ArchiveState()).To(Equal(vaultapi.ArchiveUnavailable),
+			"an incremental upsert must not mark a failed archive scan ready")
+		entry, found := index.GetArchivedTask("task-gamma")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Gamma.md"))
+
+		Expect(index.Build(ctx, store)).To(Succeed())
 		Expect(index.ArchiveState()).To(Equal(vaultapi.ArchiveReady))
 	})
 
@@ -123,7 +150,7 @@ var _ = Describe("Archive refresh", func() {
 		Expect(changed).To(Equal(2))
 		Expect(parsed).To(Equal(2))
 
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Title).To(Equal("Gamma"))
 		Expect(items[0].Path).To(Equal("25 Tasks/Gamma.md"))
@@ -156,7 +183,7 @@ var _ = Describe("Archive refresh", func() {
 		Expect(parsed).To(Equal(0))
 		Expect(index.ArchivedEntries()).To(BeEmpty())
 
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Title).To(Equal("Alpha"))
 	})
@@ -235,7 +262,7 @@ var _ = Describe("Archive refresh", func() {
 		}))
 
 		Expect(index.Build(ctx, store)).To(Succeed())
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(0))
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Title).To(Equal("Alpha"))

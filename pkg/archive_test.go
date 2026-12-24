@@ -102,7 +102,7 @@ var _ = Describe("Archive index state", func() {
 		Expect(found).To(BeTrue())
 		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
 
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Title).To(Equal("Alpha"))
 	})
@@ -137,7 +137,7 @@ var _ = Describe("Archive index state", func() {
 			Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
 		}
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(1))
 		Expect(items).To(HaveLen(2))
 		Expect(items[0].Title).To(Equal("Alpha"))
@@ -145,13 +145,13 @@ var _ = Describe("Archive index state", func() {
 		Expect(items[1].Path).To(Equal("25 Tasks/archive/2026/12/01/Delta.md"))
 		Expect(items[1].Status).To(Equal("in_progress"))
 
-		completed, _, _ := index.QueryTasks(vaultapi.TaskFilter{
+		completed, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{
 			Statuses: []string{"completed"},
 		})
 		Expect(completed).To(HaveLen(1))
 		Expect(completed[0].Title).To(Equal("Alpha"))
 
-		inProgress, _, _ := index.QueryTasks(vaultapi.TaskFilter{
+		inProgress, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{
 			Statuses: []string{"in_progress"},
 		})
 		Expect(inProgress).To(HaveLen(1))

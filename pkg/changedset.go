@@ -66,6 +66,7 @@ func ChangedSet(
 	if len(scoped) == 0 {
 		return nil, nil
 	}
+	archiveTasksDir := firstDir(dirs)
 	diffArgs := append(
 		[]string{"diff", "--name-only", "--no-renames", "-z", indexedHead, "--"},
 		scoped...,
@@ -82,7 +83,7 @@ func ChangedSet(
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "git ls-files --others")
 	}
-	return changedPages(scoped, changed, untracked), nil
+	return changedPages(scoped, archiveTasksDir, changed, untracked), nil
 }
 
 // ChangedSetBetween returns the pages that differ between two commits under
@@ -115,6 +116,7 @@ func ChangedSetBetween(
 	if len(scoped) == 0 {
 		return nil, nil
 	}
+	archiveTasksDir := firstDir(dirs)
 	diffArgs := append(
 		[]string{"diff", "--name-only", "--no-renames", "-z", fromHead + ".." + toHead, "--"},
 		scoped...,
@@ -123,7 +125,17 @@ func ChangedSetBetween(
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "git diff %s..%s", fromHead, toHead)
 	}
-	return changedPages(scoped, changed), nil
+	return changedPages(scoped, archiveTasksDir, changed), nil
+}
+
+// firstDir returns the configured tasks directory (the first entry of dirs),
+// or "" when the caller passed none, so the archive layout is matched only
+// against the configured tasks directory even when it is empty.
+func firstDir(dirs []string) string {
+	if len(dirs) == 0 {
+		return ""
+	}
+	return dirs[0]
 }
 
 // nonEmptyDirs drops the empty configured directories so a vault without, say,
@@ -202,11 +214,11 @@ func isLinkPagePath(rel string) bool {
 // they belong to, dropping anything outside those directories and anything that
 // is not a markdown page. The result is sorted and deduplicated, because a path
 // can be both changed and untracked in the same tick.
-func changedPages(scoped []string, outputs ...string) []changedPage {
+func changedPages(scoped []string, archiveTasksDir string, outputs ...string) []changedPage {
 	seen := make(map[changedPage]struct{})
 	for _, out := range outputs {
 		for _, rel := range strings.Split(out, "\x00") {
-			if page, ok := pageFromPath(scoped, rel); ok {
+			if page, ok := pageFromPath(scoped, archiveTasksDir, rel); ok {
 				seen[page] = struct{}{}
 			}
 		}
@@ -227,20 +239,20 @@ func changedPages(scoped []string, outputs ...string) []changedPage {
 // pageFromPath maps one vault-relative path onto the page directory it belongs
 // to. A path outside the configured directories, a non-markdown file, or a page
 // one level below the directory is not a page the index reads — the vault layout
-// is flat inside each directory. The tasks directory is the first scoped
-// directory (every caller passes TasksDir first) and is the only one whose
-// archive layout <tasksDir>/archive/YYYY/MM/DD/<name>.md is accepted; goals and
-// topics stay one level deep.
-func pageFromPath(scoped []string, rel string) (changedPage, bool) {
+// is flat inside each directory. archiveTasksDir is the configured tasks
+// directory (empty when none is configured) and is the only one whose archive
+// layout <tasksDir>/archive/YYYY/MM/DD/<name>.md is accepted; goals and topics
+// stay one level deep.
+func pageFromPath(scoped []string, archiveTasksDir, rel string) (changedPage, bool) {
 	if rel == "" || !strings.HasSuffix(rel, ".md") {
 		return changedPage{}, false
 	}
-	for idx, dir := range scoped {
-		if idx == 0 {
-			if dateDir, name, ok := parseArchivePath(dir, rel); ok {
-				return changedPage{dir: dateDir, name: name, archive: true}, true
-			}
+	if archiveTasksDir != "" {
+		if dateDir, name, ok := parseArchivePath(archiveTasksDir, rel); ok {
+			return changedPage{dir: dateDir, name: name, archive: true}, true
 		}
+	}
+	for _, dir := range scoped {
 		prefix := dir + "/"
 		if !strings.HasPrefix(rel, prefix) {
 			continue

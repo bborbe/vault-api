@@ -501,7 +501,7 @@ func writeCachedTaskList(
 			partKey,
 			vaultapi.NewListVersion(version.Generation),
 			func() ([]byte, int, uint64, int64, bool) {
-				tasks, indexes, partAge, gen, ok := index.TaskPartRows(filter, pos)
+				tasks, indexes, partAge, gen, ok := index.TaskPartRows(ctx, filter, pos)
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
@@ -523,7 +523,7 @@ func writeCachedTaskList(
 			if ctx.Err() != nil {
 				return
 			}
-			items, _, queryAge := index.QueryTasks(filter)
+			items, _, queryAge := index.QueryTasks(ctx, filter)
 			writeTaskList(w, index, items, excluded, queryAge, fields)
 			return
 		}

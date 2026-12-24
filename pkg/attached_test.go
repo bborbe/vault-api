@@ -86,7 +86,7 @@ var _ = Describe("Index with attached vaults", func() {
 	})
 
 	It("serves only its own vault when nothing is attached", func() {
-		items, _, _ := primary.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := primary.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(taskVaults(items)).To(ConsistOf("private-personal"))
 		Expect(primary.Readiness().UnavailableVaults).To(BeEmpty())
 		Expect(primary.IndexedVaults()).To(Equal([]string{"private-personal"}))
@@ -98,7 +98,7 @@ var _ = Describe("Index with attached vaults", func() {
 		primary.Attach(extra)
 
 		flag := true
-		tasks, _, _ := primary.QueryTasks(
+		tasks, _, _ := primary.QueryTasks(context.Background(),
 			vaultapi.TaskFilter{Flag: &flag, Statuses: []string{"in_progress"}},
 		)
 		Expect(taskVaults(tasks)).To(ConsistOf("private-personal", "seibert-brogrammers"))
@@ -136,7 +136,7 @@ var _ = Describe("Index with attached vaults", func() {
 		Expect(broken.Build(ctx, storage.NewPageStorage(storageConfig))).NotTo(Succeed())
 		primary.Attach(good, broken)
 
-		items, _, _ := primary.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := primary.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(taskVaults(items)).To(ConsistOf("private-personal", "seibert-brogrammers"))
 		Expect(primary.Readiness().UnavailableVaults).To(ConsistOf("seibert-personal"))
 		Expect(vaultapi.UnavailableLine("seibert-personal")).

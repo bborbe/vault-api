@@ -157,7 +157,7 @@ var _ = Describe("RebuildFresh", func() {
 		}
 		Expect(index.RebuildFresh(ctx, bumping)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(
+		items, warnings, _ := index.QueryTasks(context.Background(),
 			vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
 		)
 		Expect(warnings).To(Equal(0))

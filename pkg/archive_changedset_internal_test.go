@@ -19,7 +19,7 @@ var _ = Describe("Archive changed-set mapping", func() {
 	scoped := []string{"25 Tasks", "24 Goals", "23 Topics"}
 
 	It("accepts an exact archive page under the tasks directory", func() {
-		page, ok := pageFromPath(scoped, "25 Tasks/archive/2026/12/01/Gamma.md")
+		page, ok := pageFromPath(scoped, "25 Tasks", "25 Tasks/archive/2026/12/01/Gamma.md")
 		Expect(ok).To(BeTrue())
 		Expect(page).To(Equal(changedPage{
 			dir:     "25 Tasks/archive/2026/12/01",
@@ -35,15 +35,24 @@ var _ = Describe("Archive changed-set mapping", func() {
 			"25 Tasks/archive/2026/1/01/Gamma.md",
 			"25 Tasks/archive/2026/12/01/Gamma.txt",
 		} {
-			_, ok := pageFromPath(scoped, rel)
+			_, ok := pageFromPath(scoped, "25 Tasks", rel)
 			Expect(ok).To(BeFalse(), "path %q", rel)
 		}
 	})
 
 	It("keeps goals and topics one level deep", func() {
-		_, ok := pageFromPath(scoped, "24 Goals/archive/2026/12/01/Gamma.md")
+		_, ok := pageFromPath(scoped, "25 Tasks", "24 Goals/archive/2026/12/01/Gamma.md")
 		Expect(ok).To(BeFalse())
-		_, ok = pageFromPath(scoped, "23 Topics/archive/2026/12/01/Gamma.md")
+		_, ok = pageFromPath(scoped, "25 Tasks", "23 Topics/archive/2026/12/01/Gamma.md")
+		Expect(ok).To(BeFalse())
+	})
+
+	It("does not treat goals as the archive root when the tasks directory is empty", func() {
+		_, ok := pageFromPath(
+			[]string{"24 Goals", "23 Topics"},
+			"",
+			"24 Goals/archive/2026/12/01/Gamma.md",
+		)
 		Expect(ok).To(BeFalse())
 	})
 })
@@ -100,7 +109,7 @@ var _ = Describe("Archive watch events", func() {
 		Expect(found).To(BeTrue())
 		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Gamma.md"))
 		Expect(entry.Status).To(Equal("completed"))
-		items, _, _ := index.QueryTasks(TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), TaskFilter{})
 		Expect(items).To(BeEmpty())
 
 		deleteEvent := ev

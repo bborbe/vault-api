@@ -591,7 +591,7 @@ var _ = Describe("RefreshChanged", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(stderrors.Is(err, context.Canceled)).To(BeTrue())
 
-		items, _, _ := index.QueryTasks(TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("next"))
 	})
@@ -628,7 +628,7 @@ var _ = Describe("RefreshChanged", func() {
 		_, _, err = index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(index.PendingRefresh()).To(BeFalse())
-		items, _, _ := index.QueryTasks(TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("next"))
 	})

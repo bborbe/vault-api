@@ -190,7 +190,7 @@ func serveWorkingTreeDocument(
 	id string,
 	vault string,
 ) {
-	if body, ok := cachedWorkingTreeDocument(deps, id, vault); ok {
+	if body, ok := cachedWorkingTreeDocument(r.Context(), deps, id, vault); ok {
 		writeCachedDocument(w, body)
 		return
 	}
@@ -454,7 +454,7 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 			readdressRetry(ctx, w, deps, &document, previous)
 			return
 		}
-		if occupant, found := readdressOccupant(deps, document, next); found &&
+		if occupant, found := readdressOccupant(ctx, deps, document, next); found &&
 			occupant.Path != document.item.Path {
 			// A different page already answers to the target. The Path comparison
 			// is what separates that from the task's own title or slug resolving
@@ -491,12 +491,17 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 // target, inside the vault the task being moved belongs to. A primary-only lookup
 // would miss a collision in an attached vault — and would report a collision with
 // a primary page that the move never touches.
-func readdressOccupant(deps writeDeps, doc document, next string) (vaultapi.TaskItem, bool) {
+func readdressOccupant(
+	ctx context.Context,
+	deps writeDeps,
+	doc document,
+	next string,
+) (vaultapi.TaskItem, bool) {
 	if deps.isPrimaryVault(doc.vault) {
 		item, found, _ := deps.index.GetTask(next)
 		return item, found
 	}
-	item, _, _, found := deps.index.GetAttachedTaskInVault(doc.vault, next)
+	item, _, _, found := deps.index.GetAttachedTaskInVault(ctx, doc.vault, next)
 	return item, found
 }
 

@@ -94,7 +94,7 @@ var _ = Describe("Index serving during a rebuild", func() {
 		// previous generation and must not block on the build.
 		readResult := make(chan []vaultapi.TaskItem, 1)
 		go func() {
-			items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+			items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 			readResult <- items
 		}()
 		var items []vaultapi.TaskItem
@@ -106,7 +106,7 @@ var _ = Describe("Index serving during a rebuild", func() {
 
 		close(barrier.release)
 		Eventually(buildErr, 30*time.Second).Should(Receive(BeNil()))
-		after, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		after, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(after).To(HaveLen(pages))
 		for _, item := range after {
 			Expect(item.Status).To(Equal("completed"))

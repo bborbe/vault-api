@@ -99,7 +99,7 @@ func peakForLockSetting(t *testing.T, vaultPath string, lockEnabled bool) uint64
 	if buildErr != nil {
 		t.Fatalf("measured build (lock=%v): %v", lockEnabled, buildErr)
 	}
-	items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+	items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 	if len(items) != lockMemoryPages {
 		t.Fatalf("indexed %d tasks, want %d", len(items), lockMemoryPages)
 	}

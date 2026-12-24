@@ -239,10 +239,10 @@ var _ = Describe("Index.UpsertTask", func() {
 			Expect(found).To(BeTrue())
 			Expect(task.Status).To(Equal("completed"))
 
-			every, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+			every, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 			Expect(every).To(HaveLen(1), "the same page must not be indexed twice")
 
-			stillOpen, _, _ := index.QueryTasks(
+			stillOpen, _, _ := index.QueryTasks(context.Background(),
 				vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
 			)
 			Expect(stillOpen).To(BeEmpty(),
@@ -370,7 +370,7 @@ var _ = Describe("Index.UpsertTask", func() {
 			renamed, found, _ := index.GetTask("unique-2")
 			Expect(found).To(BeTrue())
 			Expect(renamed.Title).To(Equal("Bravo"))
-			all, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+			all, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 			Expect(all).To(HaveLen(2), "the same page must not be indexed twice")
 
 			index.UpsertTask(ctx, pageFor("Alpha", "unique-1"))

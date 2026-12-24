@@ -5,6 +5,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -235,11 +236,15 @@ func workingTreeDocumentAbsPath(vaultPath, itemPath string) string {
 // task-document read when the page is unchanged since it was rendered. It
 // resolves the task through the index without reading the page, so a hit skips
 // the page read as well as the encoding.
-func cachedWorkingTreeDocument(deps writeDeps, id, vault string) ([]byte, bool) {
+func cachedWorkingTreeDocument(
+	ctx context.Context,
+	deps writeDeps,
+	id, vault string,
+) ([]byte, bool) {
 	if deps.docCache == nil {
 		return nil, false
 	}
-	item, vaultPath, vaultName, ok := resolveWorkingTreeTask(deps, id, vault)
+	item, vaultPath, vaultName, ok := resolveWorkingTreeTask(ctx, deps, id, vault)
 	if !ok {
 		return nil, false
 	}
@@ -284,12 +289,13 @@ func writeWorkingTreeDocument(w http.ResponseWriter, deps writeDeps, document do
 // order mirrors serveWorkingTreeDocument: a named vault is resolved there and
 // only there; an unnamed read tries the primary vault, then attached vaults.
 func resolveWorkingTreeTask(
+	ctx context.Context,
 	deps writeDeps,
 	id string,
 	vault string,
 ) (vaultapi.TaskItem, string, string, bool) {
 	if vault != "" {
-		return resolveNamedWorkingTreeTask(deps, id, vault)
+		return resolveNamedWorkingTreeTask(ctx, deps, id, vault)
 	}
 	item, found, invalid := deps.index.GetTask(id)
 	if found {
@@ -298,11 +304,12 @@ func resolveWorkingTreeTask(
 	if invalid != "" {
 		return vaultapi.TaskItem{}, "", "", false
 	}
-	return resolveAttachedWorkingTreeTask(deps, id)
+	return resolveAttachedWorkingTreeTask(ctx, deps, id)
 }
 
 // resolveNamedWorkingTreeTask resolves a task in the vault the read named.
 func resolveNamedWorkingTreeTask(
+	ctx context.Context,
 	deps writeDeps,
 	id string,
 	vault string,
@@ -314,7 +321,7 @@ func resolveNamedWorkingTreeTask(
 		}
 		return item, deps.vaultPath, deps.vault, true
 	}
-	item, cfg, invalid, found := deps.index.GetAttachedTaskInVault(vault, id)
+	item, cfg, invalid, found := deps.index.GetAttachedTaskInVault(ctx, vault, id)
 	if !found || invalid != "" {
 		return vaultapi.TaskItem{}, "", "", false
 	}
@@ -324,10 +331,11 @@ func resolveNamedWorkingTreeTask(
 // resolveAttachedWorkingTreeTask resolves a task that lives in an attached
 // vault.
 func resolveAttachedWorkingTreeTask(
+	ctx context.Context,
 	deps writeDeps,
 	id string,
 ) (vaultapi.TaskItem, string, string, bool) {
-	item, cfg, found := deps.index.GetAttachedTask(id)
+	item, cfg, found := deps.index.GetAttachedTask(ctx, id)
 	if !found {
 		return vaultapi.TaskItem{}, "", "", false
 	}

@@ -154,7 +154,12 @@ func (i *Index) scanArchive(
 	}
 	byID := make(map[string]ArchiveEntry, len(files)*3)
 	unreadable := 0
-	for _, file := range files {
+	for idx, file := range files {
+		if idx%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, errors.Wrapf(ctx, err, "scan archive directory %q", base)
+			}
+		}
 		rel := relPath(root, file)
 		dateDir, name, ok := parseArchivePath(i.cfg.TasksDir, rel)
 		if !ok {
@@ -364,7 +369,7 @@ func (i *Index) GetArchivedTask(id string) (ArchiveEntry, bool) {
 		return ArchiveEntry{}, false
 	}
 	needle := []byte(id)
-	for _, entry := range uniqueArchiveEntries(i.archiveByID) {
+	for _, entry := range i.archiveByID {
 		if !entry.Unreadable || len(entry.Raw) == 0 {
 			continue
 		}

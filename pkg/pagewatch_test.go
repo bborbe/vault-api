@@ -84,7 +84,7 @@ var _ = Describe("Attached page watch", func() {
 			Should(Equal(1))
 		Expect(time.Since(start)).To(BeNumerically("<", 5*time.Second))
 
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Title).To(Equal("New Task"))
 
@@ -116,7 +116,7 @@ var _ = Describe("Attached page watch", func() {
 		))
 		Expect(pollOnce(&state)).To(Equal(1))
 
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("in_progress"))
 
@@ -134,7 +134,7 @@ var _ = Describe("Attached page watch", func() {
 			"phase: todo",
 		))
 		Expect(pollOnce(&state)).To(Equal(1))
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 
 		_, ch, cancel, _ := hub.Subscribe(hub.CurrentSeq())
@@ -143,7 +143,7 @@ var _ = Describe("Attached page watch", func() {
 		Expect(os.Remove(filepath.Join(root, "tasks", "Delete Me.md"))).To(Succeed())
 		Expect(pollOnce(&state)).To(Equal(1))
 
-		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ = index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(BeEmpty())
 
 		var ev stream.Event

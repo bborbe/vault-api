@@ -2516,8 +2516,8 @@ func (i *Index) RemoveTopic(path string) (TopicItem, bool) {
 // once: appending them one index at a time made the slice grow and copy through
 // every capacity step on the full unfiltered list (0.75 s growslice + 0.39 s
 // typedslicecopy over a 30 s driven load, measured 2026-12-20).
-func (i *Index) QueryTasks(filter TaskFilter) ([]TaskItem, int, int64) {
-	items, warnings, age := i.queryOwnTasks(filter)
+func (i *Index) QueryTasks(ctx context.Context, filter TaskFilter) ([]TaskItem, int, int64) {
+	items, warnings, age := i.queryOwnTasks(ctx, filter)
 	extras := i.attachedIndexes()
 	if len(extras) == 0 {
 		return items, warnings, age
@@ -2525,7 +2525,7 @@ func (i *Index) QueryTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 	parts := make([][]TaskItem, 0, len(extras))
 	total := len(items)
 	for _, extra := range extras {
-		extraItems, extraWarnings, extraAge := extra.queryOwnTasks(filter)
+		extraItems, extraWarnings, extraAge := extra.queryOwnTasks(ctx, filter)
 		parts = append(parts, extraItems)
 		total += len(extraItems)
 		warnings += extraWarnings
@@ -2554,9 +2554,9 @@ type TaskPart struct {
 // each attached vault in order. Each part's rows and generation are read under
 // that index's own read lock, so the generation a part carries always describes
 // the rows it holds.
-func (i *Index) TaskParts(filter TaskFilter) []TaskPart {
+func (i *Index) TaskParts(ctx context.Context, filter TaskFilter) []TaskPart {
 	extras := i.attachedIndexes()
-	items, age, gen := i.queryOwnTasksWithGeneration(filter)
+	items, age, gen := i.queryOwnTasksWithGeneration(ctx, filter)
 	parts := make([]TaskPart, 0, len(extras)+1)
 	parts = append(parts, TaskPart{
 		Vault:      i.cfg.VaultName,
@@ -2565,7 +2565,7 @@ func (i *Index) TaskParts(filter TaskFilter) []TaskPart {
 		AgeSeconds: age,
 	})
 	for _, extra := range extras {
-		items, age, gen := extra.queryOwnTasksWithGeneration(filter)
+		items, age, gen := extra.queryOwnTasksWithGeneration(ctx, filter)
 		parts = append(parts, TaskPart{
 			Vault:      extra.cfg.VaultName,
 			Generation: gen,
@@ -2579,7 +2579,10 @@ func (i *Index) TaskParts(filter TaskFilter) []TaskPart {
 // queryOwnTasksWithGeneration is queryOwnTasks plus the generation the rows
 // were read at, both under the same read lock so a concurrent change cannot
 // pair old rows with a new generation.
-func (i *Index) queryOwnTasksWithGeneration(filter TaskFilter) ([]TaskItem, int64, uint64) {
+func (i *Index) queryOwnTasksWithGeneration(
+	ctx context.Context,
+	filter TaskFilter,
+) ([]TaskItem, int64, uint64) {
 	i.mu.RLock()
 	items := i.filterTasks(filter)
 	entries := i.nonTerminalArchiveEntriesLocked()
@@ -2587,7 +2590,7 @@ func (i *Index) queryOwnTasksWithGeneration(filter TaskFilter) ([]TaskItem, int6
 	gen := i.generation
 	i.mu.RUnlock()
 	if len(entries) > 0 {
-		items = append(items, i.archiveListItems(context.Background(), entries, filter)...)
+		items = append(items, i.archiveListItems(ctx, entries, filter)...)
 	}
 	return items, age, gen
 }
@@ -2633,6 +2636,7 @@ func (i *Index) ownPartVersion() TaskPartVersion {
 // caller may read it after the lock is released and encode outside the lock
 // without copying every row. ok is false when pos names no served index.
 func (i *Index) TaskPartRows(
+	ctx context.Context,
 	filter TaskFilter,
 	pos int,
 ) ([]TaskItem, []int, int64, uint64, bool) {
@@ -2657,7 +2661,7 @@ func (i *Index) TaskPartRows(
 	if len(entries) == 0 {
 		return liveTasks, indexes, age, gen, true
 	}
-	archived := target.archiveListItems(context.Background(), entries, filter)
+	archived := target.archiveListItems(ctx, entries, filter)
 	if len(archived) == 0 {
 		return liveTasks, indexes, age, gen, true
 	}
@@ -2676,7 +2680,11 @@ func (i *Index) TaskPartRows(
 // in TaskPartVersions order (0 is the primary, then each attached vault), the
 // index age and the generation read under the same read lock. ok is false when
 // pos names no served index.
-func (i *Index) QueryTaskPart(filter TaskFilter, pos int) ([]TaskItem, int64, uint64, bool) {
+func (i *Index) QueryTaskPart(
+	ctx context.Context,
+	filter TaskFilter,
+	pos int,
+) ([]TaskItem, int64, uint64, bool) {
 	if pos < 0 {
 		return nil, 0, 0, false
 	}
@@ -2688,7 +2696,7 @@ func (i *Index) QueryTaskPart(filter TaskFilter, pos int) ([]TaskItem, int64, ui
 		}
 		target = extras[pos-1]
 	}
-	items, age, gen := target.queryOwnTasksWithGeneration(filter)
+	items, age, gen := target.queryOwnTasksWithGeneration(ctx, filter)
 	return items, age, gen, true
 }
 
@@ -2775,7 +2783,7 @@ func excludedPagesOf(vault string, invalid map[string]string) []ExcludedPage {
 // queryOwnTasks answers the task query from this index alone, without the
 // attached vaults. Readable non-terminal archived rows are built on demand from
 // the pages on disk and appended after the live rows.
-func (i *Index) queryOwnTasks(filter TaskFilter) ([]TaskItem, int, int64) {
+func (i *Index) queryOwnTasks(ctx context.Context, filter TaskFilter) ([]TaskItem, int, int64) {
 	i.mu.RLock()
 	items := i.filterTasks(filter)
 	warnings := i.taskWarnings + i.archiveUnreadable
@@ -2783,7 +2791,7 @@ func (i *Index) queryOwnTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 	entries := i.nonTerminalArchiveEntriesLocked()
 	i.mu.RUnlock()
 	if len(entries) > 0 {
-		items = append(items, i.archiveListItems(context.Background(), entries, filter)...)
+		items = append(items, i.archiveListItems(ctx, entries, filter)...)
 	}
 	return items, warnings, age
 }
@@ -3513,7 +3521,7 @@ func matchesAnyVault(v string, vaults []string) bool {
 // ⚠️ It resolves by id alone, which is ambiguous when two vaults hold the same
 // identifier, so it serves the READ that follows a list row. A write names its
 // vault and resolves through GetAttachedTaskInVault instead.
-func (i *Index) GetAttachedTask(id string) (TaskItem, Config, bool) {
+func (i *Index) GetAttachedTask(ctx context.Context, id string) (TaskItem, Config, bool) {
 	extras := i.attachedIndexes()
 	for _, extra := range extras {
 		if item, found, _ := extra.GetTask(id); found {
@@ -3525,7 +3533,7 @@ func (i *Index) GetAttachedTask(id string) (TaskItem, Config, bool) {
 		if !found || entry.Unreadable {
 			continue
 		}
-		if item, ok := extra.archivedTaskItemFromEntry(context.Background(), entry); ok {
+		if item, ok := extra.archivedTaskItemFromEntry(ctx, entry); ok {
 			return item, extra.cfg, true
 		}
 	}
@@ -3548,7 +3556,7 @@ func (i *Index) GetAttachedTask(id string) (TaskItem, Config, bool) {
 // The name comparison is case-insensitive, matching the list queries: a caller
 // that derives the name from a config key sends the title-cased spelling, and the
 // reads it already makes succeed with it.
-func (i *Index) GetAttachedTaskInVault(vault, id string) (
+func (i *Index) GetAttachedTaskInVault(ctx context.Context, vault, id string) (
 	item TaskItem, cfg Config, invalid string, found bool,
 ) {
 	for _, extra := range i.attachedIndexes() {
@@ -3564,7 +3572,7 @@ func (i *Index) GetAttachedTaskInVault(vault, id string) (
 			if entry.Unreadable {
 				return TaskItem{}, extra.cfg, "unreadable frontmatter", false
 			}
-			if item, ok := extra.archivedTaskItemFromEntry(context.Background(), entry); ok {
+			if item, ok := extra.archivedTaskItemFromEntry(ctx, entry); ok {
 				return item, extra.cfg, "", true
 			}
 		}

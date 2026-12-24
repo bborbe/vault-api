@@ -305,9 +305,13 @@ func (e *emitter) isTaskPath(path string) bool {
 	return rest != "" && !strings.Contains(rest, "/")
 }
 
-// isArchivePath reports whether path is a page under tasksDir/archive/.
+// isArchivePath reports whether path is an exact archive page under
+// tasksDir/archive/YYYY/MM/DD/<name>.md — the same layout the archive table and
+// the changed-set mapper accept. A malformed nested path is ignored everywhere,
+// so it never suppresses a tombstone.
 func (e *emitter) isArchivePath(path string) bool {
-	return strings.HasPrefix(path, e.cfg.TasksDir+"/archive/") && strings.HasSuffix(path, ".md")
+	_, _, ok := parseArchivePath(e.cfg.TasksDir, path)
+	return ok
 }
 
 // taskFromContent mirrors the controller's own conversion, so a consumer sees the

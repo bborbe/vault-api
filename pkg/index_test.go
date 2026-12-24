@@ -72,7 +72,7 @@ var _ = Describe("Index", func() {
 		))
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{
 			Assignee: "bborbe",
 			Phases:   []string{"execution"},
 		})
@@ -87,7 +87,7 @@ var _ = Describe("Index", func() {
 		Expect(items[0].Goals).To(Equal([]string{"[[Some Goal]]"}))
 		Expect(items[0].Vault).To(Equal("test"))
 
-		byGoal, _, _ := index.QueryTasks(vaultapi.TaskFilter{Goal: "Some Goal"})
+		byGoal, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Goal: "Some Goal"})
 		Expect(byGoal).To(HaveLen(1))
 	})
 
@@ -106,7 +106,7 @@ var _ = Describe("Index", func() {
 		))
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(1))
 		Expect(items).To(HaveLen(validPages))
 		for n := 0; n < validPages; n++ {
@@ -160,7 +160,7 @@ var _ = Describe("Index", func() {
 		))
 
 		Expect(index.Build(ctx, store)).To(Succeed())
-		open, _, _ := index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		open, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
 		Expect(open).To(HaveLen(1))
 		Expect(open[0].Title).To(Equal("Alpha"))
 		// A goal read from the export must still be relativized against the export
@@ -190,7 +190,7 @@ var _ = Describe("Index", func() {
 
 		Expect(index.Built()).To(BeTrue())
 		Expect(index.Head()).To(Equal(head))
-		open, _, _ := index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		open, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
 		Expect(open).To(HaveLen(1))
 	})
 
@@ -220,12 +220,12 @@ var _ = Describe("Index", func() {
 
 		// Abandoned: the published set is still the one read before the write.
 		Expect(index.Head()).To(Equal("aaaaaaaa"))
-		open, _, _ := index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		open, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
 		Expect(open).To(HaveLen(1))
 
 		// The next stable build converges on what is on disk.
 		Expect(index.Build(ctx, store)).To(Succeed())
-		open, _, _ = index.QueryTasks(vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		open, _, _ = index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
 		Expect(open).To(BeEmpty())
 	})
 
@@ -258,27 +258,27 @@ var _ = Describe("Index", func() {
 		))
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		byType, _, _ := index.QueryTasks(
+		byType, _, _ := index.QueryTasks(context.Background(),
 			vaultapi.TaskFilter{TaskTypes: []string{"sentry-deep-analyzer"}},
 		)
 		Expect(byType).To(HaveLen(1))
 		Expect(byType[0].Title).To(Equal("Alpha"))
 		Expect(byType[0].ShortID).To(Equal("7811216784"))
 
-		byShortID, _, _ := index.QueryTasks(vaultapi.TaskFilter{ShortID: "7811216784"})
+		byShortID, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{ShortID: "7811216784"})
 		Expect(byShortID).To(HaveLen(1))
 
 		past := time.Now().Add(-time.Hour)
-		recent, _, _ := index.QueryTasks(vaultapi.TaskFilter{UpdatedSince: &past})
+		recent, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{UpdatedSince: &past})
 		Expect(recent).To(HaveLen(2))
 
 		future := time.Now().Add(time.Hour)
-		none, _, _ := index.QueryTasks(vaultapi.TaskFilter{UpdatedSince: &future})
+		none, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{UpdatedSince: &future})
 		Expect(none).To(BeEmpty())
 
 		// A typed filter matching nothing must return nothing, never fall back to
 		// the whole vault — that fallback is the failure this filter set prevents.
-		missing, _, _ := index.QueryTasks(
+		missing, _, _ := index.QueryTasks(context.Background(),
 			vaultapi.TaskFilter{TaskTypes: []string{"no-such-type"}},
 		)
 		Expect(missing).To(BeEmpty())
@@ -286,18 +286,18 @@ var _ = Describe("Index", func() {
 		// Two types are a union, not a constraint: a caller whose population spans
 		// several types asks once and gets both, which is what stops it issuing one
 		// query per type and straddling a change between them.
-		union, _, _ := index.QueryTasks(vaultapi.TaskFilter{
+		union, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{
 			TaskTypes: []string{"sentry-deep-analyzer", "build-fix"},
 		})
 		Expect(union).To(HaveLen(2))
 
 		// The union still intersects with the other filters rather than widening them.
-		unionFiltered, _, _ := index.QueryTasks(vaultapi.TaskFilter{
+		unionFiltered, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{
 			TaskTypes: []string{"sentry-deep-analyzer", "build-fix"},
 			Statuses:  []string{"in_progress"},
 		})
 		Expect(unionFiltered).To(HaveLen(2), "both seeded tasks are in_progress")
-		unionMiss, _, _ := index.QueryTasks(vaultapi.TaskFilter{
+		unionMiss, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{
 			TaskTypes: []string{"sentry-deep-analyzer", "build-fix"},
 			Statuses:  []string{"completed"},
 		})
@@ -313,7 +313,7 @@ var _ = Describe("Index", func() {
 		writeFile(tasksDir, "Legacy", taskFrontmatter("status: completed", "phase: completed"))
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(0))
 		Expect(items).To(HaveLen(2))
 
@@ -359,7 +359,7 @@ var _ = Describe("Index", func() {
 		)
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(0), "a degraded-served page is not an omission")
 		Expect(items).To(HaveLen(2))
 
@@ -383,7 +383,7 @@ var _ = Describe("Index", func() {
 		writeFile(tasksDir, "Empty", "")
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(BeEmpty())
 		Expect(warnings).To(Equal(1))
 		Expect(index.ExcludedTasks(nil)).To(HaveLen(1))
@@ -393,7 +393,7 @@ var _ = Describe("Index", func() {
 		writeFile(tasksDir, "Broken", "---\nfoo: [\n---\n\nBody\n")
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(1))
 		Expect(items).To(BeEmpty())
 
@@ -419,7 +419,7 @@ var _ = Describe("Index", func() {
 			{Vault: "test", Name: "Odd Status", Reason: "unknown status nope"},
 		}))
 
-		_, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		_, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(len(excluded)),
 			"the count and the named rows must describe the same population")
 	})
@@ -443,8 +443,8 @@ var _ = Describe("Index", func() {
 		afterBuild := metrics.reads[vaultapi.FileReadKindRead]
 		Expect(afterBuild).To(BeNumerically(">", 0))
 
-		index.QueryTasks(vaultapi.TaskFilter{Assignee: "bborbe"})
-		index.QueryTasks(vaultapi.TaskFilter{Phases: []string{"execution"}})
+		index.QueryTasks(context.Background(), vaultapi.TaskFilter{Assignee: "bborbe"})
+		index.QueryTasks(context.Background(), vaultapi.TaskFilter{Phases: []string{"execution"}})
 		index.QueryGoals()
 		Expect(metrics.reads[vaultapi.FileReadKindRead]).To(Equal(afterBuild))
 	})
@@ -504,7 +504,7 @@ var _ = Describe("Index", func() {
 
 		cluster := "sun"
 		completed := "2026-12-01"
-		tasks, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		tasks, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(2))
 		Expect(tasks).To(Equal([]vaultapi.TaskItem{
 			{
@@ -1654,7 +1654,7 @@ var _ = Describe("Readiness", func() {
 		Expect(index.Readiness().Ready).To(BeFalse())
 		Expect(index.Built()).To(BeFalse())
 		// The read path keeps serving the last good index rather than emptying.
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 
 		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o700)).To(Succeed())

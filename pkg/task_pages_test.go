@@ -69,7 +69,7 @@ var _ = Describe("exported task pages", func() {
 
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(0))
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].ID).To(Equal("11111111-1111-1111-1111-111111111111"))
@@ -95,7 +95,7 @@ var _ = Describe("exported task pages", func() {
 
 			Expect(index.Build(ctx, store)).To(Succeed())
 
-			items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+			items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 			Expect(warnings).To(Equal(0))
 			Expect(items).To(HaveLen(1))
 			Expect(items[0].Degraded).To(BeTrue())
@@ -113,7 +113,7 @@ var _ = Describe("exported task pages", func() {
 
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(1))
 		Expect(items).To(BeEmpty())
 	})
@@ -138,7 +138,7 @@ var _ = Describe("exported task pages", func() {
 
 		Expect(index.Build(ctx, store)).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(0))
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].ID).To(Equal("11111111-1111-1111-1111-111111111111"))

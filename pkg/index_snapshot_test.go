@@ -48,7 +48,7 @@ var _ = Describe("Index snapshot", func() {
 		warnings int
 	}
 	served := func(index *vaultapi.Index) servedState {
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		rows := make([]string, 0, len(items))
 		for _, item := range items {
 			rows = append(rows, item.ID+"|"+item.Status+"|"+item.Path)

@@ -52,7 +52,7 @@ func (i *Index) RebuildFreshQuery(
 	if err := i.rebuildFreshLocked(ctx, store); err != nil {
 		return nil, 0, 0, err
 	}
-	items, warnings, age := i.QueryTasks(filter)
+	items, warnings, age := i.QueryTasks(ctx, filter)
 	return items, warnings, age, nil
 }
 

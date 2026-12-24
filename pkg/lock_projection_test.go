@@ -73,7 +73,7 @@ var _ = Describe("Lock projection", func() {
 			index := newIndex(true)
 			Expect(index.Build(ctx, store)).To(Succeed())
 
-			items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+			items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 			Expect(items).To(HaveLen(1))
 			Expect(items[0].LockCluster).To(Equal("nukeprod"))
 			Expect(items[0].LockJob).To(Equal("job-1"))
@@ -95,7 +95,7 @@ var _ = Describe("Lock projection", func() {
 			index := newIndex(false)
 			Expect(index.Build(ctx, store)).To(Succeed())
 
-			items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+			items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 			Expect(items).To(HaveLen(1))
 			Expect(items[0].LockCluster).To(BeEmpty())
 			Expect(items[0].LockJob).To(BeEmpty())
@@ -252,7 +252,7 @@ var _ = Describe("Lock projection", func() {
 			index := newIndex(false)
 			Expect(index.Build(ctx, store)).To(Succeed())
 
-			items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+			items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 			Expect(items).To(HaveLen(1))
 			Expect(items[0].Degraded).To(BeTrue())
 			Expect(items[0].LockCluster).To(BeEmpty())
