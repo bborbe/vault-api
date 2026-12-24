@@ -101,33 +101,6 @@ var _ = Describe("Archive refresh", func() {
 		Expect(index.ArchiveState()).To(Equal(vaultapi.ArchiveReady))
 	})
 
-	It("keeps the archive unavailable after an incremental upsert until a full build scans it", func() {
-		Expect(os.WriteFile(filepath.Join(tasksDir, "archive"), []byte("x"), 0o600)).
-			To(Succeed())
-		commitAll(vaultPath, "archive path is a file")
-		Expect(index.Build(ctx, store)).To(Succeed())
-		Expect(index.ArchiveState()).To(Equal(vaultapi.ArchiveUnavailable))
-
-		Expect(os.Remove(filepath.Join(tasksDir, "archive"))).To(Succeed())
-		writeArchived("2026/12/01", "Gamma", taskFrontmatter(
-			"task_identifier: task-gamma",
-			"status: completed",
-			"phase: execution",
-		))
-		commitAll(vaultPath, "archive dir with gamma")
-
-		_, _, err := index.RefreshChanged(ctx, store)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(index.ArchiveState()).To(Equal(vaultapi.ArchiveUnavailable),
-			"an incremental upsert must not mark a failed archive scan ready")
-		entry, found := index.GetArchivedTask("task-gamma")
-		Expect(found).To(BeTrue())
-		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Gamma.md"))
-
-		Expect(index.Build(ctx, store)).To(Succeed())
-		Expect(index.ArchiveState()).To(Equal(vaultapi.ArchiveReady))
-	})
-
 	It("restores the live row and removes the archive entry on a move back", func() {
 		writeArchived("2026/12/01", "Gamma", taskFrontmatter(
 			"task_identifier: task-gamma",

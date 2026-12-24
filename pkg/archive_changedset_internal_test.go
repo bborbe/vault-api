@@ -119,6 +119,33 @@ var _ = Describe("Archive watch events", func() {
 		Expect(found).To(BeFalse())
 	})
 
+	It("does not mark the archive ready from an incremental upsert after a failed scan", func() {
+		Expect(os.WriteFile(
+			filepath.Join(vaultPath, "25 Tasks", "archive"), []byte("x"), 0o600,
+		)).To(Succeed())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.ArchiveState()).To(Equal(ArchiveUnavailable))
+
+		Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks", "archive"))).To(Succeed())
+		writeArchive("2026/12/01", "Gamma",
+			"---\ntask_identifier: task-gamma\nstatus: completed\n---\n\nBody\n")
+		ev := ops.WatchEvent{
+			Event: "created",
+			Type:  "task",
+			Name:  "Gamma",
+			Path:  "25 Tasks/archive/2026/12/01/Gamma.md",
+		}
+		Expect(applyOneEvent(ctx, index, store, ev)).To(BeTrue())
+		Expect(index.ArchiveState()).To(Equal(ArchiveUnavailable),
+			"an incremental upsert must not mark a failed archive scan ready")
+		entry, found := index.GetArchivedTask("task-gamma")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Gamma.md"))
+
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.ArchiveState()).To(Equal(ArchiveReady))
+	})
+
 	It("ignores a malformed nested path under the tasks directory", func() {
 		writeArchive("2026/12/01", "Gamma",
 			"---\ntask_identifier: task-gamma\nstatus: completed\n---\n")
