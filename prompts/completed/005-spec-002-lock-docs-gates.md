@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [002-task-file-lock]
+summary: Documented the four lock routes, flags, reply shapes and error codes in README, added the Unreleased CHANGELOG bullet, and added the opt-in 40,000-task memory measurement test; make precommit exited 0, with flag-on peak 187,562,696 bytes vs flag-off 183,647,400 bytes (ratio 1.021), retained delta 4,241,744 bytes (106.04 bytes/row).
+execution_id: 81be29ac-6305-5f00-ad95-836521a8307f-exec-005-spec-002-lock-docs-gates
+dark-factory-version: dev
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:39:12Z"
+started: "2026-12-24T09:46:20Z"
+completed: "2026-12-24T09:52:33Z"
 ---
 
 # Lock documentation, gates and memory measurement
