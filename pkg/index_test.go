@@ -1782,6 +1782,10 @@ func initAndCommit(vaultPath, message string) {
 		Expect(err).NotTo(HaveOccurred(), string(out))
 	}
 	run("init", "-q")
+	// Persist a local identity: later commitAll calls in the same repo run
+	// without GIT_* identity env vars, and a CI runner has no global git identity.
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "test")
 	run("add", "-A")
 	run("commit", "-q", "-m", message)
 }
