@@ -95,7 +95,7 @@ vault-api answers for archived task pages without holding them in memory like li
 - No new configuration and no dependency on a new `vault-cli` release: vault-api scans `<tasks_dir>/archive/YYYY/MM/DD/` whenever the folder exists. `archive.enabled` and `archive.after_days` belong to vault-cli's cleanup command only.
 - Archive layout matching is exact: `<tasks_dir>/archive/` followed by three numeric segments `YYYY/MM/DD`, then a safe base name ending `.md`. Anything else under `tasks_dir` is ignored.
 - An archived page's status is read from its frontmatter. A page with unreadable frontmatter or an unknown status keeps a filename-keyed entry and counts in the warnings and the gauge; it is never dropped. A non-terminal archived page is indexed for lookup and listed.
-- The index snapshot format bumps once (`IndexSnapshotFormat` 2 → 3) for the archive fields; old snapshots are discarded and rebuilt once.
+- The derived snapshot layout key changes once for the archive fields (`SnapshotLayout`, computed from the persisted header and body types); pre-archive snapshots are discarded and rebuilt once.
 - Recurring pages are never moved by the cleanup command (vault-cli skips a page with a non-empty `recurring:` key); vault-api treats any archived page by the same rules, with no recurring special case.
 - Tests use throwaway vaults in a temp folder and a real git repository (or the existing git fixture helpers), never a real vault.
 - Every new exported type and method carries GoDoc; errors are wrapped with `github.com/bborbe/errors`; tests use Ginkgo v2 / Gomega.

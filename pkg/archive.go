@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -155,7 +156,10 @@ func (i *Index) scanArchive(
 	sourceHead string,
 ) ([]ArchiveEntry, int, error) {
 	base := filepath.Join(root, filepath.FromSlash(i.cfg.TasksDir), "archive")
-	info, err := os.Stat(base)
+	// Lstat, not Stat: a symlinked archive root would pass IsDir under Stat while
+	// WalkDir does not follow it, so the scan would report an empty, ready archive
+	// and hide every page instead of failing closed.
+	info, err := os.Lstat(base)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, 0, nil
@@ -182,9 +186,12 @@ func (i *Index) scanArchive(
 		if !ok {
 			continue
 		}
-		content, readErr := os.ReadFile(file)
+		content, regular, readErr := readArchivePageFile(file)
 		if readErr != nil {
 			return nil, 0, errors.Wrapf(ctx, readErr, "read archived page %q", rel)
+		}
+		if !regular {
+			continue
 		}
 		entry := buildArchiveEntry(ctx, i.cfg.TasksDir, dateDir, name, content, sourceHead)
 		if entry.Unreadable {
@@ -207,15 +214,20 @@ func archiveFiles(ctx context.Context, base, tasksDir, root string) ([]string, e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if entry.IsDir() || !entry.Type().IsRegular() {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			return nil
 		}
-		if !strings.HasSuffix(entry.Name(), ".md") {
+		if _, _, ok := parseArchivePath(tasksDir, relPath(root, p)); !ok {
 			return nil
 		}
-		if _, _, ok := parseArchivePath(tasksDir, relPath(root, p)); ok {
-			files = append(files, p)
+		_, regular, statErr := archivePageFileStats(p)
+		if statErr != nil {
+			return statErr
 		}
+		if !regular {
+			return nil
+		}
+		files = append(files, p)
 		return nil
 	})
 	if err != nil {
@@ -225,31 +237,90 @@ func archiveFiles(ctx context.Context, base, tasksDir, root string) ([]string, e
 	return files, nil
 }
 
-// readArchiveEntry reads one archived page through the page storage and builds
-// its ArchiveEntry the same way scanArchive does. A page whose frontmatter the
-// storage rejects still yields an unreadable entry built from its raw bytes (the
-// same rule the archive scan applies: never drop a page); only a genuine read
-// failure — the file is gone or cannot be read, or the storage failed for a
-// reason other than the content — reports false so the caller leaves the
-// previous entry in place.
+// archivePageFileStats applies the one rule for "is this a real archived page":
+// an existing regular file, not a symlink, directory, FIFO or device. Every
+// path that reads an archived page from disk — the full scan, the incremental
+// refresh, the watcher, attached vaults and the on-demand read — goes through
+// this helper, so no path indexes a page another path skips. Lstat is
+// deliberate: Stat follows a symlink and would accept a page the scan drops.
+func archivePageFileStats(path string) (os.FileInfo, bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return info, false, nil
+	}
+	return info, true, nil
+}
+
+// readArchivePageFile reads one archived page's bytes after archivePageFileStats
+// accepts it. The open is re-checked against the Lstat identity so a file
+// swapped for a symlink between the two is refused rather than followed. It
+// reports regular=false, with no error, for a path that is not a real archived
+// page, so every caller skips it exactly as the full scan does.
+func readArchivePageFile(path string) (content []byte, regular bool, err error) {
+	info, regular, err := archivePageFileStats(path)
+	if err != nil || !regular {
+		return nil, false, err
+	}
+	// #nosec G304 -- path is built from the configured vault path and an archive
+	// path the git diff, watcher or snapshot of that same vault named.
+	file, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer func() { _ = file.Close() }()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return nil, false, nil
+	}
+	content, err = io.ReadAll(file)
+	if err != nil {
+		return nil, false, err
+	}
+	return content, true, nil
+}
+
+// archiveReadOutcome is what reading one archived page from disk found: a real
+// page (ok), a path that is not a real archived page (not regular — the caller
+// drops any entry it held for it, as the full scan would), or a read failure
+// the caller retries.
+type archiveReadOutcome int
+
+const (
+	archiveReadOK archiveReadOutcome = iota
+	archiveReadNotRegular
+	archiveReadFailed
+)
+
+// readArchiveEntry reads one archived page from disk and builds its ArchiveEntry
+// the same way scanArchive does. A page whose frontmatter does not parse still
+// yields an unreadable entry built from its bytes (the same rule the archive
+// scan applies: never drop a page); a path that is not a regular file yields
+// archiveReadNotRegular; only a genuine read failure yields archiveReadFailed so
+// the caller leaves the previous entry in place.
 func (i *Index) readArchiveEntry(
 	ctx context.Context,
-	store storage.PageStorage,
 	dateDir, name, filePath string,
-) (ArchiveEntry, bool) {
-	read, err := store.ReadPage(ctx, i.cfg.VaultPath, dateDir, name)
-	if err == nil {
-		return buildArchiveEntry(
-			ctx, i.cfg.TasksDir, dateDir, name, []byte(read.Content), "",
-		), true
+) (ArchiveEntry, archiveReadOutcome) {
+	content, regular, err := readArchivePageFile(filePath)
+	if err != nil {
+		return ArchiveEntry{}, archiveReadFailed
 	}
-	// #nosec G304 -- filePath is built from the configured vault path and an
-	// archive path the git diff or watcher of that same vault named.
-	content, readErr := os.ReadFile(filePath)
-	if readErr != nil || frontmatterParses(ctx, content) {
-		return ArchiveEntry{}, false
+	if !regular {
+		return ArchiveEntry{}, archiveReadNotRegular
 	}
-	return buildArchiveEntry(ctx, i.cfg.TasksDir, dateDir, name, content, ""), true
+	return buildArchiveEntry(ctx, i.cfg.TasksDir, dateDir, name, content, ""), archiveReadOK
 }
 
 // buildArchiveEntry projects one archived page's content into its lookup entry.
@@ -533,8 +604,10 @@ func archiveFrontmatterRegion(content []byte) []byte {
 }
 
 // archiveFrontmatterLine reports whether a line can be part of a YAML
-// frontmatter block: blank, a comment, a list item, or a key/value line with a
-// colon. A line without a colon and not indented or a list item is body text.
+// frontmatter block: blank, a comment, a list item, an indented continuation, or
+// a key/value line whose key has YAML key shape (letters, digits, `_`, `-`). A
+// prose line with a colon — "Note: something" or "see: below" — has a space in
+// its key and is body text, so after an unclosed fence the region stops there.
 func archiveFrontmatterLine(line []byte) bool {
 	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r"))
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -543,7 +616,22 @@ func archiveFrontmatterLine(line []byte) bool {
 	if trimmed == "-" || strings.HasPrefix(trimmed, "- ") {
 		return true
 	}
-	return strings.Contains(trimmed, ":")
+	if strings.HasPrefix(trimmed, " ") || strings.HasPrefix(trimmed, "\t") {
+		return true
+	}
+	colon := strings.IndexByte(trimmed, ':')
+	if colon <= 0 {
+		return false
+	}
+	for i := 0; i < colon; i++ {
+		c := trimmed[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // archiveFenceLine returns the line without its trailing newline, or "" when it
@@ -653,13 +741,17 @@ func (i *Index) ArchivedPage(ctx context.Context, entry ArchiveEntry) (*domain.P
 		}
 		return i.archivePageFromContent(ctx, entry, []byte(content))
 	}
-	page, err := i.archivePageStore().ReadPage(
-		ctx, i.cfg.VaultPath, path.Dir(entry.Path), entry.Title,
-	)
+	filePath := filepath.Join(i.cfg.VaultPath, filepath.FromSlash(entry.Path))
+	content, regular, err := readArchivePageFile(filePath)
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "read archived page %s", entry.Path)
 	}
-	return page, nil
+	if !regular {
+		return nil, errors.Errorf(
+			ctx, "archived page %s is not a regular file", entry.Path,
+		)
+	}
+	return i.archivePageFromContent(ctx, entry, content)
 }
 
 // archivePageFromContent builds the page a git-exported archived entry is read
@@ -686,19 +778,6 @@ func (i *Index) archivePageFromContent(
 		},
 		domain.Content(string(content)),
 	), nil
-}
-
-// archivePageStore returns the page storage the index was built with, so an
-// on-demand archived page read uses the same storage and configuration as the
-// live build. A fallback default storage covers an index that was never built.
-func (i *Index) archivePageStore() storage.PageStorage {
-	i.mu.RLock()
-	store := i.archiveStore
-	i.mu.RUnlock()
-	if store == nil {
-		return storage.NewPageStorage(storage.DefaultConfig())
-	}
-	return store
 }
 
 // ApplyArchiveEntryFields pins an archived row's identity fields to its archive

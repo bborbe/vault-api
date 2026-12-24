@@ -147,9 +147,6 @@ type Index struct {
 	archiveByID        map[string]ArchiveEntry
 	archiveUnreadable  int
 	archiveNonTerminal int
-	// archiveStore is the page storage the index was built with, used for the
-	// on-demand reads of archived non-terminal rows. Guarded by mu.
-	archiveStore storage.PageStorage
 	// archiveByPath is the archive source table (one entry per page path);
 	// archiveByID, archiveEntries, archiveUnreadableList and
 	// archiveNonTerminalList are derived from it once per archive change (never
@@ -553,9 +550,6 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 // the published set stable past the build itself (RebuildFreshQuery) call this
 // so no other build can swap a different set in before they read it.
 func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) error {
-	i.mu.Lock()
-	i.archiveStore = store
-	i.mu.Unlock()
 	snap, err := i.snapshotBeforeReads(ctx)
 	if snap.cleanup != nil {
 		defer snap.cleanup()
@@ -3599,23 +3593,60 @@ func matchesAnyVault(v string, vaults []string) bool {
 // ⚠️ It resolves by id alone, which is ambiguous when two vaults hold the same
 // identifier, so it serves the READ that follows a list row. A write names its
 // vault and resolves through GetAttachedTaskInVault instead.
-func (i *Index) GetAttachedTask(ctx context.Context, id string) (TaskItem, Config, bool) {
+//
+// A miss is fail-closed: when an attached vault's archive is not ready, or a
+// matching archived page is unreadable or cannot be read, invalid carries a
+// non-empty reason and found is false, so a caller never mistakes "cannot tell"
+// for "no such task".
+func (i *Index) GetAttachedTask(
+	ctx context.Context,
+	id string,
+) (TaskItem, Config, string, bool) {
 	extras := i.attachedIndexes()
+	liveInvalid := ""
+	var liveInvalidCfg Config
 	for _, extra := range extras {
-		if item, found, _ := extra.GetTask(id); found {
-			return item, extra.cfg, true
+		item, found, invalid := extra.GetTask(id)
+		if found {
+			return item, extra.cfg, "", true
+		}
+		if invalid != "" && liveInvalid == "" {
+			liveInvalid = invalid
+			liveInvalidCfg = extra.cfg
 		}
 	}
+	if liveInvalid != "" {
+		return TaskItem{}, liveInvalidCfg, liveInvalid, false
+	}
+	archiveMiss := ""
 	for _, extra := range extras {
+		if extra.ArchiveState() != ArchiveReady {
+			if archiveMiss == "" {
+				archiveMiss = "archive_index_unavailable"
+			}
+			continue
+		}
 		entry, found := extra.GetArchivedTask(id)
-		if !found || entry.Unreadable {
+		if !found {
+			continue
+		}
+		if entry.Unreadable {
+			if archiveMiss == "" {
+				archiveMiss = "unreadable frontmatter"
+			}
 			continue
 		}
 		if item, ok := extra.archivedTaskItemFromEntry(ctx, entry); ok {
-			return item, extra.cfg, true
+			return item, extra.cfg, "", true
+		}
+		if archiveMiss == "" {
+			archiveMiss = "the archived page could not be read"
 		}
 	}
-	return TaskItem{}, Config{}, false
+	if archiveMiss != "" {
+		return TaskItem{}, Config{}, archiveMiss, false
+	}
+	return TaskItem{}, Config{}, "", false
 }
 
 // GetAttachedTaskInVault resolves id inside the ONE named attached vault and
@@ -3646,6 +3677,9 @@ func (i *Index) GetAttachedTaskInVault(ctx context.Context, vault, id string) (
 		} else if invalidFrontmatter != "" {
 			return TaskItem{}, Config{}, invalidFrontmatter, false
 		}
+		if extra.ArchiveState() != ArchiveReady {
+			return TaskItem{}, extra.cfg, "archive_index_unavailable", false
+		}
 		if entry, archived := extra.GetArchivedTask(id); archived {
 			if entry.Unreadable {
 				return TaskItem{}, extra.cfg, "unreadable frontmatter", false
@@ -3653,6 +3687,7 @@ func (i *Index) GetAttachedTaskInVault(ctx context.Context, vault, id string) (
 			if item, ok := extra.archivedTaskItemFromEntry(ctx, entry); ok {
 				return item, extra.cfg, "", true
 			}
+			return TaskItem{}, extra.cfg, "the archived page could not be read", false
 		}
 		return TaskItem{}, Config{}, "", false
 	}

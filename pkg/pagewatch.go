@@ -566,13 +566,18 @@ func applyArchivePageChange(
 		return true
 	}
 	filePath := filepath.Join(index.cfg.VaultPath, filepath.FromSlash(dateDir), name+".md")
-	entry, ok := index.readArchiveEntry(ctx, store, dateDir, name, filePath)
-	if !ok {
+	entry, outcome := index.readArchiveEntry(ctx, dateDir, name, filePath)
+	switch outcome {
+	case archiveReadOK:
+		index.upsertArchiveEntry(entry)
+		return true
+	case archiveReadNotRegular:
+		index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
+		return true
+	default:
 		glog.Warningf("attached watch: reading archived page %q failed, rebuilding", filePath)
 		return false
 	}
-	index.upsertArchiveEntry(entry)
-	return true
 }
 
 // pageDirKind maps a vault-relative page path to the configured page directory

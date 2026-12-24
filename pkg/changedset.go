@@ -542,6 +542,9 @@ func (i *Index) applyChangedPage(
 	batch *refreshBatch,
 ) bool {
 	path := filepath.Join(i.cfg.VaultPath, page.dir, page.name+".md")
+	if page.archive {
+		return i.applyChangedArchivePage(ctx, page, path, batch)
+	}
 	info, statErr := os.Stat(path)
 	if statErr != nil {
 		if !os.IsNotExist(statErr) {
@@ -557,19 +560,6 @@ func (i *Index) applyChangedPage(
 	// identical bytes, which is the whole cost of a tick on a vault with a
 	// hundred uncommitted pages.
 	if i.pageStatUnchanged(page, info) {
-		return true
-	}
-	if page.archive {
-		entry, ok := i.readArchiveEntry(ctx, store, page.dir, page.name, path)
-		if !ok {
-			glog.Warningf(
-				"refresh: reading archived page %q failed, leaving its entry for the next tick",
-				path,
-			)
-			return false
-		}
-		batch.upsertArchive(entry)
-		i.rememberPageStat(page, info)
 		return true
 	}
 	read, err := store.ReadPage(ctx, i.cfg.VaultPath, page.dir, page.name)
@@ -601,6 +591,52 @@ func (i *Index) applyChangedPage(
 	}
 	i.rememberPageStat(page, info)
 	return true
+}
+
+// applyChangedArchivePage applies one changed archive path. It uses the same
+// archivePageFileStats rule as the full scan: a path that is not a regular file
+// (a symlink, a directory, a FIFO) is not an archived page, so any entry held
+// for it is removed instead of indexing a page the scan would skip.
+func (i *Index) applyChangedArchivePage(
+	ctx context.Context,
+	page changedPage,
+	path string,
+	batch *refreshBatch,
+) bool {
+	info, regular, err := archivePageFileStats(path)
+	if err != nil {
+		glog.Warningf(
+			"refresh: stat archived page %q failed, leaving its entry: %v",
+			path,
+			err,
+		)
+		return false
+	}
+	if !regular {
+		i.forgetPageStat(page)
+		i.removeChangedPage(page, batch)
+		return true
+	}
+	if i.pageStatUnchanged(page, info) {
+		return true
+	}
+	entry, outcome := i.readArchiveEntry(ctx, page.dir, page.name, path)
+	switch outcome {
+	case archiveReadOK:
+		batch.upsertArchive(entry)
+		i.rememberPageStat(page, info)
+		return true
+	case archiveReadNotRegular:
+		i.forgetPageStat(page)
+		i.removeChangedPage(page, batch)
+		return true
+	default:
+		glog.Warningf(
+			"refresh: reading archived page %q failed, leaving its entry for the next tick",
+			path,
+		)
+		return false
+	}
 }
 
 // applyUnparseablePage handles a page whose bytes are readable but whose

@@ -387,16 +387,21 @@ func applyArchiveOneEvent(
 	dateDir, name string,
 ) bool {
 	path := filepath.Join(index.cfg.VaultPath, filepath.FromSlash(dateDir), name+".md")
-	entry, ok := index.readArchiveEntry(ctx, store, dateDir, name, path)
-	if !ok {
+	entry, outcome := index.readArchiveEntry(ctx, dateDir, name, path)
+	switch outcome {
+	case archiveReadOK:
+		index.upsertArchiveEntry(entry)
+		return true
+	case archiveReadNotRegular:
+		index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
+		return true
+	default:
 		glog.Warningf(
 			"watch: reading archived page %q for an incremental update failed, refreshing",
 			path,
 		)
 		return false
 	}
-	index.upsertArchiveEntry(entry)
-	return true
 }
 
 // joinWatcher waits for the watcher goroutine to return. A nil channel (the

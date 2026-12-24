@@ -185,7 +185,9 @@ func archivePageFiles(ctx context.Context, vaultPath, tasksDir string) ([]string
 		return nil, nil
 	}
 	base := filepath.Join(vaultPath, filepath.FromSlash(tasksDir), "archive")
-	info, err := os.Stat(base)
+	// Lstat matches the archive scan: a symlinked archive root is not a real
+	// archive directory and contributes no pages.
+	info, err := os.Lstat(base)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -208,12 +210,12 @@ func readArchivePageEntry(
 	if !ok {
 		return archivePageEntry{}, false, nil
 	}
-	fileInfo, err := os.Stat(file)
+	fileInfo, regular, err := archivePageFileStats(file)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return archivePageEntry{}, false, nil
-		}
 		return archivePageEntry{}, false, err
+	}
+	if !regular {
+		return archivePageEntry{}, false, nil
 	}
 	return archivePageEntry{
 		DateDir: dateDir,

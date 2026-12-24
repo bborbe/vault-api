@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -274,12 +273,10 @@ var _ = Describe("Archived task lookup fail-closed", func() {
 		fixture.build()
 
 		lookup := fixture.call(http.MethodGet, "/api/v1/tasks/unknown-id", "")
-		fmt.Fprintf(GinkgoWriter, "regular-file archive GET unknown status=%d\n", lookup.Code)
 		Expect(lookup.Code).To(Equal(http.StatusServiceUnavailable))
 		Expect(fixture.decode(lookup)["error"]).To(Equal("archive_index_unavailable"))
 
 		create := fixture.call(http.MethodPost, "/api/v1/tasks", unknownCreate)
-		fmt.Fprintf(GinkgoWriter, "regular-file archive POST create status=%d\n", create.Code)
 		Expect(create.Code).To(Equal(http.StatusServiceUnavailable))
 		Expect(fixture.decode(create)["error"]).To(Equal("archive_index_unavailable"))
 		Expect(fixture.writer.calls).To(BeEmpty())
@@ -288,12 +285,10 @@ var _ = Describe("Archived task lookup fail-closed", func() {
 		fixture.build()
 
 		missing := fixture.call(http.MethodGet, "/api/v1/tasks/unknown-id", "")
-		fmt.Fprintf(GinkgoWriter, "archive-removed GET unknown status=%d\n", missing.Code)
 		Expect(missing.Code).To(Equal(http.StatusNotFound))
 		Expect(fixture.decode(missing)["error"]).To(Equal("not_found"))
 
 		created := fixture.call(http.MethodPost, "/api/v1/tasks", unknownCreate)
-		fmt.Fprintf(GinkgoWriter, "archive-removed POST create status=%d\n", created.Code)
 		Expect(created.Code).To(Equal(http.StatusCreated))
 		Expect(fixture.writer.calls).To(HaveLen(1))
 	})
@@ -304,12 +299,10 @@ var _ = Describe("Archived task lookup fail-closed", func() {
 		defer fixture.cleanup()
 
 		lookup := fixture.call(http.MethodGet, "/api/v1/tasks/unknown-id", "")
-		fmt.Fprintf(GinkgoWriter, "fresh-index GET unknown status=%d\n", lookup.Code)
 		Expect(lookup.Code).To(Equal(http.StatusServiceUnavailable))
 		Expect(fixture.decode(lookup)["error"]).To(Equal("archive_index_unavailable"))
 
 		create := fixture.call(http.MethodPost, "/api/v1/tasks", unknownCreate)
-		fmt.Fprintf(GinkgoWriter, "fresh-index POST create status=%d\n", create.Code)
 		Expect(create.Code).To(Equal(http.StatusServiceUnavailable))
 		Expect(fixture.decode(create)["error"]).To(Equal("archive_index_unavailable"))
 		Expect(fixture.writer.calls).To(BeEmpty())
@@ -317,11 +310,9 @@ var _ = Describe("Archived task lookup fail-closed", func() {
 		fixture.build()
 
 		missing := fixture.call(http.MethodGet, "/api/v1/tasks/unknown-id", "")
-		fmt.Fprintf(GinkgoWriter, "fresh-index-after-build GET unknown status=%d\n", missing.Code)
 		Expect(missing.Code).To(Equal(http.StatusNotFound))
 
 		created := fixture.call(http.MethodPost, "/api/v1/tasks", unknownCreate)
-		fmt.Fprintf(GinkgoWriter, "fresh-index-after-build POST create status=%d\n", created.Code)
 		Expect(created.Code).To(Equal(http.StatusCreated))
 		Expect(fixture.writer.calls).To(HaveLen(1))
 	})
@@ -514,7 +505,7 @@ var _ = Describe("Archived task list caching and write guards", func() {
 		Expect(recorder.Code).To(Equal(http.StatusCreated))
 	})
 
-	It("answers the live occupant while the archive has not been scanned", func() {
+	It("answers the live occupant while the archive is unavailable (a regular file at the archive path)", func() {
 		ctx := context.Background()
 		metrics, vaultName := sharedArchiveMetrics()
 		fixture := newArchiveFixture(ctx, vaultName, metrics)
@@ -657,7 +648,7 @@ func newAttachedArchiveRouter(
 		VaultName: "attached",
 		TasksDir:  "25 Tasks",
 		GoalsDir:  "24 Goals",
-	}, metrics)
+	}, vaultapi.NewNoopMetrics())
 	Expect(primary.Build(ctx, newTestStore())).To(Succeed())
 	Expect(attached.Build(ctx, newTestStore())).To(Succeed())
 	primary.Attach(attached)
@@ -719,7 +710,7 @@ var _ = Describe("Attached vault archive readiness", func() {
 		Expect(writer.calls).To(BeEmpty())
 	})
 
-	It("lets a readdress in an attached vault through when only the attached archive is ready", func() {
+	It("lets a readdress in an attached vault through when the attached archive is ready and the primary has no archive folder", func() {
 		ctx := context.Background()
 		metrics, _ := sharedArchiveMetrics()
 		router, writer, roots := newAttachedArchiveRouter(
@@ -747,6 +738,9 @@ var _ = Describe("Attached vault archive readiness", func() {
 		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(BeEmpty())
+		rewritten, err := os.ReadFile(filepath.Join(roots[1], "25 Tasks", "Beta.md"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(rewritten)).To(ContainSubstring("task_identifier: task-beta-2"))
 	})
 })
 

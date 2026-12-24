@@ -100,6 +100,33 @@ var _ = Describe("Archive Snapshot warm start", func() {
 		Expect(metrics.archiveNonterminalPages).To(Equal(1))
 	})
 
+	It("round-trips the archive body through Save and Load and warm-starts from it", func() {
+		snap := exportSnapshot()
+		snapshotDir, err := os.MkdirTemp("", "vault-api-archive-snapshot-store")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(snapshotDir) })
+		snapshots := vaultapi.NewFileIndexSnapshotStore(snapshotDir, cfg.VaultName)
+		Expect(snapshots.Save(ctx, snap)).To(Succeed())
+
+		loader := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		loaded, err := snapshots.Load(ctx, loader, build)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(loaded).NotTo(BeNil())
+		Expect(loaded.Body.ArchiveState).To(Equal(vaultapi.ArchiveReady))
+		Expect(loaded.Body.Archive).To(HaveLen(len(snap.Body.Archive)))
+		for i := range snap.Body.Archive {
+			Expect(loaded.Body.Archive[i]).To(Equal(snap.Body.Archive[i]))
+		}
+
+		warm := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		applied, err := warm.WarmStart(ctx, store, loaded, build)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(applied).To(Equal(0))
+		Expect(warm.ArchiveState()).To(Equal(vaultapi.ArchiveReady))
+		Expect(warm.ArchiveUnreadableCount()).To(Equal(1))
+		Expect(warm.ArchiveNonTerminalCount()).To(Equal(1))
+	})
+
 	It("rejects a snapshot whose archive state is not ready or is unknown", func() {
 		for _, state := range []vaultapi.ArchiveState{
 			vaultapi.ArchiveUnavailable,

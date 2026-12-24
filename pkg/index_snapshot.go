@@ -247,12 +247,20 @@ func (i *Index) validateRestoredPages(ctx context.Context, snap *IndexSnapshot) 
 		}
 	}
 	for _, entry := range snap.Body.Archive {
-		_, name, ok := parseArchivePath(i.cfg.TasksDir, entry.Path)
+		dateDir, name, ok := parseArchivePath(i.cfg.TasksDir, entry.Path)
 		if !ok {
 			return errors.Wrapf(
 				ctx,
 				ErrSnapshotRejected,
 				"restored archive path %q is not an archive page path",
+				entry.Path,
+			)
+		}
+		if entry.Path != archivePath(i.cfg.TasksDir, dateDir, name) {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored archive path %q is not canonical",
 				entry.Path,
 			)
 		}
@@ -263,6 +271,15 @@ func (i *Index) validateRestoredPages(ctx context.Context, snap *IndexSnapshot) 
 				"restored archive title %q is not the page name %q",
 				entry.Title,
 				name,
+			)
+		}
+		if entry.Slug != slugify(name) {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored archive slug %q is not the page slug %q",
+				entry.Slug,
+				slugify(name),
 			)
 		}
 		if entry.SourceHead != "" && !commitIDPattern.MatchString(entry.SourceHead) {
@@ -376,9 +393,6 @@ func (i *Index) WarmStart(
 		}
 	}
 
-	i.mu.Lock()
-	i.archiveStore = store
-	i.mu.Unlock()
 	i.installSnapshot(snap, build)
 	// The catch-up does not gate on a fingerprint, so it skips the walk.
 	_, parsed, err := i.RefreshChangedNoFingerprint(ctx, store)

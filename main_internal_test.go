@@ -293,7 +293,7 @@ var _ = Describe("attachedRefresh", func() {
 		Expect(ev.Kind).To(Equal("task"))
 		Expect(ev.Deleted).To(BeFalse())
 
-		items, _, _ := extra.index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
+		items, _, _ := extra.index.QueryTasks(ctx, vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 	})
 

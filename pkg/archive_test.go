@@ -335,3 +335,213 @@ var _ = Describe("Archive page storage reads", func() {
 		Expect(item.Status).To(Equal("completed"))
 	})
 })
+
+var _ = Describe("Attached task lookup with archives", func() {
+	var ctx context.Context
+
+	BeforeEach(func() {
+		ctx = context.Background()
+	})
+
+	newVault := func(prefix string) (string, vaultapi.Config, storage.PageStorage) {
+		root, err := os.MkdirTemp("", prefix)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(root) })
+		Expect(os.MkdirAll(filepath.Join(root, "25 Tasks"), 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
+		config := storage.DefaultConfig()
+		config.TasksDir = "25 Tasks"
+		config.GoalsDir = "24 Goals"
+		return root, vaultapi.Config{
+			VaultPath: root,
+			VaultName: filepath.Base(prefix),
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, storage.NewPageStorage(config)
+	}
+
+	writeVaultFile := func(root, rel, content string) {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		Expect(os.MkdirAll(filepath.Dir(full), 0o700)).To(Succeed())
+		Expect(os.WriteFile(full, []byte(content), 0o600)).To(Succeed())
+	}
+
+	It("resolves an archived attached page by identifier, title and slug", func() {
+		_, cfg, store := newVault("vault-api-attached-archive")
+		writeVaultFile(
+			cfg.VaultPath,
+			"25 Tasks/archive/2026/12/01/Beta.md",
+			"---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n",
+		)
+		attached := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(attached.Build(ctx, store)).To(Succeed())
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: cfg.VaultPath + "-primary",
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		primary.Attach(attached)
+
+		for _, key := range []string{"task-beta", "Beta", "beta"} {
+			item, gotCfg, invalid, found := primary.GetAttachedTaskInVault(ctx, cfg.VaultName, key)
+			Expect(found).To(BeTrue(), key)
+			Expect(invalid).To(BeEmpty(), key)
+			Expect(gotCfg.VaultName).To(Equal(cfg.VaultName))
+			Expect(item.Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+			Expect(item.Status).To(Equal("completed"))
+		}
+		item, gotCfg, invalid, found := primary.GetAttachedTask(ctx, "task-beta")
+		Expect(found).To(BeTrue())
+		Expect(invalid).To(BeEmpty())
+		Expect(gotCfg.VaultName).To(Equal(cfg.VaultName))
+		Expect(item.Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+	})
+
+	It("prefers a live attached row over an archived one in another vault", func() {
+		_, archivedCfg, archivedStore := newVault("vault-api-attached-a")
+		writeVaultFile(
+			archivedCfg.VaultPath,
+			"25 Tasks/archive/2026/12/01/Shared.md",
+			"---\ntask_identifier: task-shared\nstatus: completed\n---\n\nArchived\n",
+		)
+		_, liveCfg, liveStore := newVault("vault-api-attached-b")
+		writeVaultFile(
+			liveCfg.VaultPath,
+			"25 Tasks/Shared.md",
+			"---\ntask_identifier: task-shared\nstatus: in_progress\n---\n\nLive\n",
+		)
+		archived := vaultapi.NewIndex(archivedCfg, vaultapi.NewNoopMetrics())
+		Expect(archived.Build(ctx, archivedStore)).To(Succeed())
+		live := vaultapi.NewIndex(liveCfg, vaultapi.NewNoopMetrics())
+		Expect(live.Build(ctx, liveStore)).To(Succeed())
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: liveCfg.VaultPath + "-primary",
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		primary.Attach(archived, live)
+
+		item, gotCfg, invalid, found := primary.GetAttachedTask(ctx, "task-shared")
+		Expect(found).To(BeTrue())
+		Expect(invalid).To(BeEmpty())
+		Expect(gotCfg.VaultName).To(Equal(liveCfg.VaultName))
+		Expect(item.Path).To(Equal("25 Tasks/Shared.md"))
+	})
+
+	It("fails closed when an attached archive is unavailable", func() {
+		_, cfg, store := newVault("vault-api-attached-unavailable")
+		writeVaultFile(cfg.VaultPath, "25 Tasks/archive", "not a directory")
+		attached := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(attached.Build(ctx, store)).To(Succeed())
+		Expect(attached.ArchiveState()).To(Equal(vaultapi.ArchiveUnavailable))
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: cfg.VaultPath + "-primary",
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		primary.Attach(attached)
+
+		_, _, invalid, found := primary.GetAttachedTaskInVault(ctx, cfg.VaultName, "task-any")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(Equal("archive_index_unavailable"))
+		_, _, invalid, found = primary.GetAttachedTask(ctx, "task-any")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(Equal("archive_index_unavailable"))
+	})
+
+	It("fails closed when an attached archive has not been scanned", func() {
+		_, cfg, _ := newVault("vault-api-attached-not-loaded")
+		attached := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(attached.ArchiveState()).To(Equal(vaultapi.ArchiveNotLoaded))
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: cfg.VaultPath + "-primary",
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		primary.Attach(attached)
+
+		_, _, invalid, found := primary.GetAttachedTaskInVault(ctx, cfg.VaultName, "task-any")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(Equal("archive_index_unavailable"))
+		_, _, invalid, found = primary.GetAttachedTask(ctx, "task-any")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(Equal("archive_index_unavailable"))
+	})
+
+	It("fails closed on an unreadable archived attached entry", func() {
+		_, cfg, store := newVault("vault-api-attached-unreadable")
+		writeVaultFile(
+			cfg.VaultPath,
+			"25 Tasks/archive/2026/12/01/Broken.md",
+			"---\nbad: [unclosed\n---\n\nBroken\n",
+		)
+		attached := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(attached.Build(ctx, store)).To(Succeed())
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: cfg.VaultPath + "-primary",
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		primary.Attach(attached)
+
+		_, _, invalid, found := primary.GetAttachedTaskInVault(ctx, cfg.VaultName, "Broken")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(Equal("unreadable frontmatter"))
+		_, _, invalid, found = primary.GetAttachedTask(ctx, "Broken")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(Equal("unreadable frontmatter"))
+	})
+
+	It("fails closed when an archived attached page cannot be read", func() {
+		_, cfg, store := newVault("vault-api-attached-read-fail")
+		writeVaultFile(
+			cfg.VaultPath,
+			"25 Tasks/archive/2026/12/01/Delta.md",
+			"---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n",
+		)
+		attached := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(attached.Build(ctx, store)).To(Succeed())
+		Expect(os.Remove(
+			filepath.Join(cfg.VaultPath, "25 Tasks", "archive", "2026", "12", "01", "Delta.md"),
+		)).To(Succeed())
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: cfg.VaultPath + "-primary",
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		primary.Attach(attached)
+
+		_, _, invalid, found := primary.GetAttachedTaskInVault(ctx, cfg.VaultName, "task-delta")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(Equal("the archived page could not be read"))
+		_, _, invalid, found = primary.GetAttachedTask(ctx, "task-delta")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(Equal("the archived page could not be read"))
+	})
+
+	It("reports a ready archive miss as free", func() {
+		_, cfg, store := newVault("vault-api-attached-miss")
+		attached := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(attached.Build(ctx, store)).To(Succeed())
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: cfg.VaultPath + "-primary",
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		primary.Attach(attached)
+
+		_, _, invalid, found := primary.GetAttachedTaskInVault(ctx, cfg.VaultName, "task-free")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(BeEmpty())
+		_, _, invalid, found = primary.GetAttachedTask(ctx, "task-free")
+		Expect(found).To(BeFalse())
+		Expect(invalid).To(BeEmpty())
+	})
+})

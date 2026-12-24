@@ -180,7 +180,7 @@ var _ = Describe("Archive refresh", func() {
 
 		movedState, movedFP, err := vaultapi.ScanPageStateAndFingerprint(ctx, cfg)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(movedFP.Count).To(Equal(2), "the byte count is the same")
+		Expect(movedFP.Count).To(Equal(2), "the page count is the same")
 		Expect(movedFP).NotTo(Equal(beforeFP), "the name hash moved")
 		Expect(movedState).To(HaveKey("25 Tasks/archive/2026/12/01/Gamma.md"))
 		Expect(movedState).NotTo(HaveKey("25 Tasks/Gamma.md"))

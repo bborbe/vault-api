@@ -6,12 +6,14 @@ package vaultapi
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"path/filepath"
 	"strings"
 
 	lib "github.com/bborbe/agent"
 	"github.com/bborbe/errors"
+	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/golang/glog"
 
@@ -62,16 +64,16 @@ func (e *emitter) Emit(ctx context.Context, oldHead string, newHead string) erro
 	}
 	// A move into the archive arrives as a delete of the live path plus an add
 	// of the archive path carrying the same task identifier. The executor needs
-	// no event for that: the task is finished and terminal, so it is never
-	// spawned, an upsert for the archive path would re-add a dead view entry, and
-	// a tombstone per moved page would flood the task topic (36,341 moves in the
-	// agent vault). Collect the identifiers added under archive/ in this diff so
-	// the matching live-path tombstone is suppressed; the archive add itself is
-	// skipped as a non-task path.
-	archivedAdded := map[lib.TaskIdentifier]struct{}{}
+	// no event for a finished task moved as it was: the task is already terminal,
+	// so it is never spawned, an upsert for the archive path would re-add a dead
+	// view entry, and a tombstone per moved page would flood the task topic
+	// (36,341 moves in the agent vault). Collect the tasks added under archive/
+	// in this diff so the matching live-path tombstone is suppressed; the archive
+	// add itself is skipped as a non-task path.
+	archivedAdded := map[lib.TaskIdentifier]lib.Task{}
 	if e.hasDeletedLiveTask(changes) {
 		var err error
-		archivedAdded, err = e.archivedAddedIdentifiers(ctx, changes, newHead)
+		archivedAdded, err = e.archivedAddedTasks(ctx, changes, newHead)
 		if err != nil {
 			return err
 		}
@@ -130,20 +132,23 @@ func (e *emitter) hasDeletedLiveTask(changes []Change) bool {
 	return false
 }
 
-// archivedAddedIdentifiers returns the task identifiers of the pages added
-// under <tasksDir>/archive/ in this diff, read from newHead. A move into the
-// archive keeps the page's identifier, so a deleted live path whose identifier
-// appears here is a move, not a deletion. An unparseable archive page yields no
-// identifier and leaves the matching live-path tombstone in place; those are
-// counted and reported in one line after the loop, never per page.
-func (e *emitter) archivedAddedIdentifiers(
+// archivedAddedTasks returns the tasks added under <tasksDir>/archive/ in this
+// diff, keyed by identifier and read from newHead. A move into the archive keeps
+// the page's identifier, so a deleted live path whose identifier appears here is
+// a move, not a deletion. An unparseable archive page yields no task and leaves
+// the matching live-path tombstone in place; those are counted and reported in
+// one line after the loop, never per page.
+func (e *emitter) archivedAddedTasks(
 	ctx context.Context,
 	changes []Change,
 	newHead string,
-) (map[lib.TaskIdentifier]struct{}, error) {
-	ids := make(map[lib.TaskIdentifier]struct{})
+) (map[lib.TaskIdentifier]lib.Task, error) {
+	tasks := make(map[lib.TaskIdentifier]lib.Task)
 	skipped := 0
 	for _, change := range changes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if change.Status != ChangeAdded || !e.isArchivePath(change.Path) {
 			continue
 		}
@@ -156,7 +161,7 @@ func (e *emitter) archivedAddedIdentifiers(
 			skipped++
 			continue
 		}
-		ids[task.TaskIdentifier] = struct{}{}
+		tasks[task.TaskIdentifier] = task
 	}
 	if skipped > 0 {
 		glog.Warningf(
@@ -165,7 +170,21 @@ func (e *emitter) archivedAddedIdentifiers(
 			newHead,
 		)
 	}
-	return ids, nil
+	return tasks, nil
+}
+
+// taskIsTerminal reports whether a task's own frontmatter carries a terminal
+// status (completed or aborted). A move into the archive is silent only when
+// the task's last published state was already terminal: a page moved and
+// finished in the same commit needs one final event or the compacted view keeps
+// its last non-terminal state as a ghost entry.
+func taskIsTerminal(task lib.Task) bool {
+	value, ok := task.Frontmatter["status"]
+	if !ok || value == nil {
+		return false
+	}
+	status, ok := domain.NormalizeTaskStatus(fmt.Sprint(value))
+	return ok && IsTerminalStatus(string(status))
 }
 
 // emitTombstone publishes the tombstones a change implies: the identifier of a
@@ -178,7 +197,7 @@ func (e *emitter) emitTombstone(
 	change Change,
 	oldHead string,
 	newHead string,
-	archivedAdded map[lib.TaskIdentifier]struct{},
+	archivedAdded map[lib.TaskIdentifier]lib.Task,
 ) error {
 	if change.Status != ChangeDeleted && change.Status != ChangeModified {
 		return nil
@@ -190,7 +209,21 @@ func (e *emitter) emitTombstone(
 	if change.Status == ChangeModified {
 		return e.tombstoneOldKey(ctx, change, oldHead, task.TaskIdentifier)
 	}
-	if _, moved := archivedAdded[task.TaskIdentifier]; moved {
+	if archived, moved := archivedAdded[task.TaskIdentifier]; moved {
+		if taskIsTerminal(task) {
+			return nil
+		}
+		if taskIsTerminal(archived) {
+			// Moved and finished in the same commit: publish the final state once,
+			// so the compacted view replaces its non-terminal entry instead of
+			// keeping a ghost entry the archived page (read-only) could never clear.
+			if err := e.publisher.PublishChanged(ctx, archived); err != nil {
+				return errors.Wrapf(
+					ctx, err, "publish final state of moved task %s failed", change.Path,
+				)
+			}
+			return nil
+		}
 		return nil
 	}
 	if err := e.publisher.PublishDeleted(ctx, task.TaskIdentifier); err != nil {

@@ -617,5 +617,64 @@ var _ = Describe("Emitter", func() {
 			Expect(publisher.changed).To(BeEmpty())
 			Expect(publisher.deleted).To(BeEmpty())
 		})
+
+		It("publishes one final upsert when an open page is moved and finished at once", func() {
+			open := "---\ntask_identifier: " + probeIdentifier +
+				"\nstatus: in_progress\n---\n# Open\n"
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath:    []byte(open),
+				newHead + ":" + archivePath: []byte(finished),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.deleted).To(BeEmpty())
+			Expect(publisher.changed).To(HaveLen(1))
+			Expect(publisher.changed[0].TaskIdentifier).
+				To(Equal(lib.TaskIdentifier(probeIdentifier)))
+			Expect(publisher.changed[0].Frontmatter["status"]).To(Equal("completed"))
+		})
+
+		It("publishes nothing when an open page is moved and stays open", func() {
+			open := "---\ntask_identifier: " + probeIdentifier +
+				"\nstatus: in_progress\n---\n# Open\n"
+			openEdited := "---\ntask_identifier: " + probeIdentifier +
+				"\nstatus: in_progress\n---\n# Open edited\n"
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath:    []byte(open),
+				newHead + ":" + archivePath: []byte(openEdited),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
+
+		It("fails and publishes nothing when an added archive page cannot be read", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath: []byte(finished),
+			}
+			differ.readAtErrByHead = map[string]error{
+				newHead: errors.New("object store read failed"),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).NotTo(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
 	})
 })

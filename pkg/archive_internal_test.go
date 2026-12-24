@@ -6,17 +6,15 @@ package vaultapi
 
 import (
 	"context"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 
-	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/ops"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"golang.org/x/sys/unix"
 )
 
 func storageForArchiveTest() storage.PageStorage {
@@ -106,7 +104,7 @@ var _ = Describe("Archive scan", func() {
 		Expect(os.RemoveAll(vaultPath)).To(Succeed())
 	})
 
-	It("treats a missing archive folder as an empty ready archive", func() {
+	It("treats a missing archive folder as an empty scan", func() {
 		entries, unreadable, err := index.scanArchive(ctx, vaultPath, "")
 		Expect(err).To(BeNil())
 		Expect(entries).To(BeEmpty())
@@ -224,6 +222,22 @@ var _ = Describe("Archive scan", func() {
 		Expect(found).To(BeTrue())
 		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Unclosed.md"))
 		_, found = index.GetArchivedTask("task-body")
+		Expect(found).To(BeFalse())
+	})
+
+	It("stops the unclosed region at a colon-bearing body line whose key has prose shape", func() {
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Unclosed.md"),
+			[]byte("---\ntask_identifier: task-c\nThis line: body text with a colon\ntask_identifier: ghost\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
+		entry, found := index.GetArchivedTask("task-c")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Unclosed.md"))
+		_, found = index.GetArchivedTask("ghost")
 		Expect(found).To(BeFalse())
 	})
 })
@@ -360,6 +374,7 @@ var _ = Describe("Archive snapshot restore", func() {
 				Body: IndexSnapshotBody{Archive: []ArchiveEntry{{
 					Path:       "25 Tasks/archive/2026/12/01/Gamma.md",
 					Title:      "Gamma",
+					Slug:       "gamma",
 					SourceHead: head,
 				}}},
 			})
@@ -370,57 +385,67 @@ var _ = Describe("Archive snapshot restore", func() {
 			Body: IndexSnapshotBody{Archive: []ArchiveEntry{{
 				Path:       "25 Tasks/archive/2026/12/01/Gamma.md",
 				Title:      "Gamma",
+				Slug:       "gamma",
 				SourceHead: "0123456789abcdef0123456789abcdef01234567",
 			}}},
 		})).NotTo(HaveOccurred())
 	})
-})
 
-var _ = Describe("Fresh read with an unreadable archived row", func() {
-	It("returns an error from RebuildFreshQuery instead of partial rows", func() {
-		ctx := context.Background()
-		vaultPath, err := os.MkdirTemp("", "vault-api-fresh-archive")
-		Expect(err).To(BeNil())
-		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
-		tasksDir := filepath.Join(vaultPath, "25 Tasks")
-		Expect(os.MkdirAll(filepath.Join(tasksDir, "archive", "2026", "12", "01"), 0o700)).To(Succeed())
-		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
-		Expect(os.WriteFile(
-			filepath.Join(tasksDir, "archive", "2026", "12", "01", "Delta.md"),
-			[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
-			0o600,
-		)).To(Succeed())
-
+	It("rejects a non-canonical archive path or a slug that is not the page slug", func() {
 		index := NewIndex(Config{
-			VaultPath: vaultPath,
+			VaultPath: "/tmp/vault",
 			VaultName: "test",
 			TasksDir:  "25 Tasks",
 			GoalsDir:  "24 Goals",
 		}, NewNoopMetrics())
-		store := &archiveFailingStore{PageStorage: storageForArchiveTest()}
-		_, _, _, err = index.RebuildFreshQuery(ctx, store, TaskFilter{})
+		err := index.validateRestoredPages(context.Background(), &IndexSnapshot{
+			Body: IndexSnapshotBody{Archive: []ArchiveEntry{{
+				Path:  "/25 Tasks/archive/2026/12/01/Gamma.md",
+				Title: "Gamma",
+				Slug:  "gamma",
+			}}},
+		})
 		Expect(err).NotTo(BeNil())
-		Expect(err.Error()).To(ContainSubstring("archived non-terminal row"))
+		Expect(IsSnapshotRejected(err)).To(BeTrue())
+		err = index.validateRestoredPages(context.Background(), &IndexSnapshot{
+			Body: IndexSnapshotBody{Archive: []ArchiveEntry{{
+				Path:  "25 Tasks/archive/2026/12/01/Gamma.md",
+				Title: "Gamma",
+				Slug:  "wrong-slug",
+			}}},
+		})
+		Expect(err).NotTo(BeNil())
+		Expect(IsSnapshotRejected(err)).To(BeTrue())
 	})
 })
 
-// archiveFailingStore fails every archived-page read, modelling a page that
-// vanished between the scan and the row build.
-type archiveFailingStore struct {
-	storage.PageStorage
-}
-
-func (s *archiveFailingStore) ReadPage(
-	ctx context.Context,
-	vaultPath string,
-	pagesDir string,
-	name string,
-) (*domain.Page, error) {
-	if strings.Contains(pagesDir, "/archive/") {
-		return nil, errors.New("archive read failed")
-	}
-	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
-}
+var _ = Describe("Fresh read with an unreadable archived row", func() {
+	It("reports a query with an unreadable archived non-terminal row as not ok", func() {
+		ctx := context.Background()
+		index := NewIndex(Config{
+			VaultPath: "/tmp/vault-missing-archive-page",
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		index.installSnapshot(&IndexSnapshot{
+			Body: IndexSnapshotBody{
+				ArchiveState: ArchiveReady,
+				Archive: []ArchiveEntry{{
+					TaskIdentifier: "task-delta",
+					Title:          "Delta",
+					Slug:           "delta",
+					Path:           "25 Tasks/archive/2026/12/01/Delta.md",
+					Status:         "in_progress",
+				}},
+			},
+		}, "")
+		_, _, _, ok := index.queryTasksChecked(ctx, TaskFilter{})
+		Expect(ok).To(BeFalse())
+		_, _, _, _, ok = index.TaskPartRows(ctx, TaskFilter{}, 0)
+		Expect(ok).To(BeFalse())
+	})
+})
 
 var _ = Describe("Build root head", func() {
 	It("records the commit it exported on the build root", func() {
@@ -452,8 +477,8 @@ var _ = Describe("Build root head", func() {
 		root, failure := index.buildRootFor(ctx, head)
 		Expect(failure).To(BeNil())
 		Expect(root.cleanup).NotTo(BeNil())
+		DeferCleanup(root.cleanup)
 		Expect(root.head).To(Equal(head))
-		root.cleanup()
 	})
 })
 
@@ -493,6 +518,9 @@ var _ = Describe("Archive tasks dir normalisation", func() {
 		Expect(name).To(Equal("Gamma"))
 	})
 
+})
+
+var _ = Describe("Archive task type filter", func() {
 	It("matches no archived row for an empty task type filter", func() {
 		empty := TaskItem{TaskType: ""}
 		Expect(taskMatchesFilter(empty, TaskFilter{TaskTypes: []string{""}})).To(BeFalse())
@@ -500,27 +528,162 @@ var _ = Describe("Archive tasks dir normalisation", func() {
 		llm := TaskItem{TaskType: "llm"}
 		Expect(taskMatchesFilter(llm, TaskFilter{TaskTypes: []string{"llm"}})).To(BeTrue())
 	})
+})
 
-	It("skips a symlinked archived page in the scan", func() {
-		ctx := context.Background()
-		vaultPath, err := os.MkdirTemp("", "vault-api-archive-symlink")
+var _ = Describe("Archive page file rule", func() {
+	var (
+		ctx       context.Context
+		vaultPath string
+		tasksDir  string
+		index     *Index
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-archive-file-rule")
 		Expect(err).To(BeNil())
 		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
-		archiveDir := filepath.Join(vaultPath, "25 Tasks", "archive", "2026", "12", "01")
+		tasksDir = filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		index = NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+	})
+
+	It("marks the archive unavailable when the archive root is a symlink", func() {
+		realArchive := filepath.Join(vaultPath, "real-archive", "2026", "12", "01")
+		Expect(os.MkdirAll(realArchive, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(realArchive, "Beta.md"),
+			[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\nBody\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.Symlink(
+			filepath.Join(vaultPath, "real-archive"),
+			filepath.Join(tasksDir, "archive"),
+		)).To(Succeed())
+		_, _, err := index.scanArchive(ctx, vaultPath, "")
+		Expect(err).NotTo(BeNil())
+		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
+		Expect(index.ArchiveState()).To(Equal(ArchiveUnavailable))
+		_, found := index.GetArchivedTask("task-beta")
+		Expect(found).To(BeFalse())
+	})
+
+	It("skips a symlinked archived page in the scan", func() {
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
 		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
 		target := filepath.Join(vaultPath, "target.md")
 		Expect(os.WriteFile(
 			target, []byte("---\nstatus: completed\n---\n\nTarget\n"), 0o600,
 		)).To(Succeed())
 		Expect(os.Symlink(target, filepath.Join(archiveDir, "Link.md"))).To(Succeed())
-		index := NewIndex(Config{
-			VaultPath: vaultPath,
-			VaultName: "test",
-			TasksDir:  "25 Tasks",
-		}, NewNoopMetrics())
 		entries, _, err := index.scanArchive(ctx, vaultPath, "")
 		Expect(err).To(BeNil())
 		Expect(entries).To(BeEmpty())
+	})
+
+	It("skips a symlink resolving outside the vault in the scan", func() {
+		outside, err := os.MkdirTemp("", "vault-api-archive-outside")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(outside) })
+		target := filepath.Join(outside, "Outside.md")
+		Expect(os.WriteFile(
+			target, []byte("---\nstatus: completed\n---\n\nOutside\n"), 0o600,
+		)).To(Succeed())
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.Symlink(target, filepath.Join(archiveDir, "Outside.md"))).To(Succeed())
+		entries, _, err := index.scanArchive(ctx, vaultPath, "")
+		Expect(err).To(BeNil())
+		Expect(entries).To(BeEmpty())
+	})
+
+	It("skips a named pipe in the scan and refuses it on the incremental read", func() {
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		fifo := filepath.Join(archiveDir, "Pipe.md")
+		Expect(unix.Mkfifo(fifo, 0o600)).To(Succeed())
+		entries, _, err := index.scanArchive(ctx, vaultPath, "")
+		Expect(err).To(BeNil())
+		Expect(entries).To(BeEmpty())
+		_, outcome := index.readArchiveEntry(ctx, "25 Tasks/archive/2026/12/01", "Pipe", fifo)
+		Expect(outcome).To(Equal(archiveReadNotRegular))
+	})
+
+	It("refuses symlinks on the incremental read path", func() {
+		outside, err := os.MkdirTemp("", "vault-api-archive-outside-read")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(outside) })
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		insideTarget := filepath.Join(vaultPath, "inside.md")
+		outsideTarget := filepath.Join(outside, "outside.md")
+		for _, target := range []string{insideTarget, outsideTarget} {
+			Expect(os.WriteFile(
+				target, []byte("---\nstatus: completed\n---\nBody\n"), 0o600,
+			)).To(Succeed())
+		}
+		for name, target := range map[string]string{
+			"Inside":  insideTarget,
+			"Outside": outsideTarget,
+		} {
+			link := filepath.Join(archiveDir, name+".md")
+			Expect(os.Symlink(target, link)).To(Succeed())
+			_, outcome := index.readArchiveEntry(
+				ctx, "25 Tasks/archive/2026/12/01", name, link,
+			)
+			Expect(outcome).To(Equal(archiveReadNotRegular), name)
+		}
+	})
+
+	It("refuses to read a symlinked archived page on demand", func() {
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		target := filepath.Join(vaultPath, "target.md")
+		Expect(os.WriteFile(
+			target, []byte("---\nstatus: completed\n---\nBody\n"), 0o600,
+		)).To(Succeed())
+		Expect(os.Symlink(target, filepath.Join(archiveDir, "Link.md"))).To(Succeed())
+		_, err := index.ArchivedPage(ctx, ArchiveEntry{
+			Title: "Link",
+			Slug:  "link",
+			Path:  "25 Tasks/archive/2026/12/01/Link.md",
+		})
+		Expect(err).NotTo(BeNil())
+	})
+
+	It("drops a held archive entry when a refresh sees a symlink at its path", func() {
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		pagePath := filepath.Join(archiveDir, "Beta.md")
+		Expect(os.WriteFile(
+			pagePath,
+			[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\nBody\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
+		Expect(index.ArchivedEntries()).To(HaveLen(1))
+		Expect(os.Remove(pagePath)).To(Succeed())
+		target := filepath.Join(vaultPath, "target.md")
+		Expect(os.WriteFile(
+			target, []byte("---\nstatus: completed\n---\nBody\n"), 0o600,
+		)).To(Succeed())
+		Expect(os.Symlink(target, pagePath)).To(Succeed())
+
+		batch := index.newRefreshBatch()
+		Expect(index.applyChangedPage(ctx, storageForArchiveTest(), changedPage{
+			dir:     "25 Tasks/archive/2026/12/01",
+			name:    "Beta",
+			archive: true,
+		}, batch)).To(BeTrue())
+		batch.commit()
+		Expect(index.ArchivedEntries()).To(BeEmpty())
 	})
 })
 

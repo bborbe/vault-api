@@ -167,9 +167,6 @@ func (i *Index) adopt(replacement *Index, generation uint64) bool {
 	i.indexedHead = replacement.indexedHead
 	i.setArchiveLocked(replacement.archiveByPath)
 	i.archiveState = replacement.archiveState
-	if replacement.archiveStore != nil {
-		i.archiveStore = replacement.archiveStore
-	}
 	i.built = true
 	i.buildFailed = false
 	i.staleBuild = ""
