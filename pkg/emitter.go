@@ -60,6 +60,18 @@ func (e *emitter) Emit(ctx context.Context, oldHead string, newHead string) erro
 	if err != nil {
 		return err
 	}
+	// A move into the archive arrives as a delete of the live path plus an add
+	// of the archive path carrying the same task identifier. The executor needs
+	// no event for that: the task is finished and terminal, so it is never
+	// spawned, an upsert for the archive path would re-add a dead view entry, and
+	// a tombstone per moved page would flood the task topic (36,341 moves in the
+	// agent vault). Collect the identifiers added under archive/ in this diff so
+	// the matching live-path tombstone is suppressed; the archive add itself is
+	// skipped as a non-task path.
+	archivedAdded, err := e.archivedAddedIdentifiers(ctx, changes, newHead)
+	if err != nil {
+		return err
+	}
 	ordered := deletionsFirst(changes)
 	// Two passes: every tombstone of the batch goes out before any upsert. A
 	// tombstone published after an upsert of the same key removes that task from
@@ -67,22 +79,26 @@ func (e *emitter) Emit(ctx context.Context, oldHead string, newHead string) erro
 	// swapping identifiers, or an added file taking over a key another file just
 	// left would all lose a live task if the passes were interleaved per file.
 	for _, change := range ordered {
-		if err := e.step(ctx, change, oldHead, newHead, e.emitTombstone); err != nil {
+		if err := e.taskStep(ctx, change, oldHead, newHead, func(
+			ctx context.Context, change Change, oldHead, newHead string,
+		) error {
+			return e.emitTombstone(ctx, change, oldHead, newHead, archivedAdded)
+		}); err != nil {
 			return err
 		}
 	}
 	for _, change := range ordered {
-		if err := e.step(ctx, change, oldHead, newHead, e.emitUpsert); err != nil {
+		if err := e.taskStep(ctx, change, oldHead, newHead, e.emitUpsert); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// step runs one pass's action for one change, skipping non-task paths and
+// taskStep runs one pass's action for one change, skipping non-task paths and
 // stopping promptly on shutdown: each action publishes, which can block on the
 // broker, and draining the whole diff after cancellation helps no one.
-func (e *emitter) step(
+func (e *emitter) taskStep(
 	ctx context.Context,
 	change Change,
 	oldHead string,
@@ -98,14 +114,46 @@ func (e *emitter) step(
 	return action(ctx, change, oldHead, newHead)
 }
 
+// archivedAddedIdentifiers returns the task identifiers of the pages added
+// under <tasksDir>/archive/ in this diff, read from newHead. A move into the
+// archive keeps the page's identifier, so a deleted live path whose identifier
+// appears here is a move, not a deletion. An unparseable archive page yields no
+// identifier and leaves the matching live-path tombstone in place.
+func (e *emitter) archivedAddedIdentifiers(
+	ctx context.Context,
+	changes []Change,
+	newHead string,
+) (map[lib.TaskIdentifier]struct{}, error) {
+	ids := make(map[lib.TaskIdentifier]struct{})
+	for _, change := range changes {
+		if change.Status != ChangeAdded || !e.isArchivePath(change.Path) {
+			continue
+		}
+		content, err := e.differ.ReadAt(ctx, newHead, change.Path)
+		if err != nil {
+			return nil, errors.Wrapf(ctx, err, "read added archive page %s failed", change.Path)
+		}
+		task, err := e.taskFromContent(ctx, change.Path, content)
+		if err != nil {
+			glog.Warningf("skip added archive page %s while matching moves: %v", change.Path, err)
+			continue
+		}
+		ids[task.TaskIdentifier] = struct{}{}
+	}
+	return ids, nil
+}
+
 // emitTombstone publishes the tombstones a change implies: the identifier of a
 // deleted file, and the previous identifier of a modified file whose identifier
-// changed. An added file implies none.
+// changed. An added file implies none. A deleted live path whose identifier is
+// added under archive/ in the same diff is a move into the archive and
+// publishes nothing.
 func (e *emitter) emitTombstone(
 	ctx context.Context,
 	change Change,
 	oldHead string,
 	newHead string,
+	archivedAdded map[lib.TaskIdentifier]struct{},
 ) error {
 	if change.Status != ChangeDeleted && change.Status != ChangeModified {
 		return nil
@@ -116,6 +164,9 @@ func (e *emitter) emitTombstone(
 	}
 	if change.Status == ChangeModified {
 		return e.tombstoneOldKey(ctx, change, oldHead, task.TaskIdentifier)
+	}
+	if _, moved := archivedAdded[task.TaskIdentifier]; moved {
+		return nil
 	}
 	if err := e.publisher.PublishDeleted(ctx, task.TaskIdentifier); err != nil {
 		return errors.Wrapf(ctx, err, "publish %s %s failed", change.Status, change.Path)
@@ -241,11 +292,22 @@ func deletionsFirst(changes []Change) []Change {
 	return ordered
 }
 
+// isTaskPath reports whether path is a live top-level task page: a .md file
+// directly under tasksDir. Pages under tasksDir/archive/ (and any other nested
+// folder) are not task paths: an archive move is a storage-layout change of a
+// finished page, not a task change the executor needs.
 func (e *emitter) isTaskPath(path string) bool {
-	if !strings.HasSuffix(path, ".md") {
+	prefix := e.cfg.TasksDir + "/"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, ".md") {
 		return false
 	}
-	return strings.HasPrefix(path, e.cfg.TasksDir+"/")
+	rest := path[len(prefix):]
+	return rest != "" && !strings.Contains(rest, "/")
+}
+
+// isArchivePath reports whether path is a page under tasksDir/archive/.
+func (e *emitter) isArchivePath(path string) bool {
+	return strings.HasPrefix(path, e.cfg.TasksDir+"/archive/") && strings.HasSuffix(path, ".md")
 }
 
 // taskFromContent mirrors the controller's own conversion, so a consumer sees the

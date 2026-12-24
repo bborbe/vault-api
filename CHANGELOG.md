@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the task change emitter publishes no event for a page moved into the archive and exactly one upsert for a page moved back.** `isTaskPath` accepts only live top-level `<tasks_dir>/*.md` pages, so paths under `<tasks_dir>/archive/` (and any other nested folder) publish nothing; a tombstone for a deleted live path is suppressed when the same diff adds an archive page carrying the same `task_identifier` (a move into the archive), while a changed identifier still tombstones the old key and an unparseable archive copy keeps the tombstone. A move back from the archive to the live folder publishes exactly one upsert for the live path, in one commit or split over two. Change set: `pkg/emitter.go`, `pkg/emitter_test.go`, `pkg/changes_test.go`, `CHANGELOG.md`.
+
 ## v0.96.1
 
 - perf: **the task-list row cache keeps up to 256 MiB of reused rows instead of 64 MiB, so the full-row and projected row sets of the whole corpus fit together and a rebuild reuses rows instead of evicting and re-encoding them.** On v0.95.2 the 64 MiB budget could not hold the row sets of the current corpus (71,864 rows across 10 vaults; full-row sets alone ≈ 79 MB), so sets were evicted and re-encoded on the next rebuild — the live profile measured `encoding/json.Marshal` under `(*listCache).appendRow` at 0.82 s = 82 samples. The row-set count bound stays ≤ 256; eviction when either bound is exceeded is unchanged. The operator raised the bound on 2026-12-24 (task card f83d6f47f849c353426e81f3c2a4b5c5). Change set: `pkg/handler/list_cache.go`, `pkg/handler/list_cache_row_cache_internal_test.go`, `CHANGELOG.md`. Task: 106e7496-187a-4753-b597-88ff17f084ec
