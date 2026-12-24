@@ -102,12 +102,14 @@ func retryAdopt(
 	attempt func() (adoptOutcome, error),
 ) (adoptOutcome, error) {
 	for n := 0; n < maxAdoptAttempts; n++ {
-		if err := ctx.Err(); err != nil {
-			return adoptRaced, errors.Wrap(ctx, err, "swap in replacement index")
-		}
 		outcome, err := attempt()
 		if err != nil || outcome != adoptRaced {
 			return outcome, err
+		}
+		// After the attempt, so a rebuild that is no longer needed ends as
+		// superseded rather than as a failure when the process is stopping.
+		if err := ctx.Err(); err != nil {
+			return adoptRaced, errors.Wrap(ctx, err, "swap in replacement index")
 		}
 	}
 	return adoptRaced, errors.Errorf(
