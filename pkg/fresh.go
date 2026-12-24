@@ -54,6 +54,9 @@ func (i *Index) RebuildFreshQuery(
 	}
 	items, warnings, age, ok := i.queryTasksChecked(ctx, filter)
 	if !ok {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, 0, 0, errors.Wrap(ctx, ctxErr, "fresh task read interrupted")
+		}
 		return nil, 0, 0, errors.Errorf(
 			ctx, "fresh task read: an archived non-terminal row could not be read",
 		)

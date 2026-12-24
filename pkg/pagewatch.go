@@ -252,7 +252,7 @@ func ScanPageStateChanged(
 	indexedHead string,
 	prev PageState,
 ) (PageState, error) {
-	pages, err := ChangedSet(ctx, cfg.VaultPath, indexedHead, pageDirs(cfg))
+	pages, err := ChangedSet(ctx, cfg.VaultPath, indexedHead, cfg.TasksDir, pageDirs(cfg))
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +271,9 @@ func ScanPageStateChangedBetween(
 	toHead string,
 	prev PageState,
 ) (PageState, error) {
-	pages, err := ChangedSetBetween(ctx, cfg.VaultPath, fromHead, toHead, pageDirs(cfg))
+	pages, err := ChangedSetBetween(
+		ctx, cfg.VaultPath, fromHead, toHead, cfg.TasksDir, pageDirs(cfg),
+	)
 	if err != nil {
 		return nil, err
 	}

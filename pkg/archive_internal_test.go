@@ -6,9 +6,12 @@ package vaultapi
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -139,27 +142,30 @@ var _ = Describe("Archive scan", func() {
 		entries, unreadable, err := index.scanArchive(ctx, vaultPath, "")
 		Expect(err).To(BeNil())
 		Expect(unreadable).To(Equal(2))
-		brokenEntry, ok := entries["Broken"]
+		byKey := archiveKeyMap(entries)
+		brokenEntry, ok := byKey["Broken"]
 		Expect(ok).To(BeTrue())
 		Expect(brokenEntry.Unreadable).To(BeTrue())
 		Expect(brokenEntry.Status).To(Equal(""))
 		Expect(brokenEntry.TaskIdentifier).To(Equal(""))
-		Expect(brokenEntry.Raw).To(Equal(broken))
+		Expect(string(brokenEntry.Raw)).To(Equal(
+			"task_identifier: 11111111-2222-3333-4444-555555555555\nbad: [unclosed\n",
+		))
 		Expect(brokenEntry.Path).To(Equal("25 Tasks/archive/2026/12/01/Broken.md"))
 
-		oddEntry, ok := entries["Odd"]
+		oddEntry, ok := byKey["Odd"]
 		Expect(ok).To(BeTrue())
 		Expect(oddEntry.Unreadable).To(BeTrue())
 		Expect(oddEntry.Raw).NotTo(BeEmpty())
 
-		betaEntry, ok := entries["task-beta"]
+		betaEntry, ok := byKey["task-beta"]
 		Expect(ok).To(BeTrue())
 		Expect(betaEntry.Unreadable).To(BeFalse())
 		Expect(betaEntry.Status).To(Equal("completed"))
 		Expect(betaEntry.TaskIdentifier).To(Equal("task-beta"))
 		Expect(betaEntry.Raw).To(BeNil())
-		Expect(entries["Beta"].Path).To(Equal(betaEntry.Path))
-		Expect(entries["beta"].Path).To(Equal(betaEntry.Path))
+		Expect(byKey["Beta"].Path).To(Equal(betaEntry.Path))
+		Expect(byKey["beta"].Path).To(Equal(betaEntry.Path))
 	})
 
 	It("resolves an unreadable entry by bytes carried only in its broken content", func() {
@@ -178,4 +184,238 @@ var _ = Describe("Archive scan", func() {
 		Expect(entry.Unreadable).To(BeTrue())
 		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Broken.md"))
 	})
+
+	It("matches an unreadable identifier exactly, never a substring or another field", func() {
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Partial.md"),
+			[]byte("---\ntask_identifier: task-12\nbad: [unclosed\n---\nBody\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "OtherField.md"),
+			[]byte("---\ntask_identifier: task-a\nnote: task-b\nbad: [unclosed\n---\nBody\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Unclosed.md"),
+			[]byte("---\ntask_identifier: task-c\nBody line without colon\nnote: task-body\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
+
+		// A partial id never matches task-12.
+		_, found := index.GetArchivedTask("task-1")
+		Expect(found).To(BeFalse())
+		entry, found := index.GetArchivedTask("task-12")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Partial.md"))
+		// An id in another field never matches.
+		_, found = index.GetArchivedTask("task-b")
+		Expect(found).To(BeFalse())
+		entry, found = index.GetArchivedTask("task-a")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/OtherField.md"))
+		// Without a closing fence only frontmatter lines are searched.
+		entry, found = index.GetArchivedTask("task-c")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Unclosed.md"))
+		_, found = index.GetArchivedTask("task-body")
+		Expect(found).To(BeFalse())
+	})
 })
+
+var _ = Describe("Archive table determinism", func() {
+	entryAt := func(date, name, identifier, status string) ArchiveEntry {
+		return ArchiveEntry{
+			TaskIdentifier: identifier,
+			Title:          name,
+			Slug:           slugify(name),
+			Path:           "25 Tasks/archive/2026/" + date + "/" + name + ".md",
+			Status:         status,
+		}
+	}
+
+	keys := []string{
+		"Dup", "dup", "Other", "other", "id-1", "shared",
+		"25 Tasks/archive/2026/12/01/Dup.md",
+		"25 Tasks/archive/2026/12/02/Dup.md",
+		"25 Tasks/archive/2026/12/01/Other.md",
+		"25 Tasks/archive/2026/12/02/Other.md",
+	}
+
+	tableOf := func(index *Index) map[string]ArchiveEntry {
+		out := make(map[string]ArchiveEntry, len(keys))
+		for _, key := range keys {
+			if entry, found := index.GetArchivedTask(key); found {
+				out[key] = entry
+			}
+		}
+		return out
+	}
+
+	It("gives the same table as a full scan for any order of upserts and removes", func() {
+		first := entryAt("12/01", "Dup", "", "completed")
+		second := entryAt("12/02", "Dup", "", "in_progress")
+		otherFirst := entryAt("12/01", "Other", "id-1", "completed")
+		otherSecond := entryAt("12/02", "Other", "id-1", "completed")
+
+		full := NewIndex(Config{VaultPath: "/tmp/vault", VaultName: "test", TasksDir: "25 Tasks"}, NewNoopMetrics())
+		full.setArchiveLocked(archiveByPathOf([]ArchiveEntry{
+			first, second, otherFirst, otherSecond,
+		}))
+		wantTable := tableOf(full)
+		wantEntries := full.ArchivedEntries()
+
+		orders := [][]func(*Index){
+			{
+				func(i *Index) { i.upsertArchiveEntry(first) },
+				func(i *Index) { i.upsertArchiveEntry(second) },
+				func(i *Index) { i.upsertArchiveEntry(otherFirst) },
+				func(i *Index) { i.upsertArchiveEntry(otherSecond) },
+			},
+			{
+				func(i *Index) { i.upsertArchiveEntry(second) },
+				func(i *Index) { i.upsertArchiveEntry(first) },
+				func(i *Index) { i.upsertArchiveEntry(otherSecond) },
+				func(i *Index) { i.upsertArchiveEntry(otherFirst) },
+			},
+			{
+				func(i *Index) { i.upsertArchiveEntry(second) },
+				func(i *Index) { i.upsertArchiveEntry(first) },
+				func(i *Index) { i.removeArchivePath(first.Path) },
+				func(i *Index) { i.upsertArchiveEntry(first) },
+				func(i *Index) { i.upsertArchiveEntry(otherFirst) },
+				func(i *Index) { i.upsertArchiveEntry(otherSecond) },
+			},
+		}
+		for n, apply := range orders {
+			index := NewIndex(Config{VaultPath: "/tmp/vault", VaultName: "test", TasksDir: "25 Tasks"}, NewNoopMetrics())
+			for _, step := range apply {
+				step(index)
+			}
+			Expect(tableOf(index)).To(Equal(wantTable), "order %d", n)
+			Expect(index.ArchivedEntries()).To(Equal(wantEntries), "order %d", n)
+			Expect(index.ArchiveUnreadableCount()).To(Equal(full.ArchiveUnreadableCount()), "order %d", n)
+			Expect(index.ArchiveNonTerminalCount()).To(Equal(full.ArchiveNonTerminalCount()), "order %d", n)
+		}
+	})
+
+	It("restores a shared title key to the surviving page when the later page is removed", func() {
+		first := entryAt("12/01", "Dup", "", "completed")
+		second := entryAt("12/02", "Dup", "", "completed")
+		index := NewIndex(Config{VaultPath: "/tmp/vault", VaultName: "test", TasksDir: "25 Tasks"}, NewNoopMetrics())
+		index.upsertArchiveEntry(first)
+		index.upsertArchiveEntry(second)
+		entry, found := index.GetArchivedTask("Dup")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal(second.Path))
+
+		index.removeArchivePath(second.Path)
+		entry, found = index.GetArchivedTask("Dup")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal(first.Path))
+		Expect(index.ArchivedEntries()).To(HaveLen(1))
+	})
+})
+
+var _ = Describe("Archive snapshot restore", func() {
+	It("restores an archive RefreshSeen entry with the archive flag and a live one without", func() {
+		index := NewIndex(Config{
+			VaultPath: "/tmp/vault",
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		index.installSnapshot(&IndexSnapshot{
+			Body: IndexSnapshotBody{
+				ArchiveState: ArchiveReady,
+				RefreshSeen: []IndexSnapshotPage{
+					{Dir: "25 Tasks/archive/2026/12/01", Name: "Gamma"},
+					{Dir: "25 Tasks", Name: "Alpha"},
+				},
+			},
+		})
+		_, archived := index.refreshSeen[changedPage{
+			dir: "25 Tasks/archive/2026/12/01", name: "Gamma", archive: true,
+		}]
+		Expect(archived).To(BeTrue())
+		_, live := index.refreshSeen[changedPage{dir: "25 Tasks", name: "Alpha"}]
+		Expect(live).To(BeTrue())
+		Expect(index.ArchiveState()).To(Equal(ArchiveReady))
+	})
+
+	It("rejects a restored archive entry whose SourceHead is not a commit id", func() {
+		index := NewIndex(Config{
+			VaultPath: "/tmp/vault",
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		for _, head := range []string{"not-a-sha", "--output=/tmp/x", "abc"} {
+			err := index.validateRestoredPages(context.Background(), &IndexSnapshot{
+				Body: IndexSnapshotBody{Archive: []ArchiveEntry{{
+					Path:       "25 Tasks/archive/2026/12/01/Gamma.md",
+					Title:      "Gamma",
+					SourceHead: head,
+				}}},
+			})
+			Expect(err).NotTo(BeNil(), "head %q", head)
+			Expect(IsSnapshotRejected(err)).To(BeTrue(), "head %q", head)
+		}
+		Expect(index.validateRestoredPages(context.Background(), &IndexSnapshot{
+			Body: IndexSnapshotBody{Archive: []ArchiveEntry{{
+				Path:       "25 Tasks/archive/2026/12/01/Gamma.md",
+				Title:      "Gamma",
+				SourceHead: "0123456789abcdef0123456789abcdef01234567",
+			}}},
+		})).NotTo(HaveOccurred())
+	})
+})
+
+var _ = Describe("Fresh read with an unreadable archived row", func() {
+	It("returns an error from RebuildFreshQuery instead of partial rows", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-fresh-archive")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		tasksDir := filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(filepath.Join(tasksDir, "archive", "2026", "12", "01"), 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(tasksDir, "archive", "2026", "12", "01", "Delta.md"),
+			[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
+			0o600,
+		)).To(Succeed())
+
+		index := NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		store := &archiveFailingStore{PageStorage: storageForArchiveTest()}
+		_, _, _, err = index.RebuildFreshQuery(ctx, store, TaskFilter{})
+		Expect(err).NotTo(BeNil())
+		Expect(err.Error()).To(ContainSubstring("archived non-terminal row"))
+	})
+})
+
+// archiveFailingStore fails every archived-page read, modelling a page that
+// vanished between the scan and the row build.
+type archiveFailingStore struct {
+	storage.PageStorage
+}
+
+func (s *archiveFailingStore) ReadPage(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+	name string,
+) (*domain.Page, error) {
+	if strings.Contains(pagesDir, "/archive/") {
+		return nil, errors.New("archive read failed")
+	}
+	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
+}

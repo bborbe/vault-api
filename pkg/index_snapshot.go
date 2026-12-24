@@ -149,7 +149,7 @@ func (i *Index) ExportSnapshot(
 			GoalWarnings:  i.goalWarnings,
 			TopicWarnings: i.topicWarnings,
 			RefreshSeen:   seen,
-			Archive:       exportArchiveEntries(i.archiveByID),
+			Archive:       exportArchiveEntries(i.archiveEntries),
 			ArchiveState:  i.archiveState,
 		},
 	}
@@ -158,8 +158,7 @@ func (i *Index) ExportSnapshot(
 
 // exportArchiveEntries copies the distinct archive entries sorted by Path, with
 // their raw bytes detached from the index so a saved snapshot cannot alias them.
-func exportArchiveEntries(byID map[string]ArchiveEntry) []ArchiveEntry {
-	entries := uniqueArchiveEntries(byID)
+func exportArchiveEntries(entries []ArchiveEntry) []ArchiveEntry {
 	out := make([]ArchiveEntry, len(entries))
 	for idx, entry := range entries {
 		if entry.Raw != nil {
@@ -347,6 +346,7 @@ func (i *Index) WarmStart(
 		ctx,
 		i.cfg.VaultPath,
 		base,
+		i.cfg.TasksDir,
 		[]string{i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir},
 	)
 	if err != nil {
@@ -444,7 +444,7 @@ func (i *Index) installSnapshot(snap *IndexSnapshot) {
 	for _, page := range body.RefreshSeen {
 		seen[i.snapshotChangedPage(page.Dir, page.Name)] = struct{}{}
 	}
-	archiveByID, archiveUnreadable, archiveNonTerminal := restoreArchive(body.Archive)
+	archiveByPath := restoreArchive(body.Archive)
 
 	i.mu.Lock()
 	i.generation++
@@ -464,10 +464,8 @@ func (i *Index) installSnapshot(snap *IndexSnapshot) {
 	i.topicByID = topicByID
 	i.invalidTopics = nonNilStringMap(body.InvalidTopics)
 	i.topicWarnings = body.TopicWarnings
-	i.archiveByID = archiveByID
+	i.setArchiveLocked(archiveByPath)
 	i.archiveState = body.ArchiveState
-	i.archiveUnreadable = archiveUnreadable
-	i.archiveNonTerminal = archiveNonTerminal
 	i.refreshSeen = seen
 	i.refreshStat = map[changedPage]PageFileState{}
 	i.indexedHead = snap.Header.IndexedHead
@@ -479,26 +477,14 @@ func (i *Index) installSnapshot(snap *IndexSnapshot) {
 	i.mu.Unlock()
 
 	i.metrics.SetOpenTasks(counts)
-	i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
-	i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
+	i.metrics.SetArchiveUnreadablePages(len(i.archiveUnreadableList))
+	i.metrics.SetArchiveNonterminalPages(len(i.archiveNonTerminalList))
 }
 
-// restoreArchive rebuilds the archive lookup table and its two counts from the
+// restoreArchive rebuilds the path-keyed archive source table from the
 // snapshot's distinct entries.
-func restoreArchive(entries []ArchiveEntry) (map[string]ArchiveEntry, int, int) {
-	byID := make(map[string]ArchiveEntry, len(entries)*3)
-	for _, entry := range entries {
-		for _, key := range archiveKeys(entry) {
-			byID[key] = entry
-		}
-	}
-	unreadable := 0
-	for _, entry := range uniqueArchiveEntries(byID) {
-		if entry.Unreadable {
-			unreadable++
-		}
-	}
-	return byID, unreadable, countArchiveNonTerminal(byID)
+func restoreArchive(entries []ArchiveEntry) map[string]ArchiveEntry {
+	return archiveByPathOf(entries)
 }
 
 // snapshotChangedPage rebuilds a RefreshSeen map key from a snapshot entry,

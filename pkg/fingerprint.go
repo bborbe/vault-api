@@ -155,7 +155,7 @@ func scanArchivePages(
 	names hash.Hash64,
 ) (Fingerprint, error) {
 	var fp Fingerprint
-	files, err := archivePageFiles(vaultPath, tasksDir)
+	files, err := archivePageFiles(ctx, vaultPath, tasksDir)
 	if err != nil {
 		return fp, err
 	}
@@ -180,7 +180,7 @@ func scanArchivePages(
 
 // archivePageFiles lists the markdown files under the archive layout. A missing
 // or non-directory archive path contributes nothing.
-func archivePageFiles(vaultPath, tasksDir string) ([]string, error) {
+func archivePageFiles(ctx context.Context, vaultPath, tasksDir string) ([]string, error) {
 	if tasksDir == "" {
 		return nil, nil
 	}
@@ -195,7 +195,7 @@ func archivePageFiles(vaultPath, tasksDir string) ([]string, error) {
 	if !info.IsDir() {
 		return nil, nil
 	}
-	return archiveFiles(base, tasksDir, vaultPath)
+	return archiveFiles(ctx, base, tasksDir, vaultPath)
 }
 
 // readArchivePageEntry stats one archived page file and resolves its exact

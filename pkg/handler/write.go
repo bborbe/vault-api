@@ -472,7 +472,7 @@ func loadDocument(
 		return document{}, false
 	}
 	return archivedDocument(
-		ctx, w, deps, id, deps.index, deps.vaultPath, deps.vault, deps.writer,
+		ctx, w, id, deps.index, deps.vaultPath, deps.vault, deps.writer,
 	)
 }
 
@@ -525,7 +525,7 @@ func loadAttachedWriteDocument(
 		return document{}, false
 	}
 	if entry.Unreadable {
-		return loadArchivedDocument(ctx, w, deps, target, entry, cfg.VaultPath, cfg.VaultName, nil)
+		return loadArchivedDocument(ctx, w, target, entry, cfg.VaultPath, cfg.VaultName, nil)
 	}
 	writer, ok := deps.writerFor(vault)
 	if !ok {
@@ -533,7 +533,7 @@ func loadAttachedWriteDocument(
 		return document{}, false
 	}
 	return loadArchivedDocument(
-		ctx, w, deps, target, entry, cfg.VaultPath, cfg.VaultName, writer,
+		ctx, w, target, entry, cfg.VaultPath, cfg.VaultName, writer,
 	)
 }
 
@@ -585,7 +585,7 @@ func loadReadDocument(
 		return document{}, false
 	}
 	return archivedDocument(
-		ctx, w, deps, id, target, cfg.VaultPath, cfg.VaultName, nil,
+		ctx, w, id, target, cfg.VaultPath, cfg.VaultName, nil,
 	)
 }
 
@@ -639,7 +639,7 @@ func loadAttachedDocument(
 		}
 		cfg := extra.Config()
 		doc, ok = loadArchivedDocument(
-			ctx, w, deps, extra, entry, cfg.VaultPath, cfg.VaultName, nil,
+			ctx, w, extra, entry, cfg.VaultPath, cfg.VaultName, nil,
 		)
 		return doc, true, ok
 	}
@@ -660,7 +660,6 @@ func loadAttachedDocument(
 func archivedDocument(
 	ctx context.Context,
 	w http.ResponseWriter,
-	deps writeDeps,
 	id string,
 	target *vaultapi.Index,
 	vaultPath string,
@@ -672,7 +671,7 @@ func archivedDocument(
 		writeArchiveMiss(w, target.ArchiveState())
 		return document{}, false
 	}
-	return loadArchivedDocument(ctx, w, deps, target, entry, vaultPath, vault, writer)
+	return loadArchivedDocument(ctx, w, target, entry, vaultPath, vault, writer)
 }
 
 // writeArchiveMiss answers a lookup that missed the live rows and the archive
@@ -688,21 +687,27 @@ func writeArchiveMiss(w http.ResponseWriter, state vaultapi.ArchiveState) {
 	})
 }
 
-// loadArchivedDocument reads one archived page through the page storage and
-// builds the same document shape a live page returns, answering its own errors.
+// loadArchivedDocument builds the same document shape a live page returns for
+// an archived page, reading the page through the index's single source-aware
+// reader. A working-tree-sourced entry is tagged with the working-tree stat for
+// cache validation; a commit-sourced entry carries no working-tree path, so a
+// dirty checkout can never tag it.
 func loadArchivedDocument(
 	ctx context.Context,
 	w http.ResponseWriter,
-	deps writeDeps,
 	index *vaultapi.Index,
 	entry vaultapi.ArchiveEntry,
 	vaultPath string,
 	vault string,
 	writer gitrest.Client,
 ) (document, bool) {
-	absPath := workingTreeDocumentAbsPath(vaultPath, entry.Path)
-	absStat := statDocumentPage(absPath)
-	page, item, ok := resolveArchivedTaskItem(ctx, w, deps, index, entry, vaultPath)
+	absPath := ""
+	var absStat documentPageStat
+	if entry.SourceHead == "" {
+		absPath = workingTreeDocumentAbsPath(vaultPath, entry.Path)
+		absStat = statDocumentPage(absPath)
+	}
+	page, item, ok := resolveArchivedTaskItem(ctx, w, index, entry)
 	if !ok {
 		return document{}, false
 	}
@@ -735,17 +740,17 @@ func refuseArchivedWrite(w http.ResponseWriter, d document) bool {
 	return true
 }
 
-// resolveArchivedTaskItem reads one archived page from the vault-relative archive
-// date directory and projects it through the index's ArchivedTaskItem. An
-// unreadable entry answers 422 naming the archived path; a read or parse failure
-// answers 500 read_failed naming the archived path, never 404.
+// resolveArchivedTaskItem reads one archived page through the index's
+// ArchivedPage (the single reader, honouring the entry's source commit) and
+// projects it through ArchivedTaskItem. An unreadable entry answers 422 naming
+// the archived path; a read or parse failure answers 500 read_failed naming the
+// archived path with a fixed reason (the detail is logged, never echoed), never
+// 404.
 func resolveArchivedTaskItem(
 	ctx context.Context,
 	w http.ResponseWriter,
-	deps writeDeps,
 	index *vaultapi.Index,
 	entry vaultapi.ArchiveEntry,
-	vaultPath string,
 ) (*domain.Page, vaultapi.TaskItem, bool) {
 	if entry.Unreadable {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
@@ -755,39 +760,28 @@ func resolveArchivedTaskItem(
 		})
 		return nil, vaultapi.TaskItem{}, false
 	}
-	page, err := deps.store.ReadPage(ctx, vaultPath, path.Dir(entry.Path), entry.Title)
+	page, err := index.ArchivedPage(ctx, entry)
 	if err != nil {
+		glog.Warningf("archived page %s read failed: %v", entry.Path, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error":  "read_failed",
-			"reason": err.Error(),
+			"reason": "the archived page could not be read",
 			"path":   entry.Path,
 		})
 		return nil, vaultapi.TaskItem{}, false
 	}
 	item, reason, ok := index.ArchivedTaskItem(ctx, page)
 	if !ok {
+		glog.Warningf("archived page %s projection failed: %s", entry.Path, reason)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error":  "read_failed",
-			"reason": reason,
+			"reason": "the archived page could not be read",
 			"path":   entry.Path,
 		})
 		return nil, vaultapi.TaskItem{}, false
 	}
-	applyArchivedEntryFields(&item, entry)
+	vaultapi.ApplyArchiveEntryFields(&item, entry)
 	return page, item, true
-}
-
-// applyArchivedEntryFields pins an archived item's identity fields to its archive
-// entry.
-func applyArchivedEntryFields(item *vaultapi.TaskItem, entry vaultapi.ArchiveEntry) {
-	item.Path = entry.Path
-	item.Title = entry.Title
-	if entry.TaskIdentifier != "" {
-		item.ID = entry.TaskIdentifier
-	} else {
-		item.ID = entry.Slug
-	}
-	item.Status = entry.Status
 }
 
 // readDocument reads one indexed task's page from the given vault tree and parses

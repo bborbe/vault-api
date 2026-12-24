@@ -459,13 +459,13 @@ func (c *batchCommit) markInvalidTopic(name, reason string) {
 }
 
 func (c *batchCommit) upsertArchive(entry ArchiveEntry) {
-	if c.i.archiveByID == nil {
-		c.i.archiveByID = map[string]ArchiveEntry{}
+	if c.i.archiveByPath == nil {
+		c.i.archiveByPath = map[string]ArchiveEntry{}
 	}
-	removeArchiveKeysByPath(c.i.archiveByID, entry.Path)
-	for _, key := range archiveKeys(entry) {
-		c.i.archiveByID[key] = entry
-	}
+	// The batch edits the path-keyed source table only; the lookup keys and the
+	// derived slices are rebuilt once in finishLocked, so any order of upserts
+	// and removes yields the same table a full scan would.
+	c.i.archiveByPath[entry.Path] = entry
 	// archiveState is owned by the full build scan: an incremental upsert must
 	// never turn an unavailable or never-scanned archive ready with a partial
 	// table, which would answer 404 instead of the fail-closed 503.
@@ -474,9 +474,10 @@ func (c *batchCommit) upsertArchive(entry ArchiveEntry) {
 }
 
 func (c *batchCommit) removeArchive(path string) {
-	if !removeArchiveKeysByPath(c.i.archiveByID, path) {
+	if _, exists := c.i.archiveByPath[path]; !exists {
 		return
 	}
+	delete(c.i.archiveByPath, path)
 	c.archiveChanged = true
 	c.i.generation++
 }
@@ -511,20 +512,7 @@ func (c *batchCommit) finishLocked() (map[OpenTaskKey]int, bool) {
 		c.i.topicByID = byID
 	}
 	if c.archiveChanged {
-		entries := uniqueArchiveEntries(c.i.archiveByID)
-		unreadable := 0
-		nonTerminal := 0
-		for _, entry := range entries {
-			if entry.Unreadable {
-				unreadable++
-				continue
-			}
-			if !IsTerminalStatus(entry.Status) {
-				nonTerminal++
-			}
-		}
-		c.i.archiveUnreadable = unreadable
-		c.i.archiveNonTerminal = nonTerminal
+		c.i.setArchiveLocked(c.i.archiveByPath)
 	}
 	if !c.tasksCopied {
 		return nil, false

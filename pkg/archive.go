@@ -142,23 +142,24 @@ func (i *Index) scanArchive(
 	ctx context.Context,
 	root string,
 	sourceHead string,
-) (map[string]ArchiveEntry, int, error) {
+) ([]ArchiveEntry, int, error) {
 	base := filepath.Join(root, filepath.FromSlash(i.cfg.TasksDir), "archive")
 	info, err := os.Stat(base)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return map[string]ArchiveEntry{}, 0, nil
+			return nil, 0, nil
 		}
 		return nil, 0, errors.Wrapf(ctx, err, "stat archive directory %q", base)
 	}
 	if !info.IsDir() {
 		return nil, 0, errors.Errorf(ctx, "archive path %q is not a directory", base)
 	}
-	files, err := archiveFiles(base, i.cfg.TasksDir, root)
+	files, err := archiveFiles(ctx, base, i.cfg.TasksDir, root)
 	if err != nil {
 		return nil, 0, errors.Wrapf(ctx, err, "walk archive directory %q", base)
 	}
-	byID := make(map[string]ArchiveEntry, len(files)*3)
+	entries := make([]ArchiveEntry, 0, len(files))
+	unreadable := 0
 	for idx, file := range files {
 		if idx%256 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -175,28 +176,25 @@ func (i *Index) scanArchive(
 			return nil, 0, errors.Wrapf(ctx, readErr, "read archived page %q", rel)
 		}
 		entry := buildArchiveEntry(ctx, i.cfg.TasksDir, dateDir, name, content, sourceHead)
-		for _, key := range archiveKeys(entry) {
-			byID[key] = entry
-		}
-	}
-	// Count from the distinct entries so the gauge always matches the table.
-	unreadable := 0
-	for _, entry := range uniqueArchiveEntries(byID) {
 		if entry.Unreadable {
 			unreadable++
 		}
+		entries = append(entries, entry)
 	}
-	return byID, unreadable, nil
+	return entries, unreadable, nil
 }
 
 // archiveFiles collects the regular markdown files under base whose path matches
 // the archive layout, sorted so a key collision is resolved deterministically by
 // the later path.
-func archiveFiles(base, tasksDir, root string) ([]string, error) {
+func archiveFiles(ctx context.Context, base, tasksDir, root string) ([]string, error) {
 	var files []string
 	err := filepath.WalkDir(base, func(p string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if entry.IsDir() || !entry.Type().IsRegular() {
 			return nil
@@ -261,7 +259,7 @@ func buildArchiveEntry(
 	frontmatter, err := storage.ParseFrontmatterMap(ctx, content)
 	if err != nil {
 		entry.Unreadable = true
-		entry.Raw = content
+		entry.Raw = archiveFrontmatterRegion(content)
 		return entry
 	}
 	rawStatus := ""
@@ -271,7 +269,7 @@ func buildArchiveEntry(
 	normalized, ok := domain.NormalizeTaskStatus(rawStatus)
 	if !ok {
 		entry.Unreadable = true
-		entry.Raw = content
+		entry.Raw = archiveFrontmatterRegion(content)
 		return entry
 	}
 	entry.Status = string(normalized)
@@ -286,9 +284,10 @@ func buildArchiveEntry(
 // path is always a key, so two archived pages sharing a title and carrying no
 // identifier both stay in the table: one resolves by title, the other by path.
 func archiveKeys(entry ArchiveEntry) []string {
-	keys := make([]string, 0, 4)
-	seen := make(map[string]struct{}, 4)
-	for _, key := range []string{entry.TaskIdentifier, entry.Title, entry.Slug, entry.Path} {
+	shared := archiveSharedKeys(entry)
+	keys := make([]string, 0, len(shared)+1)
+	seen := make(map[string]struct{}, len(shared)+1)
+	for _, key := range append(shared, entry.Path) {
 		if key == "" {
 			continue
 		}
@@ -301,19 +300,17 @@ func archiveKeys(entry ArchiveEntry) []string {
 	return keys
 }
 
-// removeArchiveKeysByPath removes every lookup key that points at path from the
-// archive table and reports whether anything was removed. An archived page
-// registers several keys (identifier, title, slug), so removing or replacing one
-// page must drop all of them, not only the key a lookup happened to use.
-func removeArchiveKeysByPath(byID map[string]ArchiveEntry, path string) bool {
-	removed := false
-	for key, entry := range byID {
-		if entry.Path == path {
-			delete(byID, key)
-			removed = true
+// archiveSharedKeys returns the identifier, title and slug keys a page competes
+// for with other pages. Unlike the path key these can be shared by two pages;
+// the later path wins the key and a removal restores it to a surviving page.
+func archiveSharedKeys(entry ArchiveEntry) []string {
+	keys := make([]string, 0, 3)
+	for _, key := range []string{entry.TaskIdentifier, entry.Title, entry.Slug} {
+		if key != "" {
+			keys = append(keys, key)
 		}
 	}
-	return removed
+	return keys
 }
 
 // upsertArchiveEntry replaces one archived page's lookup entries and publishes
@@ -335,19 +332,15 @@ func (i *Index) removeArchivePath(path string) {
 	batch.commit()
 }
 
-// uniqueArchiveEntries returns every distinct archived page held in byID, sorted
-// by Path. The lookup table holds one value per key, so a page is deduplicated
-// by its path.
-func uniqueArchiveEntries(byID map[string]ArchiveEntry) []ArchiveEntry {
-	byPath := make(map[string]ArchiveEntry, len(byID))
-	for _, entry := range byID {
+// archiveSortedEntries returns the distinct archived pages held in byPath,
+// sorted by Path. byPath holds one entry per page path, the single source of
+// truth from which every lookup key, slice and count is derived.
+func archiveSortedEntries(byPath map[string]ArchiveEntry) []ArchiveEntry {
+	entries := make([]ArchiveEntry, 0, len(byPath))
+	for _, entry := range byPath {
 		if entry.Path == "" {
 			continue
 		}
-		byPath[entry.Path] = entry
-	}
-	entries := make([]ArchiveEntry, 0, len(byPath))
-	for _, entry := range byPath {
 		entries = append(entries, entry)
 	}
 	sort.Slice(entries, func(a, b int) bool {
@@ -356,15 +349,72 @@ func uniqueArchiveEntries(byID map[string]ArchiveEntry) []ArchiveEntry {
 	return entries
 }
 
-func countArchiveNonTerminal(byID map[string]ArchiveEntry) int {
-	count := 0
-	for _, entry := range uniqueArchiveEntries(byID) {
-		if entry.Unreadable || IsTerminalStatus(entry.Status) {
+// archiveKeyMap builds the lookup table from the distinct entries sorted by
+// Path: every page registers its path key plus its identifier/title/slug keys,
+// and when two pages share a shared key the later path wins. It is the one
+// place lookup keys are built — the scan, the refresh, the watch path and the
+// snapshot restore all go through archiveDerived — so any order of upserts and
+// removes produces the same table as a full scan.
+func archiveKeyMap(entries []ArchiveEntry) map[string]ArchiveEntry {
+	byID := make(map[string]ArchiveEntry, len(entries)*4)
+	for _, entry := range entries {
+		for _, key := range archiveKeys(entry) {
+			byID[key] = entry
+		}
+	}
+	return byID
+}
+
+// archiveDerived rebuilds every derived archive structure from the path-keyed
+// source table: the sorted distinct entries, the lookup key map and the
+// unreadable and readable non-terminal subsets. It runs once per published
+// archive change; per-request readers use the slices and counts, never a
+// per-request map build or sort.
+func archiveDerived(byPath map[string]ArchiveEntry) (
+	entries []ArchiveEntry,
+	byID map[string]ArchiveEntry,
+	unreadable, nonTerminal []ArchiveEntry,
+) {
+	entries = archiveSortedEntries(byPath)
+	byID = archiveKeyMap(entries)
+	for _, entry := range entries {
+		if entry.Unreadable {
+			unreadable = append(unreadable, entry)
 			continue
 		}
-		count++
+		if !IsTerminalStatus(entry.Status) {
+			nonTerminal = append(nonTerminal, entry)
+		}
 	}
-	return count
+	return entries, byID, unreadable, nonTerminal
+}
+
+// archiveByPathOf indexes distinct entries by their path, so a later entry for
+// the same path replaces the earlier one.
+func archiveByPathOf(entries []ArchiveEntry) map[string]ArchiveEntry {
+	byPath := make(map[string]ArchiveEntry, len(entries))
+	for _, entry := range entries {
+		if entry.Path != "" {
+			byPath[entry.Path] = entry
+		}
+	}
+	return byPath
+}
+
+// setArchiveLocked replaces the archive source table and every derived
+// structure. The caller holds i.mu.
+func (i *Index) setArchiveLocked(byPath map[string]ArchiveEntry) {
+	if byPath == nil {
+		byPath = map[string]ArchiveEntry{}
+	}
+	entries, byID, unreadable, nonTerminal := archiveDerived(byPath)
+	i.archiveByPath = byPath
+	i.archiveEntries = entries
+	i.archiveByID = byID
+	i.archiveUnreadableList = unreadable
+	i.archiveNonTerminalList = nonTerminal
+	i.archiveUnreadable = len(unreadable)
+	i.archiveNonTerminal = len(nonTerminal)
 }
 
 // ArchiveState reports whether the archive table is loaded and ready.
@@ -385,46 +435,104 @@ func (i *Index) GetArchivedTaskByKey(id string) (ArchiveEntry, bool) {
 }
 
 // GetArchivedTask resolves one archived page by identifier, title or slug. An
-// unreadable entry is also matched by the identifier bytes appearing in its
-// frontmatter region (never its body), in path order, so an identifier carried
-// only in broken frontmatter still resolves deterministically.
+// unreadable entry is also matched by a task_identifier line in its frontmatter
+// region whose exact value is id (never a substring and never the body), in
+// path order, so an identifier carried only in broken frontmatter still
+// resolves deterministically. The fallback runs only when an unreadable entry
+// exists and costs O(unreadable), not a rebuild of the table.
 func (i *Index) GetArchivedTask(id string) (ArchiveEntry, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	if entry, ok := i.archiveByID[id]; ok {
 		return entry, true
 	}
-	if id == "" {
+	if id == "" || i.archiveUnreadable == 0 {
 		return ArchiveEntry{}, false
 	}
-	needle := []byte(id)
-	for _, entry := range uniqueArchiveEntries(i.archiveByID) {
-		if !entry.Unreadable || len(entry.Raw) == 0 {
-			continue
-		}
-		if bytes.Contains(archiveFrontmatterRegion(entry.Raw), needle) {
+	for _, entry := range i.archiveUnreadableList {
+		if archiveFrontmatterHasIdentifier(entry.Raw, id) {
 			return entry, true
 		}
 	}
 	return ArchiveEntry{}, false
 }
 
-// archiveFrontmatterRegion returns the leading YAML frontmatter block of a page
-// (the bytes between the opening and closing `---` fences). A page without an
+// archiveFrontmatterHasIdentifier reports whether the frontmatter region carries
+// a top-level task_identifier line whose exact value is id. A quoted value is
+// unquoted first; every other line is ignored, so a partial id or an id that
+// appears in another field never matches. It allocates nothing.
+func archiveFrontmatterHasIdentifier(region []byte, id string) bool {
+	for len(region) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(region, '\n'); idx >= 0 {
+			line, region = region[:idx], region[idx+1:]
+		} else {
+			line, region = region, nil
+		}
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		colon := bytes.IndexByte(line, ':')
+		if colon < 0 {
+			continue
+		}
+		key := bytes.TrimRight(line[:colon], " \t")
+		if string(key) != "task_identifier" {
+			continue
+		}
+		if string(archiveUnquoteBytes(bytes.TrimSpace(line[colon+1:]))) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// archiveUnquoteBytes strips one pair of matching surrounding quotes from a
+// scalar frontmatter value.
+func archiveUnquoteBytes(value []byte) []byte {
+	if len(value) >= 2 {
+		first, last := value[0], value[len(value)-1]
+		if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+			return value[1 : len(value)-1]
+		}
+	}
+	return value
+}
+
+// archiveFrontmatterRegion returns the leading YAML frontmatter block of a page:
+// the bytes between the opening and closing `---` fences. A page without an
 // opening fence has no frontmatter region; a page with an opening fence and no
-// closing fence is treated as all frontmatter because no body boundary exists.
+// closing fence keeps lines only up to the first line that cannot be
+// frontmatter, so body text is never read as frontmatter.
 func archiveFrontmatterRegion(content []byte) []byte {
 	const fence = "---"
 	lines := bytes.SplitAfter(content, []byte("\n"))
 	if len(lines) == 0 || archiveFenceLine(lines[0]) != fence {
 		return nil
 	}
+	var region []byte
 	for i := 1; i < len(lines); i++ {
 		if archiveFenceLine(lines[i]) == fence {
-			return bytes.Join(lines[1:i], nil)
+			return region
 		}
+		if !archiveFrontmatterLine(lines[i]) {
+			return region
+		}
+		region = append(region, lines[i]...)
 	}
-	return bytes.Join(lines[1:], nil)
+	return region
+}
+
+// archiveFrontmatterLine reports whether a line can be part of a YAML
+// frontmatter block: blank, a comment, a list item, or a key/value line with a
+// colon. A line without a colon and not indented or a list item is body text.
+func archiveFrontmatterLine(line []byte) bool {
+	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r"))
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return true
+	}
+	if trimmed == "-" || strings.HasPrefix(trimmed, "- ") {
+		return true
+	}
+	return strings.Contains(trimmed, ":")
 }
 
 // archiveFenceLine returns the line without its trailing newline, or "" when it
@@ -442,7 +550,7 @@ func archiveFenceLine(line []byte) string {
 func (i *Index) ArchivedEntries() []ArchiveEntry {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return uniqueArchiveEntries(i.archiveByID)
+	return append([]ArchiveEntry(nil), i.archiveEntries...)
 }
 
 // ArchiveUnreadableCount returns the number of archived pages whose frontmatter
@@ -462,17 +570,13 @@ func (i *Index) ArchiveNonTerminalCount() int {
 }
 
 // nonTerminalArchiveEntriesLocked returns the readable, non-terminal archive
-// entries sorted by Path. The caller holds i.mu.
+// entries sorted by Path, or nil when there are none. The slice is immutable
+// after publish and the caller holds i.mu.
 func (i *Index) nonTerminalArchiveEntriesLocked() []ArchiveEntry {
-	entries := uniqueArchiveEntries(i.archiveByID)
-	matched := make([]ArchiveEntry, 0, len(entries))
-	for _, entry := range entries {
-		if entry.Unreadable || IsTerminalStatus(entry.Status) {
-			continue
-		}
-		matched = append(matched, entry)
+	if i.archiveNonTerminal == 0 {
+		return nil
 	}
-	return matched
+	return i.archiveNonTerminalList
 }
 
 // ArchivedTaskItem projects an archived task page through the same taskItem
@@ -497,7 +601,7 @@ func (i *Index) archivedTaskItemFromEntry(
 	ctx context.Context,
 	entry ArchiveEntry,
 ) (TaskItem, bool) {
-	page, err := i.readArchivedPage(ctx, entry)
+	page, err := i.ArchivedPage(ctx, entry)
 	if err != nil {
 		glog.Warningf("archive: cannot read %q: %v", entry.Path, err)
 		return TaskItem{}, false
@@ -507,16 +611,18 @@ func (i *Index) archivedTaskItemFromEntry(
 		glog.Warningf("archive: cannot project %q: %s", entry.Path, reason)
 		return TaskItem{}, false
 	}
-	applyArchiveEntryFields(&item, entry)
+	ApplyArchiveEntryFields(&item, entry)
 	return item, true
 }
 
-// readArchivedPage reads an archived page from the source its entry was scanned
+// ArchivedPage reads an archived page from the source its entry was scanned
 // from: the commit recorded on the entry when the archive table came from a git
 // export, otherwise the working tree through the injected storage. A dirty
 // working tree therefore never supplies content for an entry read from a commit,
-// and a page present at the commit still reads when it is absent on disk.
-func (i *Index) readArchivedPage(ctx context.Context, entry ArchiveEntry) (*domain.Page, error) {
+// and a page present at the commit still reads when it is absent on disk. It is
+// the single reader of archived page content: the list queries and the handler
+// both call it.
+func (i *Index) ArchivedPage(ctx context.Context, entry ArchiveEntry) (*domain.Page, error) {
 	if entry.SourceHead != "" {
 		if !commitIDPattern.MatchString(entry.SourceHead) {
 			return nil, errors.Errorf(
@@ -584,10 +690,11 @@ func (i *Index) archivePageStore() storage.PageStorage {
 	return store
 }
 
-// applyArchiveEntryFields pins an archived row's identity fields to its archive
+// ApplyArchiveEntryFields pins an archived row's identity fields to its archive
 // entry so a page whose projection differs still carries the archived path and
-// the entry's identifier and status.
-func applyArchiveEntryFields(item *TaskItem, entry ArchiveEntry) {
+// the entry's identifier and status. Both the list rows and the handler detail
+// read call it, so the two cannot drift.
+func ApplyArchiveEntryFields(item *TaskItem, entry ArchiveEntry) {
 	item.Path = entry.Path
 	item.Title = entry.Title
 	if entry.TaskIdentifier != "" {

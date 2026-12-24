@@ -57,6 +57,7 @@ func ChangedSet(
 	ctx context.Context,
 	vaultPath string,
 	indexedHead string,
+	tasksDir string,
 	dirs []string,
 ) ([]changedPage, error) {
 	if indexedHead == "" {
@@ -66,7 +67,6 @@ func ChangedSet(
 	if len(scoped) == 0 {
 		return nil, nil
 	}
-	archiveTasksDir := firstDir(dirs)
 	diffArgs := append(
 		[]string{"diff", "--name-only", "--no-renames", "-z", indexedHead, "--"},
 		scoped...,
@@ -83,7 +83,7 @@ func ChangedSet(
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "git ls-files --others")
 	}
-	return changedPages(scoped, archiveTasksDir, changed, untracked), nil
+	return changedPages(scoped, tasksDir, changed, untracked), nil
 }
 
 // ChangedSetBetween returns the pages that differ between two commits under
@@ -98,6 +98,7 @@ func ChangedSetBetween(
 	vaultPath string,
 	fromHead string,
 	toHead string,
+	tasksDir string,
 	dirs []string,
 ) ([]changedPage, error) {
 	if fromHead == "" || toHead == "" {
@@ -116,7 +117,6 @@ func ChangedSetBetween(
 	if len(scoped) == 0 {
 		return nil, nil
 	}
-	archiveTasksDir := firstDir(dirs)
 	diffArgs := append(
 		[]string{"diff", "--name-only", "--no-renames", "-z", fromHead + ".." + toHead, "--"},
 		scoped...,
@@ -125,17 +125,7 @@ func ChangedSetBetween(
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "git diff %s..%s", fromHead, toHead)
 	}
-	return changedPages(scoped, archiveTasksDir, changed), nil
-}
-
-// firstDir returns the configured tasks directory (the first entry of dirs),
-// or "" when the caller passed none, so the archive layout is matched only
-// against the configured tasks directory even when it is empty.
-func firstDir(dirs []string) string {
-	if len(dirs) == 0 {
-		return ""
-	}
-	return dirs[0]
+	return changedPages(scoped, tasksDir, changed), nil
 }
 
 // nonEmptyDirs drops the empty configured directories so a vault without, say,
@@ -415,6 +405,7 @@ func (i *Index) refreshChanged(
 		ctx,
 		i.cfg.VaultPath,
 		base,
+		i.cfg.TasksDir,
 		[]string{i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir},
 	)
 	if err != nil {

@@ -539,3 +539,87 @@ var _ = Describe("Archived task list caching and write guards", func() {
 		Expect(body["path"]).To(Equal("25 Tasks/Alpha.md"))
 	})
 })
+
+var _ = Describe("Archive not ready blocks every identifier write", func() {
+	It("answers 503 on create, reopen and readdress while the archive is not ready", func() {
+		ctx := context.Background()
+		metrics, vaultName := sharedArchiveMetrics()
+		fixture := newArchiveFixture(ctx, vaultName, metrics)
+		defer fixture.cleanup()
+
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n",
+		)
+		fixture.writeLive(
+			"Terminal",
+			"---\ntask_identifier: task-terminal\nstatus: completed\n---\n\nDone\n",
+		)
+		Expect(os.WriteFile(
+			filepath.Join(fixture.tasksDir, "archive"), []byte("x"), 0o600,
+		)).To(Succeed())
+		fixture.build()
+		Expect(fixture.index.ArchiveState()).To(Equal(vaultapi.ArchiveUnavailable))
+
+		create := fixture.call(
+			http.MethodPost,
+			"/api/v1/tasks",
+			`{"title":"Fresh Task","frontmatter":{"status":"next"},"body":"Body\n"}`,
+		)
+		reopen := fixture.call(
+			http.MethodPost,
+			"/api/v1/tasks",
+			`{"title":"Terminal","reopen":"terminal",`+
+				`"frontmatter":{"task_identifier":"task-terminal-2","status":"in_progress"},`+
+				`"body":"Reopened\n"}`,
+		)
+		readdress := fixture.call(
+			http.MethodPost,
+			"/api/v1/tasks/Alpha/readdress",
+			`{"task_identifier":"task-alpha-2"}`,
+		)
+		for name, recorder := range map[string]*httptest.ResponseRecorder{
+			"create":    create,
+			"reopen":    reopen,
+			"readdress": readdress,
+		} {
+			Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable), name)
+			Expect(fixture.decode(recorder)["error"]).To(
+				Equal("archive_index_unavailable"), name,
+			)
+		}
+		Expect(fixture.writer.calls).To(BeEmpty())
+
+		// PUT content and PATCH do not write a task_identifier, so the archive
+		// guard does not block them.
+		put := fixture.call(http.MethodPut, "/api/v1/tasks/Alpha/content", `{"body":"new body\n"}`)
+		Expect(put.Code).To(Equal(http.StatusOK))
+		patch := fixture.call(
+			http.MethodPatch, "/api/v1/tasks/Alpha", `{"task_identifier":"task-alpha-3"}`,
+		)
+		Expect(patch.Code).NotTo(Equal(http.StatusServiceUnavailable))
+	})
+
+	It("answers 503 when the fresh rebuild cannot build the archived rows", func() {
+		ctx := context.Background()
+		metrics, vaultName := sharedArchiveMetrics()
+		fixture := newArchiveFixture(ctx, vaultName, metrics)
+		defer fixture.cleanup()
+
+		fixture.writeArchived(
+			"2026/12/01",
+			"Delta",
+			"---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n",
+		)
+		fixture.build()
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		request := httptest.NewRequest(http.MethodGet, "/api/v1/tasks?fresh=1", nil)
+		request.Header.Set("X-Gateway-Secret", "test-secret")
+		recorder := httptest.NewRecorder()
+		fixture.router.ServeHTTP(recorder, request.WithContext(cancelled))
+		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(recorder)["error"]).To(Equal("index_not_fresh"))
+	})
+})

@@ -150,6 +150,14 @@ type Index struct {
 	// archiveStore is the page storage the index was built with, used for the
 	// on-demand reads of archived non-terminal rows. Guarded by mu.
 	archiveStore storage.PageStorage
+	// archiveByPath is the archive source table (one entry per page path);
+	// archiveByID, archiveEntries, archiveUnreadableList and
+	// archiveNonTerminalList are derived from it once per archive change (never
+	// per request). Guarded by mu.
+	archiveByPath          map[string]ArchiveEntry
+	archiveEntries         []ArchiveEntry
+	archiveUnreadableList  []ArchiveEntry
+	archiveNonTerminalList []ArchiveEntry
 	// verifiedAt is when the index was last confirmed to match the working tree:
 	// set by a successful Build, and advanced by Verify on every refresh tick that
 	// finds the HEAD unmoved. It is the index's staleness clock, so a loop that
@@ -499,6 +507,7 @@ func NewIndex(cfg Config, metrics Metrics) *Index {
 		refreshStat:   map[changedPage]PageFileState{},
 		clock:         libtime.NewCurrentDateTime(),
 		archiveState:  ArchiveNotLoaded,
+		archiveByPath: map[string]ArchiveEntry{},
 		archiveByID:   map[string]ArchiveEntry{},
 	}
 }
@@ -674,7 +683,7 @@ type buildResult struct {
 	invalidTopics map[string]string
 	topicByID     map[string]int
 
-	archiveByID        map[string]ArchiveEntry
+	archiveEntries     []ArchiveEntry
 	archiveState       ArchiveState
 	archiveUnreadable  int
 	archiveNonTerminal int
@@ -734,13 +743,19 @@ func (i *Index) readPages(
 				// misses the live rows fails closed because the state is unavailable.
 				glog.Warningf("archive scan failed for vault %q: %v", i.cfg.VaultName, err)
 				result.archiveState = ArchiveUnavailable
-				result.archiveByID = map[string]ArchiveEntry{}
+				result.archiveEntries = nil
 				return nil
 			}
-			result.archiveByID = entries
+			result.archiveEntries = entries
 			result.archiveState = ArchiveReady
 			result.archiveUnreadable = unreadable
-			result.archiveNonTerminal = countArchiveNonTerminal(entries)
+			nonTerminal := 0
+			for _, entry := range entries {
+				if !entry.Unreadable && !IsTerminalStatus(entry.Status) {
+					nonTerminal++
+				}
+			}
+			result.archiveNonTerminal = nonTerminal
 			return nil
 		},
 	)
@@ -896,13 +911,10 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.invalidTopics = nonNilStringMap(result.invalidTopics)
 	i.topicWarnings = result.topicWarnings
 	i.topicByID = result.topicByID
-	i.archiveByID = result.archiveByID
-	if i.archiveByID == nil {
-		i.archiveByID = map[string]ArchiveEntry{}
-	}
+	i.setArchiveLocked(archiveByPathOf(result.archiveEntries))
 	i.archiveState = result.archiveState
-	i.archiveUnreadable = result.archiveUnreadable
-	i.archiveNonTerminal = result.archiveNonTerminal
+	i.archiveUnreadable = len(i.archiveUnreadableList)
+	i.archiveNonTerminal = len(i.archiveNonTerminalList)
 	i.verifiedAt = time.Now()
 	i.head = snap.head
 	i.indexedHead = snap.head
@@ -2757,7 +2769,7 @@ func (i *Index) ExcludedTasks(vaults []string) []ExcludedPage {
 		excluded = append(excluded, excludedPagesOf(i.cfg.VaultName, i.invalidTasks)...)
 		excluded = append(
 			excluded,
-			archiveExcludedPages(i.cfg.VaultName, i.archiveByID)...,
+			archiveExcludedPages(i.cfg.VaultName, i.archiveUnreadableList)...,
 		)
 	}
 	i.mu.RUnlock()
@@ -2769,7 +2781,7 @@ func (i *Index) ExcludedTasks(vaults []string) []ExcludedPage {
 		excluded = append(excluded, excludedPagesOf(extra.cfg.VaultName, extra.invalidTasks)...)
 		excluded = append(
 			excluded,
-			archiveExcludedPages(extra.cfg.VaultName, extra.archiveByID)...,
+			archiveExcludedPages(extra.cfg.VaultName, extra.archiveUnreadableList)...,
 		)
 		extra.mu.RUnlock()
 	}
@@ -2837,15 +2849,15 @@ func (i *Index) queryOwnTasksChecked(
 	return items, warnings, age, true
 }
 
-// archiveExcludedPages turns one index's unreadable archived entries into
-// excluded-page rows, one per archived path.
-func archiveExcludedPages(vault string, byID map[string]ArchiveEntry) []ExcludedPage {
-	entries := uniqueArchiveEntries(byID)
-	excluded := make([]ExcludedPage, 0)
+// archiveExcludedPages turns one index's unreadable archived entries (the
+// pre-sorted list, empty when there are none) into excluded-page rows, one per
+// archived path.
+func archiveExcludedPages(vault string, entries []ArchiveEntry) []ExcludedPage {
+	if len(entries) == 0 {
+		return nil
+	}
+	excluded := make([]ExcludedPage, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.Unreadable {
-			continue
-		}
 		excluded = append(excluded, ExcludedPage{
 			Vault:  vault,
 			Name:   entry.Path,

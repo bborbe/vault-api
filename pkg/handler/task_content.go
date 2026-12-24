@@ -252,7 +252,7 @@ func loadCommittedDocument(
 		writeArchiveMiss(w, deps.index.ArchiveState())
 		return document{}, false
 	}
-	_, item, ok := resolveArchivedTaskItem(ctx, w, deps, deps.index, entry, deps.vaultPath)
+	_, item, ok := resolveArchivedTaskItem(ctx, w, deps.index, entry)
 	if !ok {
 		return document{}, false
 	}
@@ -454,30 +454,7 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 			readdressRetry(ctx, w, deps, &document, previous)
 			return
 		}
-		if occupant, found := readdressOccupant(ctx, deps, document, next); found &&
-			occupant.Path != document.item.Path {
-			// A different page already answers to the target. The Path comparison
-			// is what separates that from the task's own title or slug resolving
-			// back to itself — GetTask keys identifier, name and slug in one map,
-			// so re-addressing to one's own title lands here otherwise and would
-			// answer 409 naming the task itself.
-			writeJSON(w, http.StatusConflict, map[string]string{
-				"error":           "task_exists",
-				"id":              occupant.Title,
-				"task_identifier": occupant.ID,
-				"status":          occupant.Status,
-			})
-			return
-		}
-		if entry, archived := readdressArchivedOccupant(deps, document, next); archived {
-			// An archived page already holds the target identifier; minting it on
-			// a live page would leave two pages sharing one identifier, the live
-			// row shadowing the archived one.
-			writeJSON(w, http.StatusConflict, map[string]string{
-				"error": "task_exists",
-				"id":    next,
-				"path":  entry.Path,
-			})
+		if readdressRefused(ctx, w, deps, document, next) {
 			return
 		}
 		document.set("task_identifier", next)
@@ -514,6 +491,49 @@ func readdressOccupant(
 	}
 	item, _, _, found := deps.index.GetAttachedTaskInVault(ctx, doc.vault, next)
 	return item, found
+}
+
+// readdressRefused answers the request when the new identifier may not be
+// written: the archive has not been scanned (503, the shared identifier-write
+// guard), a different live page already answers to the target (409), or an
+// archived page holds it (409). It reports whether the caller must stop.
+func readdressRefused(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	document document,
+	next string,
+) bool {
+	if !archiveReadyForIdentifierWrite(w, deps) {
+		return true
+	}
+	if occupant, found := readdressOccupant(ctx, deps, document, next); found &&
+		occupant.Path != document.item.Path {
+		// A different page already answers to the target. The Path comparison
+		// is what separates that from the task's own title or slug resolving
+		// back to itself — GetTask keys identifier, name and slug in one map,
+		// so re-addressing to one's own title lands here otherwise and would
+		// answer 409 naming the task itself.
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":           "task_exists",
+			"id":              occupant.Title,
+			"task_identifier": occupant.ID,
+			"status":          occupant.Status,
+		})
+		return true
+	}
+	if entry, archived := readdressArchivedOccupant(deps, document, next); archived {
+		// An archived page already holds the target identifier; minting it on
+		// a live page would leave two pages sharing one identifier, the live
+		// row shadowing the archived one.
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "task_exists",
+			"id":    next,
+			"path":  entry.Path,
+		})
+		return true
+	}
+	return false
 }
 
 // readdressArchivedOccupant reports an archived page that already holds the
@@ -771,13 +791,6 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 		path := filepath.ToSlash(filepath.Join(deps.tasksDir, title+".md"))
 		if _, err := os.Stat(filepath.Join(deps.vaultPath, filepath.FromSlash(path))); err == nil {
 			answerOccupiedPath(ctx, w, deps, request, title, path)
-			return
-		}
-		// A create that found no live occupant must not land while the archive
-		// has not been scanned: an unscanned archive cannot prove the new task is
-		// not a duplicate of a finished one, so the route fails closed and writes
-		// nothing.
-		if !archiveReadyForCreate(w, deps) {
 			return
 		}
 		if entry, archived := deps.index.GetArchivedTaskByKey(title); archived {
@@ -1057,10 +1070,12 @@ func reopenTerminalTask(
 	})
 }
 
-// archiveReadyForCreate reports whether a create may proceed: an archive that
-// has not been scanned successfully fails closed with 503, so a create writes
-// nothing while a finished task could be hidden in the archive.
-func archiveReadyForCreate(w http.ResponseWriter, deps writeDeps) bool {
+// archiveReadyForIdentifierWrite reports whether a write that creates a page or
+// persists a task_identifier may proceed: while the archive has not been scanned
+// successfully the table is empty and cannot prove the identifier is free, so
+// the write fails closed with 503 and writes nothing. It is the one guard every
+// such write calls.
+func archiveReadyForIdentifierWrite(w http.ResponseWriter, deps writeDeps) bool {
 	if deps.index.ArchiveState() == vaultapi.ArchiveReady {
 		return true
 	}
@@ -1092,6 +1107,11 @@ func prepareCreateFrontmatter(
 	fields map[string]any,
 	path string,
 ) (map[string]any, bool) {
+	// Every create and reopen persists a task_identifier here, so the guard
+	// lives at this one place.
+	if !archiveReadyForIdentifierWrite(w, deps) {
+		return nil, false
+	}
 	frontmatter := fields
 	if frontmatter == nil {
 		frontmatter = map[string]any{}
