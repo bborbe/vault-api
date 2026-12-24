@@ -195,11 +195,11 @@ var _ = Describe("Lock handlers", func() {
 		return body
 	}
 
-	errorCode := func(recorder *httptest.ResponseRecorder) string {
+	errorCode := func(recorder *httptest.ResponseRecorder) handler.LockErrorCode {
 		var body struct {
 			Error struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
+				Code    handler.LockErrorCode `json:"code"`
+				Message string                `json:"message"`
 			} `json:"error"`
 		}
 		Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
@@ -685,7 +685,7 @@ var _ = Describe("Lock handlers", func() {
 			for _, tc := range []struct {
 				upstream int
 				status   int
-				code     string
+				code     handler.LockErrorCode
 			}{
 				{http.StatusNotFound, http.StatusNotFound, handler.ErrorCodeNotFound},
 				{http.StatusBadRequest, http.StatusBadRequest, handler.ErrorCodeInvalidBody},

@@ -24,7 +24,7 @@ import (
 // The build identity already invalidates every snapshot a different binary
 // wrote, so this constant is the second key, for the case the identity cannot
 // see: two builds of the same commit that disagree on the layout (a dirty tree).
-const IndexSnapshotFormat = 1
+const IndexSnapshotFormat = 2
 
 // MaxCatchUpRatio bounds a warm start: when the changed set since the snapshot's
 // commit names more than this share of the vault's pages, a full build is

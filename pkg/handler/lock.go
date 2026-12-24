@@ -22,16 +22,20 @@ import (
 	"github.com/bborbe/vault-api/pkg/gitrest"
 )
 
+// LockErrorCode is the machine code of a vault-api lock error body. Relayed
+// git-rest codes keep their own vocabulary verbatim and are not this type.
+type LockErrorCode string
+
 // Error codes vault-api produces on a lock route. Relayed git-rest codes keep
 // their own vocabulary verbatim.
 const (
 	// ErrorCodeInvalidBody is the 400 code for an unusable request.
-	ErrorCodeInvalidBody = "INVALID_BODY"
+	ErrorCodeInvalidBody LockErrorCode = "INVALID_BODY"
 	// ErrorCodeNotFound is the 404 code for an unknown task or a missing file.
-	ErrorCodeNotFound = "NOT_FOUND"
+	ErrorCodeNotFound LockErrorCode = "NOT_FOUND"
 	// ErrorCodeLockUpstreamFailed is the 503 code for any upstream failure or
 	// unexpected git-rest answer.
-	ErrorCodeLockUpstreamFailed = "LOCK_UPSTREAM_FAILED"
+	ErrorCodeLockUpstreamFailed LockErrorCode = "LOCK_UPSTREAM_FAILED"
 )
 
 // LockDeps carries the task-file lock surface's dependencies: the git-rest lock
@@ -157,10 +161,10 @@ func resolveLockTask(
 }
 
 // writeLockError writes vault-api's structured error body for a lock route.
-func writeLockError(w http.ResponseWriter, status int, code string, message string) {
+func writeLockError(w http.ResponseWriter, status int, code LockErrorCode, message string) {
 	writeJSON(w, status, map[string]any{
 		"error": map[string]string{
-			"code":    code,
+			"code":    string(code),
 			"message": message,
 		},
 	})

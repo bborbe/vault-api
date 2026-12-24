@@ -6,56 +6,70 @@ package main
 
 import (
 	"context"
-	"os"
-	"strings"
-	"testing"
+	"net/http"
+	"net/http/httptest"
 	"time"
 
 	libtime "github.com/bborbe/time"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"github.com/bborbe/vault-api/pkg/gitrest"
 )
 
-func TestValidateLockConfig(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		name    string
-		timeout time.Duration
-		wantErr bool
-	}{
-		{name: "zero", timeout: 0, wantErr: true},
-		{name: "negative", timeout: -time.Second, wantErr: true},
-		{name: "sixty seconds", timeout: 60 * time.Second, wantErr: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			app := &application{LockTimeout: libtime.Duration(tc.timeout)}
-			err := app.validateLockConfig(ctx)
-			if tc.wantErr && err == nil {
-				t.Fatalf("expected an error for timeout %s", tc.timeout)
+var _ = Describe("Lock config", func() {
+	DescribeTable("validateLockConfig",
+		func(timeout time.Duration, wantErr bool) {
+			app := &application{LockTimeout: libtime.Duration(timeout)}
+			err := app.validateLockConfig(context.Background())
+			if wantErr {
+				Expect(err).NotTo(BeNil())
+				return
 			}
-			if !tc.wantErr && err != nil {
-				t.Fatalf("unexpected error for timeout %s: %v", tc.timeout, err)
-			}
-		})
-	}
-}
+			Expect(err).To(BeNil())
+		},
+		Entry("rejects a zero timeout", time.Duration(0), true),
+		Entry("rejects a negative timeout", -time.Second, true),
+		Entry("accepts sixty seconds", 60*time.Second, false),
+	)
 
-// TestLockClientNotInWriteStallTracker guards the requirement that the lock
-// client is built without the shared write-stall tracker: a take or release
-// lasting up to the lock timeout must never count as a stalled round-trip.
-func TestLockClientNotInWriteStallTracker(t *testing.T) {
-	raw, err := os.ReadFile("main.go")
-	if err != nil {
-		t.Fatalf("read main.go: %v", err)
-	}
-	const marker = "func (a *application) lockClient"
-	start := strings.Index(string(raw), marker)
-	if start < 0 {
-		t.Fatalf("main.go has no %q", marker)
-	}
-	body := string(raw)[start:]
-	if end := strings.Index(body[len(marker):], "\nfunc "); end >= 0 {
-		body = body[:len(marker)+end]
-	}
-	if strings.Contains(body, "gitRestOptions") {
-		t.Fatalf("lockClient must not attach gitRestOptions (write-stall tracker)")
-	}
-}
+	// The lock client must be built without the shared write-stall tracker: a
+	// take or release lasting up to the lock timeout is expected, not a stall.
+	// Three takes slower than a tiny tracker threshold would flip an attached
+	// tracker; app.lockClient() must leave it quiet even though writeHealth is
+	// set on the application.
+	It("builds the lock client without the write-stall tracker", func() {
+		server := httptest.NewServer(http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(30 * time.Millisecond)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(
+					`{"lock_id":"lock-1","lock_valid_until":"2026-12-23T12:00:00Z",` +
+						`"status":"in_progress","phase":"execution","head_sha":"abc123"}`,
+				))
+			},
+		))
+		defer server.Close()
+
+		health := gitrest.NewHealthWithBounds(time.Millisecond, time.Minute)
+		app := &application{
+			GitRestURL:  server.URL,
+			LockTimeout: libtime.Duration(60 * time.Second),
+			writeHealth: health,
+		}
+		client := app.lockClient()
+		for i := 0; i < 3; i++ {
+			result, err := client.TakeLock(context.Background(), "25 Tasks/Alpha.md", gitrest.LockRequest{
+				LockCluster:    "nukeprod",
+				LockJob:        "job-1",
+				LockID:         "lock-1",
+				LockValidUntil: "2026-12-23T12:00:00Z",
+				LockKeys:       []string{"task/task-1"},
+			})
+			Expect(err).To(BeNil())
+			Expect(result.LockID).To(Equal("lock-1"))
+		}
+		stalled, reason := health.Stalled()
+		Expect(stalled).To(BeFalse(), "lockClient must not feed the write-stall tracker: %s", reason)
+	})
+})
