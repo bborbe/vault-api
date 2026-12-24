@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- perf: **the task-list part cache is bounded by the process memory limit instead of a fixed 192 MiB, so the response caches no longer take the whole `GOMEMLIMIT` and the collector idles again.** `listCacheMaxTotalBytes` stays 192 MiB when no Go memory limit is set; with a limit set (`debug.SetMemoryLimit(-1)`) the part cache takes at most `listCacheLimitShare` (10 %) of it — ≈102 MiB at `GOMEMLIMIT=1GiB` (`pkg/handler/list_cache.go`). On v0.97.0 (pid 8682, 2026-12-25 00:22–00:30) the live heap was 900–910 MB against the 1 GiB limit: the list row cache 254 MB (budget 256 MiB), the list part cache 196 MB (budget 192 MiB) and the document cache 212 MB (budget 512 MiB) sum to 960 MiB of budgets, leaving the ~250 MB index no room and pinning `next_gc_bytes` (930 MB) to the live heap — 3.5 GC/s and `gcBgMarkWorker` 27.32 s = 91 % of one core in a 30 s profile (`/tmp/va-20261225-0026-cpu.pb.gz`). The part cache is derived data rebuilt from the row cache, so it is the cache that yields; the row cache's 256 MiB (operator ruling, card `f83d6f47`) and the document cache's working-set sizing are untouched. Change set: `pkg/handler/list_cache.go`, `pkg/handler/list_cache_internal_test.go`, `CHANGELOG.md`. Task: 26E9A995-AD52-4221-9079-2B75A2F35D98
+
 ## v0.97.0
 
 - feat: **an upgrade serves the saved index at once and rebuilds it in the background, instead of leaving every vault unserved until its full build finishes.** A snapshot another build wrote is loaded and caught up from git like the build's own; `RebuildStale` then builds a separate index and swaps it in, so refreshes and `?fresh` reads do not wait behind the rebuild and a write during it is not lost. Rows from an older build are never saved under the new build's stamp

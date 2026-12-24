@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,10 +41,24 @@ const (
 	// CPU per request, measured 2026-12-20 under the pinned driven load). 128 MiB
 	// holds the largest part with headroom while remaining bounded.
 	listCacheMaxEntryBytes = 128 << 20
-	// listCacheMaxTotalBytes bounds the memory all cached entries together hold.
-	// It exceeds the per-entry cap so one large part does not evict the small
-	// polled queries.
+	// listCacheMaxTotalBytes bounds the memory all cached entries together hold
+	// when the process has no Go memory limit. It exceeds the per-entry cap so
+	// one large part does not evict the small polled queries.
+	//
+	// With a memory limit set the part cache holds at most listCacheLimitShare
+	// percent of it instead: the row cache (256 MiB) and the document cache
+	// (512 MiB) are sized to their working sets, so the three response caches
+	// together took 960 MiB of a 1 GiB GOMEMLIMIT — the live heap sat at the
+	// limit and the collector never idled (measured 2026-12-25 on v0.97.0:
+	// heap 900 MB, 3.5 GC/s, gcBgMarkWorker 91 % of one core). The part cache
+	// is derived data rebuilt from the row cache, so it is the cache that
+	// yields.
 	listCacheMaxTotalBytes = 192 << 20
+	// listCacheLimitShare is the share of the process memory limit the part
+	// cache may hold when a limit is set. 10 % of 1 GiB (≈102 MiB) holds the
+	// largest part (~42 MB) while keeping the response caches plus the ~250 MB
+	// index well under the limit so the collector has headroom again.
+	listCacheLimitShare = 10
 	// listCacheMaxRowBytes bounds the per-row JSON bytes kept for reuse across
 	// part rebuilds, counting each row's key and header as well as its body. A
 	// vault generation bump rebuilds the part; rows whose content did not change
@@ -169,7 +184,7 @@ func newListCache() *listCache {
 		entries:       make(map[string]listCacheEntry),
 		flights:       make(map[string]*listFlight),
 		maxEntryBytes: listCacheMaxEntryBytes,
-		maxTotalBytes: listCacheMaxTotalBytes,
+		maxTotalBytes: listCacheBudgetForLimit(debug.SetMemoryLimit(-1)),
 		current:       make(map[int]uint64),
 		rowSets:       make(map[string]*rowSet),
 		maxRowBytes:   listCacheMaxRowBytes,
@@ -177,6 +192,22 @@ func newListCache() *listCache {
 		rowSeed:       maphash.MakeSeed(),
 		rowSeedReady:  true,
 	}
+}
+
+// listCacheBudgetForLimit returns the part cache's total byte budget for a
+// process memory limit (debug.SetMemoryLimit(-1), which is math.MaxInt64 when
+// no limit is set). Without a limit the full default applies; with a limit the
+// part cache takes at most listCacheLimitShare percent of it, never more than
+// the default.
+func listCacheBudgetForLimit(limit int64) int {
+	if limit <= 0 || limit == math.MaxInt64 {
+		return listCacheMaxTotalBytes
+	}
+	budget := int(limit / 100 * listCacheLimitShare)
+	if budget <= 0 || budget > listCacheMaxTotalBytes {
+		return listCacheMaxTotalBytes
+	}
+	return budget
 }
 
 // get returns the cached payload only when the entry was built from version.

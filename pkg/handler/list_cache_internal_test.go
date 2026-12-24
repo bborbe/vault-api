@@ -7,6 +7,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -559,5 +560,46 @@ var _ = Describe("listCache generation retention", func() {
 		}
 		close(stop)
 		wg.Wait()
+	})
+})
+
+var _ = Describe("listCacheBudgetForLimit", func() {
+	It("uses the full default when no memory limit is set", func() {
+		Expect(listCacheBudgetForLimit(math.MaxInt64)).To(Equal(listCacheMaxTotalBytes))
+		Expect(listCacheBudgetForLimit(0)).To(Equal(listCacheMaxTotalBytes))
+	})
+
+	It("takes at most listCacheLimitShare percent of a set memory limit", func() {
+		// GOMEMLIMIT=1GiB: the row cache (256 MiB) and document cache (512 MiB)
+		// are sized to their working sets, so the part cache yields to 10 % of
+		// the limit instead of its 192 MiB default — together they took 960 MiB
+		// of the 1 GiB limit and pinned the GC goal to the live heap.
+		budget := listCacheBudgetForLimit(1 << 30)
+		Expect(budget).To(Equal(int(int64(1<<30) / 100 * listCacheLimitShare)))
+		Expect(budget).To(BeNumerically("<", listCacheMaxTotalBytes))
+		// The largest part (private-agent, ~42 MB) still fits.
+		Expect(budget).To(BeNumerically(">", 42<<20))
+	})
+
+	It("never raises the budget above the default", func() {
+		Expect(listCacheBudgetForLimit(16 << 30)).To(Equal(listCacheMaxTotalBytes))
+	})
+
+	It("sizes a new list cache from the process memory limit", func() {
+		cache := newListCache()
+		Expect(cache.maxTotalBytes).To(BeNumerically(">", 0))
+		Expect(cache.maxTotalBytes).To(BeNumerically("<=", listCacheMaxTotalBytes))
+	})
+
+	It("evicts parts once the memory-limit budget is full", func() {
+		cache := newListCache()
+		cache.maxTotalBytes = 8
+		version := vaultapi.NewListVersion(1)
+		cache.put("a\x000", version, make([]byte, 5), 1)
+		cache.put("b\x000", version, make([]byte, 5), 1)
+		_, _, ok := cache.get("a\x000", version)
+		Expect(ok).To(BeFalse())
+		_, _, ok = cache.get("b\x000", version)
+		Expect(ok).To(BeTrue())
 	})
 })
