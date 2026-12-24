@@ -191,23 +191,33 @@ var _ = Describe("documentCache", func() {
 
 	It("evicts the oldest entry when the entry budget is full", func() {
 		cache := newDocumentCache()
-		paths := make([]string, 0, documentCacheMaxEntries+1)
-		for i := range documentCacheMaxEntries + 1 {
+		cache.maxEntries = 4
+		paths := make([]string, 0, cache.maxEntries+1)
+		for i := range cache.maxEntries + 1 {
 			p := filepath.Join(dir, "page"+strconv.Itoa(i)+".md")
 			Expect(os.WriteFile(p, []byte("x"), 0o600)).To(Succeed())
 			paths = append(paths, p)
 		}
-		for i, p := range paths[:documentCacheMaxEntries] {
+		for i, p := range paths[:cache.maxEntries] {
 			put(cache, "k"+strconv.Itoa(i), p, []byte("body"))
 		}
-		put(cache, "new", paths[documentCacheMaxEntries], []byte("body"))
+		put(cache, "new", paths[cache.maxEntries], []byte("body"))
 
 		_, ok := cache.get("k0", paths[0])
 		Expect(ok).To(BeFalse())
 		_, ok = cache.get("k1", paths[1])
 		Expect(ok).To(BeTrue())
-		_, ok = cache.get("new", paths[documentCacheMaxEntries])
+		_, ok = cache.get("new", paths[cache.maxEntries])
 		Expect(ok).To(BeTrue())
+	})
+
+	It("sizes its default budgets to the anchored-task working set", func() {
+		// attention-controller's task-index build reads GET /api/v1/tasks/{id}
+		// for every anchored task: 8,837 in private-personal on 2026-12-24, ~265
+		// MB rendered. A budget below that scan evicted what the previous scan
+		// cached, so every read re-read the page and re-parsed its frontmatter.
+		Expect(documentCacheMaxEntries).To(BeNumerically(">=", 8837))
+		Expect(documentCacheMaxTotalBytes).To(BeNumerically(">=", 265<<20))
 	})
 
 	It("does not cache a body larger than the per-entry cap", func() {
