@@ -354,4 +354,28 @@ var _ = Describe("listCache row reuse", func() {
 		Expect(cold).To(Equal(expected))
 		Expect(warm).To(Equal(expected))
 	})
+
+	It("sizes the part buffer from the previous row set so the build does not grow it", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		cold, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		fullPlan := newRowEncodePlan(nil)
+		fullCapacity := partBufferCapacity(tasks, indexes, cache.previousRows("0\x00*"), fullPlan)
+		Expect(fullCapacity).To(BeNumerically(">=", len(cold)))
+
+		fields := map[string]struct{}{"id": {}, "path": {}, "title": {}}
+		projected, ok := cache.marshalTaskPartRows("0\x00id,path,title", tasks, indexes, fields)
+		Expect(ok).To(BeTrue())
+		projectedPlan := newRowEncodePlan(fields)
+		projectedCapacity := partBufferCapacity(
+			tasks, indexes, cache.previousRows("0\x00id,path,title"), projectedPlan,
+		)
+		Expect(projectedCapacity).To(BeNumerically(">=", len(projected)))
+		Expect(projectedCapacity).To(BeNumerically("<", fullCapacity))
+
+		oneCapacity := partBufferCapacity(tasks, []int{0}, cache.previousRows("0\x00*"), fullPlan)
+		Expect(oneCapacity).To(BeNumerically("<", fullCapacity))
+	})
 })
