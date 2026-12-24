@@ -851,7 +851,8 @@ var _ = Describe("Task content endpoints", func() {
 		It("serves the frontmatter wikilink targets on the create response", func() {
 			Expect(index.Build(ctx, store())).To(Succeed())
 			recorder := call(
-				http.MethodPost, "/api/v1/tasks",
+				http.MethodPost,
+				"/api/v1/tasks",
 				`{"title":"Bravo","frontmatter":{"status":"in_progress","goals":["[[Alpha Goal]]"]},"body":"hello\n"}`,
 			)
 			Expect(recorder.Code).To(Equal(http.StatusCreated))

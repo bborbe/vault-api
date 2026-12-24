@@ -5,13 +5,22 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"hash/maphash"
+	"math"
 	"net/http"
 	"net/url"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/golang/glog"
 
@@ -35,6 +44,28 @@ const (
 	// It exceeds the per-entry cap so one large part does not evict the small
 	// polled queries.
 	listCacheMaxTotalBytes = 192 << 20
+	// listCacheMaxRowBytes bounds the per-row JSON bytes kept for reuse across
+	// part rebuilds, counting each row's key and header as well as its body. A
+	// vault generation bump rebuilds the part; rows whose content did not change
+	// reuse their encoded bytes, so only the changed rows are marshalled. 256 MiB
+	// holds the full-row and projected row sets of the current corpus (71,864
+	// rows across 10 vaults; full-row sets alone ≈ 79 MB) together, so a rebuild
+	// finds the rows its query needs instead of evicting the sets and
+	// re-encoding them; the operator raised the bound from 64 MiB on 2026-12-24
+	// (task card f83d6f47f849c353426e81f3c2a4b5c5).
+	listCacheMaxRowBytes = 256 << 20
+	// listCacheMaxRowSets bounds how many distinct row sets the cache keeps —
+	// one per (vault position, projection) — so a stream of tiny sets cannot
+	// grow the map without bound even when their bytes fit the budget.
+	listCacheMaxRowSets = 256
+	// rowCacheEntryOverhead charges each cached row for its map key, its
+	// cachedRow header and the row-set key, so the byte budget reflects the
+	// memory the row cache actually holds.
+	rowCacheEntryOverhead = 64
+	// updatedAtFieldName is the one served field the content hash excludes: the
+	// git-export build stamps every row with one shared extraction time as
+	// UpdatedAt, so hashing it would re-encode every row on every rebuild.
+	updatedAtFieldName = "updated_at"
 )
 
 // listCache memoises the serialised items of one task list query, keyed on the
@@ -63,6 +94,24 @@ type listCache struct {
 	// joins the flight for its part key and generation instead.
 	flightsMu sync.Mutex
 	flights   map[string]*listFlight
+
+	// rowsMu guards rowSets, rowOrder, rowTotalBytes, rowSeed and
+	// rowSeedReady. A part rebuild reuses the encoded bytes of every row whose
+	// content did not change, so only the changed rows are marshalled. A stored
+	// rowSet is immutable: a rebuild builds a new map and replaces the entry, so
+	// a reader may hold the previous map without the lock.
+	rowsMu        sync.Mutex
+	rowSets       map[string]*rowSet
+	rowOrder      []string
+	rowTotalBytes int
+	maxRowBytes   int
+	maxRowSets    int
+	rowSeed       maphash.Seed
+	rowSeedReady  bool
+	// rowMarshals and rowReuses count the rows encoded and the rows served from
+	// the row cache, so tests can observe reuse.
+	rowMarshals atomic.Int64
+	rowReuses   atomic.Int64
 }
 
 // listFlight is one in-progress encode of a cache part, shared by every caller
@@ -93,6 +142,28 @@ type listCacheEntry struct {
 	total   int
 }
 
+// cachedRow is one task row's encoded JSON plus the content hash it was encoded
+// from. When the encoded row carries an updated_at field, updatedAtStart and
+// updatedAtEnd mark the byte span of its JSON value so a reused row carries the
+// current updated_at without re-encoding the rest of the row.
+type cachedRow struct {
+	hash           uint64
+	body           []byte
+	updatedAtStart int
+	updatedAtEnd   int
+	hasUpdatedAt   bool
+	size           int
+}
+
+// rowSet holds the cached rows of one (vault position, projection), keyed by
+// the row's path (or its id when the path is empty). It keeps the rows of
+// every query for that position and projection: a filtered build adds its
+// matching rows and leaves the others in place, so the next query reuses them.
+type rowSet struct {
+	rows map[string]cachedRow
+	size int
+}
+
 func newListCache() *listCache {
 	return &listCache{
 		entries:       make(map[string]listCacheEntry),
@@ -100,6 +171,11 @@ func newListCache() *listCache {
 		maxEntryBytes: listCacheMaxEntryBytes,
 		maxTotalBytes: listCacheMaxTotalBytes,
 		current:       make(map[int]uint64),
+		rowSets:       make(map[string]*rowSet),
+		maxRowBytes:   listCacheMaxRowBytes,
+		maxRowSets:    listCacheMaxRowSets,
+		rowSeed:       maphash.MakeSeed(),
+		rowSeedReady:  true,
 	}
 }
 
@@ -429,7 +505,12 @@ func writeCachedTaskList(
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
-				body, ok := marshalTaskPartRows(tasks, indexes, fields)
+				body, ok := cache.marshalTaskPartRows(
+					taskRowCacheKey(pos, fields),
+					tasks,
+					indexes,
+					fields,
+				)
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
@@ -458,6 +539,473 @@ func writeCachedTaskList(
 // the position is the only stable identity.
 func taskPartCacheKey(key string, pos int) string {
 	return key + "\x00" + strconv.Itoa(pos)
+}
+
+// taskRowCacheKey names the row cache for one index position and projection.
+// Rows are the same regardless of the query's filter or clock, so keying by the
+// position and the projection — not by the query — lets every filter and every
+// due=now instant reuse the same encoded rows and keeps the key space small.
+func taskRowCacheKey(pos int, fields map[string]struct{}) string {
+	if fields == nil {
+		return strconv.Itoa(pos) + "\x00*"
+	}
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strconv.Itoa(pos) + "\x00" + strings.Join(names, ",")
+}
+
+// marshalTaskPartRows serialises the rows at indexes of tasks for one part,
+// reusing the cached encoded bytes of every row whose content did not change.
+// The result is byte-for-byte the same JSON array marshalTaskPartRows returns.
+//
+// Reuse is keyed on a hash of the row's content fields, not on its mtime
+// (UpdatedAt): the git-export build stamps every row with one shared extraction
+// time, so an mtime key would re-encode every row on every rebuild, and a
+// changed row whose mtime did not move would be served stale. UpdatedAt is the
+// one served field excluded from the hash; a reused row carries the current
+// updated_at spliced into its cached bytes. An empty result caches nothing.
+//
+// The row set is shared by every query for the same position and projection,
+// so a filtered build keeps the previous rows it did not match: a build that
+// replaced the set with its own matching subset would make the next query
+// re-encode every row missing from that subset.
+func (c *listCache) marshalTaskPartRows(
+	key string,
+	tasks []vaultapi.TaskItem,
+	indexes []int,
+	fields map[string]struct{},
+) ([]byte, bool) {
+	if len(indexes) == 0 {
+		return []byte("[]"), true
+	}
+	rowPlan := newRowEncodePlan(fields)
+	previous := c.previousRows(key)
+	rows := make(map[string]cachedRow, len(indexes)+len(previous))
+	size := 0
+	values := reflect.ValueOf(tasks)
+	hasher := c.newRowHasher()
+	buf := make([]byte, 0, len(indexes)*64+2)
+	buf = append(buf, '[')
+	for n, idx := range indexes {
+		if n > 0 {
+			buf = append(buf, ',')
+		}
+		var rowKey string
+		var cached *cachedRow
+		var ok bool
+		buf, rowKey, cached, ok = c.appendRow(
+			buf, rowPlan, previous, &hasher, values.Index(idx), &tasks[idx],
+		)
+		if !ok {
+			return nil, false
+		}
+		if cached != nil {
+			rows[rowKey] = *cached
+			size += cached.size
+		}
+	}
+	buf = append(buf, ']')
+	for rowKey, old := range previous {
+		if _, ok := rows[rowKey]; ok {
+			continue
+		}
+		rows[rowKey] = old
+		size += old.size
+	}
+	if len(rows) > 0 {
+		c.storeRowSet(key, &rowSet{rows: rows, size: size})
+	}
+	return buf, true
+}
+
+// rowEncodePlan is the resolved projection one row build uses: the fields to
+// project, the fields the content hash covers and whether the served row
+// carries an updated_at field at all.
+type rowEncodePlan struct {
+	fields                 map[string]struct{}
+	selected               []projectionField
+	hashFields             []projectionField
+	projectionHasUpdatedAt bool
+}
+
+// newRowEncodePlan resolves the projection once per part build.
+func newRowEncodePlan(fields map[string]struct{}) rowEncodePlan {
+	plan := rowEncodePlan{fields: fields}
+	if fields != nil {
+		plan.selected = selectedProjectionFields[vaultapi.TaskItem](fields)
+	}
+	plan.hashFields = contentHashFields(planFor[vaultapi.TaskItem](), plan.selected, fields)
+	plan.projectionHasUpdatedAt = fields == nil || hasProjectedField(fields, updatedAtFieldName)
+	return plan
+}
+
+// appendRow appends one row's JSON bytes to buf, reusing the cached bytes when
+// the row's content hash matches the previous build. It returns the row's cache
+// key and the cache entry to store for it (nil for a row without a path or id).
+func (c *listCache) appendRow(
+	buf []byte,
+	plan rowEncodePlan,
+	previous map[string]cachedRow,
+	hasher *maphash.Hash,
+	value reflect.Value,
+	item *vaultapi.TaskItem,
+) ([]byte, string, *cachedRow, bool) {
+	rowKey := rowCacheKey(item)
+	hash := rowContentHash(hasher, value, plan.hashFields)
+	if rowKey != "" {
+		if old, ok := previous[rowKey]; ok && old.hash == hash {
+			if reused, ok := appendReusedRow(buf, old, item, plan.projectionHasUpdatedAt); ok {
+				c.rowReuses.Add(1)
+				return reused, rowKey, &old, true
+			}
+		}
+	}
+	var row any = item
+	if plan.fields != nil {
+		row = projectRowValue(value, plan.selected)
+	}
+	body, err := json.Marshal(row)
+	if err != nil {
+		glog.Warningf("task list cache marshal failed: %v", err)
+		return buf, rowKey, nil, false
+	}
+	c.rowMarshals.Add(1)
+	buf = append(buf, body...)
+	if rowKey == "" {
+		return buf, rowKey, nil, true
+	}
+	cached := newCachedRow(hash, rowKey, body)
+	return buf, rowKey, &cached, true
+}
+
+// rowCacheKey is the row's identity inside its row set: the page path, or the
+// row id when the path is empty. A row with neither is never cached.
+func rowCacheKey(item *vaultapi.TaskItem) string {
+	if item.Path != "" {
+		return item.Path
+	}
+	return item.ID
+}
+
+// newCachedRow wraps one encoded row, locating the span of its updated_at value
+// so a later reuse can splice a fresh updated_at into the cached bytes.
+func newCachedRow(hash uint64, rowKey string, body []byte) cachedRow {
+	cached := cachedRow{
+		hash: hash,
+		body: body,
+		size: len(body) + len(rowKey) + rowCacheEntryOverhead,
+	}
+	if start, end, ok := updatedAtSpan(body); ok {
+		cached.updatedAtStart, cached.updatedAtEnd, cached.hasUpdatedAt = start, end, true
+	}
+	return cached
+}
+
+// appendReusedRow appends the cached row's bytes to buf when the row can be
+// served from the cache: the projection omits updated_at, or the current row's
+// updated_at is spliced fresh into the cached bytes. A row whose updated_at
+// went nil or non-nil since it was encoded is not reused; it is encoded again.
+func appendReusedRow(
+	buf []byte,
+	old cachedRow,
+	item *vaultapi.TaskItem,
+	projectionHasUpdatedAt bool,
+) ([]byte, bool) {
+	if !projectionHasUpdatedAt {
+		return append(buf, old.body...), true
+	}
+	if !old.hasUpdatedAt {
+		if item.UpdatedAt != nil {
+			return buf, false
+		}
+		return append(buf, old.body...), true
+	}
+	if item.UpdatedAt == nil {
+		return buf, false
+	}
+	fresh, err := json.Marshal(item.UpdatedAt)
+	if err != nil {
+		return buf, false
+	}
+	buf = append(buf, old.body[:old.updatedAtStart]...)
+	buf = append(buf, fresh...)
+	return append(buf, old.body[old.updatedAtEnd:]...), true
+}
+
+// contentHashFields returns the fields whose values make up the row's content
+// hash: the fields the projection serves, in plan order, without updated_at.
+func contentHashFields(
+	plan *projectionPlan,
+	selected []projectionField,
+	fields map[string]struct{},
+) []projectionField {
+	source := selected
+	if fields == nil {
+		source = plan.fields
+	}
+	out := make([]projectionField, 0, len(source))
+	for _, field := range source {
+		if field.name == updatedAtFieldName {
+			continue
+		}
+		out = append(out, field)
+	}
+	return out
+}
+
+// hasProjectedField reports whether a projection names the given field.
+func hasProjectedField(fields map[string]struct{}, name string) bool {
+	_, ok := fields[name]
+	return ok
+}
+
+// previousRows returns the cached row set for key, or nil when there is none.
+// The returned map is immutable: a rebuild always stores a new map.
+func (c *listCache) previousRows(key string) map[string]cachedRow {
+	c.rowsMu.Lock()
+	defer c.rowsMu.Unlock()
+	if set, ok := c.rowSets[key]; ok {
+		return set.rows
+	}
+	return nil
+}
+
+// newRowHasher returns a seeded hash reused across the rows of one build.
+func (c *listCache) newRowHasher() maphash.Hash {
+	c.rowsMu.Lock()
+	ready := c.rowSeedReady
+	seed := c.rowSeed
+	c.rowsMu.Unlock()
+	if !ready {
+		seed = maphash.MakeSeed()
+		c.rowsMu.Lock()
+		if !c.rowSeedReady {
+			c.rowSeed = seed
+			c.rowSeedReady = true
+		} else {
+			seed = c.rowSeed
+		}
+		c.rowsMu.Unlock()
+	}
+	var hasher maphash.Hash
+	hasher.SetSeed(seed)
+	return hasher
+}
+
+// rowContentHash returns a hash of one row's content fields. Two rows with the
+// same hash encode to the same JSON apart from updated_at.
+func rowContentHash(hasher *maphash.Hash, value reflect.Value, fields []projectionField) uint64 {
+	hasher.Reset()
+	for _, field := range fields {
+		_, _ = hasher.WriteString(field.name)
+		hashFieldValue(hasher, value.Field(field.index))
+	}
+	return hasher.Sum64()
+}
+
+// hashFieldValue writes one field value into the hash in a form that depends
+// only on the value, so equal values hash equal and different values hash
+// differently.
+func hashFieldValue(hasher *maphash.Hash, value reflect.Value) {
+	switch value.Kind() {
+	case reflect.String:
+		hashString(hasher, value.String())
+	case reflect.Bool:
+		hashBool(hasher, value.Bool())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		hashInt64(hasher, value.Int())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32,
+		reflect.Uint64, reflect.Uintptr:
+		hashUint64(hasher, value.Uint())
+	case reflect.Float32, reflect.Float64:
+		hashUint64(hasher, math.Float64bits(value.Float()))
+	case reflect.Pointer, reflect.Interface:
+		hashPointer(hasher, value)
+	case reflect.Slice, reflect.Array:
+		hashLen(hasher, value.Len())
+		for i := 0; i < value.Len(); i++ {
+			hashFieldValue(hasher, value.Index(i))
+		}
+	case reflect.Struct:
+		hashStruct(hasher, value)
+	case reflect.Map:
+		hashMap(hasher, value)
+	default:
+		_, _ = fmt.Fprint(hasher, value.Interface())
+	}
+}
+
+// hashString writes a string with its length so two different field values
+// cannot produce the same byte stream.
+func hashString(hasher *maphash.Hash, s string) {
+	hashLen(hasher, len(s))
+	_, _ = hasher.WriteString(s)
+}
+
+// hashBool writes a bool as one byte.
+func hashBool(hasher *maphash.Hash, b bool) {
+	if b {
+		_, _ = hasher.Write([]byte{1})
+		return
+	}
+	_, _ = hasher.Write([]byte{0})
+}
+
+// hashLen writes a non-negative length.
+func hashLen(hasher *maphash.Hash, n int) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(n)) // #nosec G115 -- a length is non-negative
+	_, _ = hasher.Write(buf[:])
+}
+
+// hashInt64 writes a signed integer as its bit pattern.
+func hashInt64(hasher *maphash.Hash, v int64) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(
+		buf[:],
+		uint64(v),
+	) // #nosec G115 -- the hash keeps the bit pattern
+	_, _ = hasher.Write(buf[:])
+}
+
+// hashUint64 writes an unsigned integer.
+func hashUint64(hasher *maphash.Hash, v uint64) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], v)
+	_, _ = hasher.Write(buf[:])
+}
+
+// hashPointer writes a nil marker or the pointed-to value.
+func hashPointer(hasher *maphash.Hash, value reflect.Value) {
+	if value.IsNil() {
+		_, _ = hasher.Write([]byte{0})
+		return
+	}
+	_, _ = hasher.Write([]byte{1})
+	hashFieldValue(hasher, value.Elem())
+}
+
+// hashStruct writes a time.Time as its instant and zone offset, and any other
+// struct field by field in declaration order.
+func hashStruct(hasher *maphash.Hash, value reflect.Value) {
+	if t, ok := value.Interface().(time.Time); ok {
+		hashTime(hasher, t)
+		return
+	}
+	rt := value.Type()
+	for i := 0; i < value.NumField(); i++ {
+		if !rt.Field(i).IsExported() {
+			continue
+		}
+		_, _ = hasher.WriteString(rt.Field(i).Name)
+		hashFieldValue(hasher, value.Field(i))
+	}
+}
+
+// hashMap hashes the keys in a stable order so an unexpected map field still
+// hashes deterministically. TaskItem carries no maps.
+func hashMap(hasher *maphash.Hash, value reflect.Value) {
+	hashLen(hasher, value.Len())
+	keys := value.MapKeys()
+	sort.Slice(keys, func(i, j int) bool {
+		return fmt.Sprint(keys[i].Interface()) < fmt.Sprint(keys[j].Interface())
+	})
+	for _, key := range keys {
+		hashFieldValue(hasher, key)
+		hashFieldValue(hasher, value.MapIndex(key))
+	}
+}
+
+// hashTime writes the instant and zone offset that time.Time's JSON encoding
+// depends on, so two times that marshal to the same RFC3339Nano text hash
+// equal.
+func hashTime(hasher *maphash.Hash, t time.Time) {
+	var buf [16]byte
+	binary.LittleEndian.PutUint64(
+		buf[:8],
+		uint64(t.UnixNano()),
+	) // #nosec G115 -- the hash keeps the bit pattern
+	_, offset := t.Zone()
+	binary.LittleEndian.PutUint64(
+		buf[8:],
+		uint64(int64(offset)),
+	) // #nosec G115 -- the hash keeps the bit pattern
+	_, _ = hasher.Write(buf[:])
+}
+
+// updatedAtSpan returns the byte span of the updated_at JSON value in an
+// encoded row. The literal `"updated_at":` cannot occur inside a JSON string
+// value (its quotes are escaped there), so the first occurrence is the field.
+func updatedAtSpan(body []byte) (int, int, bool) {
+	const key = `"updated_at":`
+	at := bytes.Index(body, []byte(key))
+	if at < 0 {
+		return 0, 0, false
+	}
+	start := at + len(key)
+	if start >= len(body) || body[start] != '"' {
+		return 0, 0, false
+	}
+	for end := start + 1; end < len(body); end++ {
+		switch body[end] {
+		case '\\':
+			end++
+		case '"':
+			return start, end + 1, true
+		}
+	}
+	return 0, 0, false
+}
+
+// storeRowSet keeps one row cache under the byte and row-set budgets, evicting
+// the oldest row sets when either bound would be exceeded. A set larger than
+// the whole byte budget is not kept; its rows are simply encoded again on the
+// next build.
+func (c *listCache) storeRowSet(key string, set *rowSet) {
+	if c.maxRowBytes <= 0 || c.maxRowSets <= 0 || set.size > c.maxRowBytes {
+		return
+	}
+	c.rowsMu.Lock()
+	defer c.rowsMu.Unlock()
+	if c.rowSets == nil {
+		c.rowSets = make(map[string]*rowSet)
+	}
+	if existing, ok := c.rowSets[key]; ok {
+		c.rowTotalBytes -= existing.size
+		delete(c.rowSets, key)
+		c.dropRowOrderLocked(key)
+	}
+	for len(c.rowOrder) > 0 &&
+		(c.rowTotalBytes+set.size > c.maxRowBytes || len(c.rowOrder) >= c.maxRowSets) {
+		oldest := c.rowOrder[0]
+		c.rowOrder = c.rowOrder[1:]
+		old, ok := c.rowSets[oldest]
+		if !ok {
+			continue
+		}
+		c.rowTotalBytes -= old.size
+		delete(c.rowSets, oldest)
+	}
+	if c.rowTotalBytes+set.size > c.maxRowBytes || len(c.rowOrder) >= c.maxRowSets {
+		return
+	}
+	c.rowSets[key] = set
+	c.rowOrder = append(c.rowOrder, key)
+	c.rowTotalBytes += set.size
+}
+
+// dropRowOrderLocked removes key from the row-set insertion-order list. The
+// caller holds c.rowsMu for writing.
+func (c *listCache) dropRowOrderLocked(key string) {
+	for i, entry := range c.rowOrder {
+		if entry == key {
+			c.rowOrder = append(c.rowOrder[:i], c.rowOrder[i+1:]...)
+			return
+		}
+	}
 }
 
 // marshalTaskPart serialises one index's rows for the query. The caller stores

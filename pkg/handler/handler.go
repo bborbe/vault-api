@@ -55,6 +55,56 @@ func NewHandler(
 	links *vaultapi.LinkRegistry,
 	changes ...*stream.Hub,
 ) http.Handler {
+	return newHandler(
+		ctx, index, store, gatewaySecret, vaultPath, tasksDir, vaultName, writer, clock,
+		taskPublisher, refs, links, LockDeps{}, changes...,
+	)
+}
+
+// NewHandlerWithLocks builds the service router like NewHandler, additionally
+// registering the task-file lock routes when lock.Enabled is true and a lock
+// client is supplied. With lock.Enabled false (or a nil client) no lock route is
+// registered and every lock path answers 404.
+func NewHandlerWithLocks(
+	ctx context.Context,
+	index *vaultapi.Index,
+	store storage.PageStorage,
+	gatewaySecret string,
+	vaultPath string,
+	tasksDir string,
+	vaultName string,
+	writer gitrest.Client,
+	clock libtime.CurrentDateTime,
+	taskPublisher publisher.TaskPublisher,
+	refs gitrest.RefClient,
+	links *vaultapi.LinkRegistry,
+	lock LockDeps,
+	changes ...*stream.Hub,
+) http.Handler {
+	return newHandler(
+		ctx, index, store, gatewaySecret, vaultPath, tasksDir, vaultName, writer, clock,
+		taskPublisher, refs, links, lock, changes...,
+	)
+}
+
+// newHandler is the shared router builder behind NewHandler and
+// NewHandlerWithLocks.
+func newHandler(
+	ctx context.Context,
+	index *vaultapi.Index,
+	store storage.PageStorage,
+	gatewaySecret string,
+	vaultPath string,
+	tasksDir string,
+	vaultName string,
+	writer gitrest.Client,
+	clock libtime.CurrentDateTime,
+	taskPublisher publisher.TaskPublisher,
+	refs gitrest.RefClient,
+	links *vaultapi.LinkRegistry,
+	lock LockDeps,
+	changes ...*stream.Hub,
+) http.Handler {
 	deps := writeDeps{
 		index:            index,
 		store:            store,
@@ -75,6 +125,7 @@ func NewHandler(
 		// The ref-qualified read needs nothing but the vault path, so it is
 		// constructed here rather than threaded through every caller.
 		differ: vaultapi.NewGitDiffer(vaultPath),
+		lock:   lock,
 	}
 
 	router := mux.NewRouter()
@@ -837,7 +888,9 @@ func registerAPIRoutes(
 	changes []*stream.Hub,
 ) {
 	cache := newListCache()
-	api.Path("/tasks").Methods(http.MethodGet).HandlerFunc(handleListTasks(index, store, clock, cache))
+	api.Path("/tasks").
+		Methods(http.MethodGet).
+		HandlerFunc(handleListTasks(index, store, clock, cache))
 	api.Path("/assignees").Methods(http.MethodGet).HandlerFunc(handleListAssignees(index))
 	api.Path("/vaults").Methods(http.MethodGet).HandlerFunc(handleListVaults(index))
 	api.Path("/tasks").Methods(http.MethodPost).HandlerFunc(handleCreateTask(deps))
@@ -875,6 +928,9 @@ func registerAPIRoutes(
 	registerDailyNoteRoutes(api, deps)
 	api.Path("/folders").Methods(http.MethodGet).HandlerFunc(handleFolders(PageDeps{Links: links}))
 	registerClaimRoutes(api, ClaimDeps{Refs: refs, Clock: clock}, index)
+	if deps.lock.Enabled && deps.lock.Client != nil {
+		registerLockRoutes(api, deps)
+	}
 	registerPageRoutes(api, PageDeps{Links: links})
 	if len(changes) > 0 && changes[0] != nil {
 		api.Path("/events").Methods(http.MethodGet).HandlerFunc(handleEvents(changes[0]))

@@ -297,6 +297,26 @@ type TaskItem struct {
 	// a task wait without a record, carried verbatim (the consumer reads
 	// `pending`).
 	WideReachDecision string `json:"wide_reach_decision"`
+	// The five lock fields are projected only while the lock feature is enabled,
+	// and all carry omitempty so a row with no lock emits no lock_* key.
+	LockCluster    string   `json:"lock_cluster,omitempty"`
+	LockJob        string   `json:"lock_job,omitempty"`
+	LockID         string   `json:"lock_id,omitempty"`
+	LockValidUntil string   `json:"lock_valid_until,omitempty"`
+	LockKeys       []string `json:"lock_keys,omitempty"`
+}
+
+// LockItem is one live lock as GET /api/v1/locks reports it. LockKeys is always
+// non-nil so an unlocked-key list serialises as [] rather than null.
+type LockItem struct {
+	TaskID         string   `json:"task_id"`
+	Title          string   `json:"title"`
+	Path           string   `json:"path"`
+	LockCluster    string   `json:"lock_cluster"`
+	LockJob        string   `json:"lock_job"`
+	LockID         string   `json:"lock_id"`
+	LockValidUntil string   `json:"lock_valid_until"`
+	LockKeys       []string `json:"lock_keys"`
 }
 
 // DecisionItem is the typed projection of one `40 Decisions` record page. It is

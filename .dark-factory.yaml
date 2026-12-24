@@ -3,6 +3,9 @@ autoRelease: false
 autoGeneratePrompts: true
 validationPrompt: docs/dod.md
 workflow: direct
+# The sync with master stashes the spec file for a moment. With the default of 500 ms the spec watcher
+# can pick it up in between and break the restore ("stash pop failed"), so wait longer.
+debounceMs: 10000
 env:
   GOPATH: /home/node/go
   GOCACHE: /home/node/.cache/go-build

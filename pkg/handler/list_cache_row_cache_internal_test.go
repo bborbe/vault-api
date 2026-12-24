@@ -1,0 +1,357 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package handler
+
+import (
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	vaultapi "github.com/bborbe/vault-api/pkg"
+)
+
+var _ = Describe("listCache row reuse", func() {
+	exportTime := func() time.Time {
+		return time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+	}
+	makeRows := func(at time.Time) []vaultapi.TaskItem {
+		return []vaultapi.TaskItem{
+			{
+				ID:        "id-a",
+				Path:      "25 Tasks/A.md",
+				Title:     "A",
+				Status:    "next",
+				Phase:     "planning",
+				Goals:     []string{"goal-a"},
+				UpdatedAt: &at,
+			},
+			{
+				ID:        "id-b",
+				Path:      "25 Tasks/B.md",
+				Title:     "B",
+				Status:    "next",
+				Phase:     "planning",
+				Goals:     []string{"goal-a"},
+				UpdatedAt: &at,
+			},
+			{
+				ID:        "id-c",
+				Path:      "25 Tasks/C.md",
+				Title:     "C",
+				Status:    "next",
+				Phase:     "planning",
+				Goals:     []string{"goal-a"},
+				UpdatedAt: &at,
+			},
+		}
+	}
+	allIndexes := func(n int) []int {
+		out := make([]int, n)
+		for i := range out {
+			out[i] = i
+		}
+		return out
+	}
+
+	It("bounds the row cache at 256 MiB and 256 row sets by default", func() {
+		cache := newListCache()
+		Expect(cache.maxRowBytes).To(Equal(listCacheMaxRowBytes))
+		Expect(cache.maxRowBytes).To(Equal(256 << 20))
+		Expect(cache.maxRowSets).To(Equal(listCacheMaxRowSets))
+		Expect(cache.maxRowSets).To(Equal(256))
+	})
+
+	It(
+		"reuses unchanged rows and re-encodes only the changed row when the vault generation bumps",
+		func() {
+			cache := newListCache()
+			tasks := makeRows(exportTime())
+			indexes := allIndexes(len(tasks))
+
+			first, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+			Expect(ok).To(BeTrue())
+			Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+			Expect(cache.rowReuses.Load()).To(Equal(int64(0)))
+			expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+			Expect(ok).To(BeTrue())
+			Expect(first).To(Equal(expected))
+
+			tasks[1].Title = "B changed"
+			second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+			Expect(ok).To(BeTrue())
+			Expect(cache.rowMarshals.Load()).To(Equal(int64(4)))
+			Expect(cache.rowReuses.Load()).To(Equal(int64(2)))
+			expected, ok = marshalTaskPartRows(tasks, indexes, nil)
+			Expect(ok).To(BeTrue())
+			Expect(second).To(Equal(expected))
+			Expect(string(second)).To(ContainSubstring("B changed"))
+		},
+	)
+
+	It("re-encodes a row whose content changed even when its UpdatedAt did not move", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+
+		// Same UpdatedAt on every row: an mtime-only reuse key would serve the
+		// cached row stale here.
+		tasks[0].Status = "completed"
+		second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(4)))
+		Expect(cache.rowReuses.Load()).To(Equal(int64(2)))
+		Expect(string(second)).To(ContainSubstring(`"status":"completed"`))
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(second).To(Equal(expected))
+	})
+
+	It("reuses unchanged rows when the git export moves every row's UpdatedAt", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		first, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(string(first)).To(ContainSubstring(`"updated_at":"2026-12-24T01:00:00Z"`))
+
+		nextExport := exportTime().Add(time.Minute)
+		for i := range tasks {
+			tasks[i].UpdatedAt = &nextExport
+		}
+		second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+		Expect(cache.rowReuses.Load()).To(Equal(int64(3)))
+		Expect(string(second)).To(ContainSubstring(`"updated_at":"2026-12-24T01:01:00Z"`))
+		Expect(string(second)).NotTo(ContainSubstring(`"updated_at":"2026-12-24T01:00:00Z"`))
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(second).To(Equal(expected))
+	})
+
+	It(
+		"reuses rows when only unprojected fields move and re-encodes when a projected field changes",
+		func() {
+			cache := newListCache()
+			tasks := makeRows(exportTime())
+			indexes := allIndexes(len(tasks))
+			fields := map[string]struct{}{"id": {}, "title": {}, "path": {}}
+			_, ok := cache.marshalTaskPartRows("0\x00id,path,title", tasks, indexes, fields)
+			Expect(ok).To(BeTrue())
+			Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+
+			nextExport := exportTime().Add(time.Minute)
+			tasks[0].Status = "completed"
+			tasks[0].UpdatedAt = &nextExport
+			second, ok := cache.marshalTaskPartRows("0\x00id,path,title", tasks, indexes, fields)
+			Expect(ok).To(BeTrue())
+			Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+			Expect(cache.rowReuses.Load()).To(Equal(int64(3)))
+			expected, ok := marshalTaskPartRows(tasks, indexes, fields)
+			Expect(ok).To(BeTrue())
+			Expect(second).To(Equal(expected))
+
+			tasks[0].Title = "A changed"
+			third, ok := cache.marshalTaskPartRows("0\x00id,path,title", tasks, indexes, fields)
+			Expect(ok).To(BeTrue())
+			Expect(cache.rowMarshals.Load()).To(Equal(int64(4)))
+			Expect(cache.rowReuses.Load()).To(Equal(int64(5)))
+			expected, ok = marshalTaskPartRows(tasks, indexes, fields)
+			Expect(ok).To(BeTrue())
+			Expect(third).To(Equal(expected))
+			Expect(string(third)).To(ContainSubstring("A changed"))
+		},
+	)
+
+	It("splices the current updated_at into a reused row when the projection includes it", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		fields := map[string]struct{}{"id": {}, "updated_at": {}}
+		_, ok := cache.marshalTaskPartRows("0\x00id,updated_at", tasks, indexes, fields)
+		Expect(ok).To(BeTrue())
+
+		nextExport := exportTime().Add(time.Minute)
+		for i := range tasks {
+			tasks[i].UpdatedAt = &nextExport
+		}
+		second, ok := cache.marshalTaskPartRows("0\x00id,updated_at", tasks, indexes, fields)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+		Expect(cache.rowReuses.Load()).To(Equal(int64(3)))
+		expected, ok := marshalTaskPartRows(tasks, indexes, fields)
+		Expect(ok).To(BeTrue())
+		Expect(second).To(Equal(expected))
+	})
+
+	It("re-encodes when a row gains or loses updated_at", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+
+		tasks[0].UpdatedAt = nil
+		second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(4)))
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(second).To(Equal(expected))
+
+		restored := exportTime()
+		tasks[0].UpdatedAt = &restored
+		third, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(5)))
+		expected, ok = marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(third).To(Equal(expected))
+	})
+
+	It("evicts the oldest row set when the row-set budget is exceeded", func() {
+		cache := newListCache()
+		cache.maxRowSets = 2
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		for _, key := range []string{"0\x00*", "1\x00*", "2\x00*"} {
+			_, ok := cache.marshalTaskPartRows(key, tasks, indexes, nil)
+			Expect(ok).To(BeTrue())
+		}
+		Expect(cache.rowSets).To(HaveLen(2))
+		Expect(cache.rowSets).NotTo(HaveKey("0\x00*"))
+		Expect(cache.rowSets).To(HaveKey("1\x00*"))
+		Expect(cache.rowSets).To(HaveKey("2\x00*"))
+	})
+
+	It("evicts the oldest row set when the row byte budget is exceeded", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		oneSet := cache.rowTotalBytes
+		Expect(oneSet).To(BeNumerically(">", 0))
+		cache.maxRowBytes = oneSet
+
+		_, ok = cache.marshalTaskPartRows("1\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowSets).To(HaveLen(1))
+		Expect(cache.rowSets).NotTo(HaveKey("0\x00*"))
+		Expect(cache.rowSets).To(HaveKey("1\x00*"))
+		Expect(cache.rowTotalBytes).To(Equal(oneSet))
+	})
+
+	It("caches nothing for a zero-row result", func() {
+		cache := newListCache()
+		body, ok := cache.marshalTaskPartRows("0\x00*", makeRows(exportTime()), nil, nil)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal([]byte("[]")))
+		Expect(cache.rowSets).To(BeEmpty())
+		Expect(cache.rowTotalBytes).To(Equal(0))
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(0)))
+
+		body, ok = cache.marshalTaskPartRows("0\x00*", makeRows(exportTime()), []int{}, nil)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal([]byte("[]")))
+		Expect(cache.rowSets).To(BeEmpty())
+	})
+
+	It("keeps no row set larger than the row byte budget", func() {
+		cache := newListCache()
+		cache.maxRowBytes = 8
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		body, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowSets).To(BeEmpty())
+		Expect(cache.rowTotalBytes).To(Equal(0))
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal(expected))
+	})
+
+	It("does not cache rows without a path or id", func() {
+		cache := newListCache()
+		tasks := []vaultapi.TaskItem{{Title: "anonymous"}, {Title: "anonymous 2"}}
+		indexes := allIndexes(len(tasks))
+		body, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowSets).To(BeEmpty())
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(body).To(Equal(expected))
+	})
+
+	It("keeps rows outside the current matching set so another query can reuse them", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+
+		// A filtered query rebuilds the shared row set with its own matching
+		// subset only; the rows it did not match must stay cached.
+		_, ok = cache.marshalTaskPartRows("0\x00*", tasks, []int{0}, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+		Expect(cache.rowReuses.Load()).To(Equal(int64(1)))
+		Expect(cache.rowSets["0\x00*"].rows).To(HaveLen(3))
+		Expect(cache.rowSets["0\x00*"].rows).To(HaveKey("25 Tasks/A.md"))
+		Expect(cache.rowSets["0\x00*"].rows).To(HaveKey("25 Tasks/B.md"))
+		Expect(cache.rowSets["0\x00*"].rows).To(HaveKey("25 Tasks/C.md"))
+
+		// The next unfiltered build reuses every row again.
+		second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+		Expect(cache.rowReuses.Load()).To(Equal(int64(4)))
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(second).To(Equal(expected))
+	})
+
+	It("re-encodes a row whose content changed while it was outside the matching set", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+
+		tasks[2].Title = "C changed"
+		_, ok = cache.marshalTaskPartRows("0\x00*", tasks, []int{0}, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+
+		second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(4)))
+		Expect(cache.rowReuses.Load()).To(Equal(int64(3)))
+		Expect(string(second)).To(ContainSubstring("C changed"))
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(second).To(Equal(expected))
+	})
+
+	It("matches the single marshal byte for byte on a cold and a warm build", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		tasks[0].Title = "title <&> \"quoted\" \\ \n\t ünïcode"
+		tasks[1].Goals = []string{"a", "b"}
+		indexes := allIndexes(len(tasks))
+		cold, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		warm, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cold).To(Equal(expected))
+		Expect(warm).To(Equal(expected))
+	})
+})

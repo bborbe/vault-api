@@ -54,10 +54,16 @@ var _ = Describe("typed objective and flag projections", func() {
 	})
 
 	It("projects the goal page's objective and objectives entries", func() {
-		writeFile(goalsDir, "Single Objective",
-			"---\npage_type: goal\nstatus: next\nobjective: '[[Find a Trading Strategy 2026Q4]]'\n---\n\nBody\n")
-		writeFile(goalsDir, "Block Objectives",
-			"---\npage_type: goal\nstatus: next\nobjectives:\n    - '[[Restore Trading Profitability 2026Q2]]'\n    - '[[Second Objective]]'\n---\n\nBody\n")
+		writeFile(
+			goalsDir,
+			"Single Objective",
+			"---\npage_type: goal\nstatus: next\nobjective: '[[Find a Trading Strategy 2026Q4]]'\n---\n\nBody\n",
+		)
+		writeFile(
+			goalsDir,
+			"Block Objectives",
+			"---\npage_type: goal\nstatus: next\nobjectives:\n    - '[[Restore Trading Profitability 2026Q2]]'\n    - '[[Second Objective]]'\n---\n\nBody\n",
+		)
 		Expect(index.Build(ctx, store)).To(Succeed())
 
 		single, found, _ := index.GetGoal("Single Objective")
@@ -67,7 +73,9 @@ var _ = Describe("typed objective and flag projections", func() {
 
 		block, found, _ := index.GetGoal("Block Objectives")
 		Expect(found).To(BeTrue())
-		Expect(block.Objectives).To(Equal([]string{"[[Restore Trading Profitability 2026Q2]]", "[[Second Objective]]"}))
+		Expect(
+			block.Objectives,
+		).To(Equal([]string{"[[Restore Trading Profitability 2026Q2]]", "[[Second Objective]]"}))
 		Expect(block.Objective).To(BeEmpty())
 	})
 
@@ -98,8 +106,11 @@ var _ = Describe("typed objective and flag projections", func() {
 	It("projects an objective page's stated_share and approval fields", func() {
 		objectiveDir := filepath.Join(vaultPath, "22 Objectives")
 		Expect(os.MkdirAll(objectiveDir, 0o700)).To(Succeed())
-		writeFile(objectiveDir, "Fix Basement Winter Water Ingress 2026Q4",
-			"---\npage_type: objective\nstatus: completed\nstated_share: 10.0%\nflag: true\nflag_set_by: operator\n---\n\nBody\n")
+		writeFile(
+			objectiveDir,
+			"Fix Basement Winter Water Ingress 2026Q4",
+			"---\npage_type: objective\nstatus: completed\nstated_share: 10.0%\nflag: true\nflag_set_by: operator\n---\n\nBody\n",
+		)
 		pages, err := store.ListPages(ctx, vaultPath, "22 Objectives")
 		Expect(err).To(BeNil())
 		Expect(pages).To(HaveLen(1))
