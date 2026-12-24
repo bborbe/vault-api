@@ -56,6 +56,14 @@ var _ = Describe("listCache row reuse", func() {
 		return out
 	}
 
+	It("bounds the row cache at 256 MiB and 256 row sets by default", func() {
+		cache := newListCache()
+		Expect(cache.maxRowBytes).To(Equal(listCacheMaxRowBytes))
+		Expect(cache.maxRowBytes).To(Equal(256 << 20))
+		Expect(cache.maxRowSets).To(Equal(listCacheMaxRowSets))
+		Expect(cache.maxRowSets).To(Equal(256))
+	})
+
 	It(
 		"reuses unchanged rows and re-encodes only the changed row when the vault generation bumps",
 		func() {

@@ -47,10 +47,13 @@ const (
 	// listCacheMaxRowBytes bounds the per-row JSON bytes kept for reuse across
 	// part rebuilds, counting each row's key and header as well as its body. A
 	// vault generation bump rebuilds the part; rows whose content did not change
-	// reuse their encoded bytes, so only the changed rows are marshalled. 64 MiB
-	// holds the largest current part (private-agent, 38k rows, ~42 MB) with
-	// headroom while remaining bounded.
-	listCacheMaxRowBytes = 64 << 20
+	// reuse their encoded bytes, so only the changed rows are marshalled. 256 MiB
+	// holds the full-row and projected row sets of the current corpus (71,864
+	// rows across 10 vaults; full-row sets alone ≈ 79 MB) together, so a rebuild
+	// finds the rows its query needs instead of evicting the sets and
+	// re-encoding them; the operator raised the bound from 64 MiB on 2026-12-24
+	// (task card f83d6f47f849c353426e81f3c2a4b5c5).
+	listCacheMaxRowBytes = 256 << 20
 	// listCacheMaxRowSets bounds how many distinct row sets the cache keeps —
 	// one per (vault position, projection) — so a stream of tiny sets cannot
 	// grow the map without bound even when their bytes fit the budget.
