@@ -193,7 +193,7 @@ var _ = Describe("Archive page storage reads", func() {
 			TasksDir:  "25 Tasks",
 			GoalsDir:  "24 Goals",
 		}, vaultapi.NewNoopMetrics())
-		item, _, ok := index.ArchivedTaskItem(page)
+		item, _, ok := index.ArchivedTaskItem(ctx, page)
 		Expect(ok).To(BeTrue())
 		Expect(item.Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
 		Expect(item.Title).To(Equal("Beta"))

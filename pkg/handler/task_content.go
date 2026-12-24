@@ -672,6 +672,9 @@ func handlePutTaskContent(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
+		if refuseArchivedWrite(w, document) {
+			return
+		}
 		if err := document.writer.WriteFile(ctx, document.item.Path, []byte(replaced)); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{
 				"error":  "git_rest_failed",

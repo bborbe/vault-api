@@ -161,6 +161,56 @@ var _ = Describe("listCache task row encoder", func() {
 		Expect(string(body)).To(Equal(string(expected)))
 	})
 
+	It("writes an archived task row byte-for-byte like json.Marshal", func() {
+		archived := []vaultapi.TaskItem{
+			{
+				ID:            "11111111-2222-3333-4444-555555555555",
+				Title:         "Beta",
+				Path:          "25 Tasks/archive/2026/12/01/Beta.md",
+				Status:        "in_progress",
+				Phase:         "execution",
+				PhaseSet:      true,
+				Vault:         "private-personal",
+				Goals:         []string{},
+				Topics:        []string{},
+				BlockedBy:     []string{},
+				OpenQuestions: []domain.OpenQuestion{},
+				UpdatedAt:     timePtr(at),
+			},
+			{
+				ID:            "Beta",
+				Title:         "Beta",
+				Path:          "25 Tasks/archive/2026/12/01/Beta.md",
+				Status:        "completed",
+				CompletedDate: ptr("2026-12-01"),
+				Vault:         "private-personal",
+				Goals:         []string{},
+				Topics:        []string{},
+				BlockedBy:     []string{},
+				OpenQuestions: []domain.OpenQuestion{},
+				UpdatedAt:     timePtr(exportTime),
+			},
+		}
+		fields := map[string]struct{}{
+			"id": {}, "title": {}, "path": {}, "status": {}, "updated_at": {}, "vault": {},
+		}
+		plan := newRowEncodePlan(fields)
+		for _, item := range archived {
+			expected, err := json.Marshal(item)
+			Expect(err).NotTo(HaveOccurred())
+			body, ok := appendTaskRowJSON(nil, &item, nil)
+			Expect(ok).To(BeTrue())
+			Expect(string(body)).To(Equal(string(expected)))
+
+			value := reflect.ValueOf(item)
+			expectedProjected, err := json.Marshal(projectRowValue(value, plan.selected))
+			Expect(err).NotTo(HaveOccurred())
+			projected, ok := appendTaskRowJSON(nil, &item, plan.selectedSorted)
+			Expect(ok).To(BeTrue())
+			Expect(string(projected)).To(Equal(string(expectedProjected)))
+		}
+	})
+
 	It("encodes every served field without the unknown-field fallback", func() {
 		before := taskRowUnknownFieldEncodes.Load()
 		item := fullItem()

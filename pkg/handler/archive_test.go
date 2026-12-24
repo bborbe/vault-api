@@ -387,3 +387,35 @@ var _ = Describe("Archived unreadable pages", func() {
 			To(Equal(2.0))
 	})
 })
+
+var _ = Describe("Archived task writes stay refused until the write side moves the page back", func() {
+	It("refuses a PATCH and a PUT content on an archived task and writes nothing", func() {
+		ctx := context.Background()
+		metrics, vaultName := sharedArchiveMetrics()
+		fixture := newArchiveFixture(ctx, vaultName, metrics)
+		defer fixture.cleanup()
+
+		content := "---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"
+		fixture.writeArchived("2026/12/01", "Beta", content)
+		fixture.build()
+
+		patch := fixture.call(http.MethodPatch, "/api/v1/tasks/Beta", `{"assignee":"operator"}`)
+		Expect(patch.Code).To(Equal(http.StatusConflict))
+		patchBody := fixture.decode(patch)
+		Expect(patchBody["error"]).To(Equal("archive_task_read_only"))
+		Expect(patchBody["path"]).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+
+		put := fixture.call(http.MethodPut, "/api/v1/tasks/Beta/content", `{"body":"changed\n"}`)
+		Expect(put.Code).To(Equal(http.StatusConflict))
+		putBody := fixture.decode(put)
+		Expect(putBody["error"]).To(Equal("archive_task_read_only"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+
+		archivedPath := filepath.Join(
+			fixture.tasksDir, "archive", "2026", "12", "01", "Beta.md",
+		)
+		archived, err := os.ReadFile(archivedPath)
+		Expect(err).To(BeNil())
+		Expect(string(archived)).To(Equal(content))
+	})
+})

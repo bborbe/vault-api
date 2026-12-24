@@ -342,6 +342,10 @@ type document struct {
 	// "leave the body alone" — the same distinction PatchFrontmatter makes for
 	// absent versus empty frontmatter values.
 	body *string
+	// archived marks a document loaded from the archive folder. The archive-aware
+	// index resolves archived ids on reads; until the write side moves a page back
+	// before writing, a write to it is refused so it can never land in archive/.
+	archived bool
 }
 
 // set records a frontmatter change. Reads keep going through frontmatter; the
@@ -711,7 +715,24 @@ func loadArchivedDocument(
 		writer:      writer,
 		absPath:     absPath,
 		absStat:     absStat,
+		archived:    true,
 	}, true
+}
+
+// refuseArchivedWrite answers a write to a task page that still lives in the
+// archive folder. The archive-aware index resolves archived ids on reads; the
+// write side that moves a page back before writing replaces this refusal, so a
+// write can never land in archive/.
+func refuseArchivedWrite(w http.ResponseWriter, d document) bool {
+	if !d.archived {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]string{
+		"error":  "archive_task_read_only",
+		"reason": "the task page lives in the archive folder and this build cannot move it back",
+		"path":   d.item.Path,
+	})
+	return true
 }
 
 // resolveArchivedTaskItem reads one archived page from the vault-relative archive
@@ -743,7 +764,7 @@ func resolveArchivedTaskItem(
 		})
 		return nil, vaultapi.TaskItem{}, false
 	}
-	item, reason, ok := index.ArchivedTaskItem(page)
+	item, reason, ok := index.ArchivedTaskItem(ctx, page)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error":  "read_failed",
@@ -886,6 +907,9 @@ func (d *document) persist(ctx context.Context, w http.ResponseWriter, deps writ
 			"vault":  d.vault,
 			"path":   d.item.Path,
 		})
+		return false
+	}
+	if refuseArchivedWrite(w, *d) {
 		return false
 	}
 	content, bodyOK := d.withBody()

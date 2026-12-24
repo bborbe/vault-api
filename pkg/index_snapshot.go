@@ -305,6 +305,9 @@ func (i *Index) WarmStart(
 	if err := i.ValidateSnapshotHeader(ctx, snap.Header, build); err != nil {
 		return 0, err
 	}
+	i.mu.Lock()
+	i.archiveStore = store
+	i.mu.Unlock()
 	switch snap.Body.ArchiveState {
 	case ArchiveReady:
 	case ArchiveUnavailable, ArchiveNotLoaded:

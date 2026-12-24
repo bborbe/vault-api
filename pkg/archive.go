@@ -415,8 +415,11 @@ func (i *Index) nonTerminalArchiveEntriesLocked() []ArchiveEntry {
 // ArchivedTaskItem projects an archived task page through the same taskItem
 // conversion a live page goes through, including the lock-field projection, so
 // a single-task read of an archived page returns the same document shape.
-func (i *Index) ArchivedTaskItem(page *domain.Page) (TaskItem, string, bool) {
-	questions, err := openQuestionsFromContent(context.Background(), page.Content)
+func (i *Index) ArchivedTaskItem(
+	ctx context.Context,
+	page *domain.Page,
+) (TaskItem, string, bool) {
+	questions, err := openQuestionsFromContent(ctx, page.Content)
 	if err != nil {
 		return TaskItem{}, "parse open questions: " + err.Error(), false
 	}
@@ -431,19 +434,31 @@ func (i *Index) archivedTaskItemFromEntry(
 	ctx context.Context,
 	entry ArchiveEntry,
 ) (TaskItem, bool) {
-	store := storage.NewPageStorage(storage.DefaultConfig())
-	page, err := store.ReadPage(ctx, i.cfg.VaultPath, path.Dir(entry.Path), entry.Title)
+	page, err := i.archivePageStore().ReadPage(ctx, i.cfg.VaultPath, path.Dir(entry.Path), entry.Title)
 	if err != nil {
 		glog.Warningf("archive: cannot read %q: %v", entry.Path, err)
 		return TaskItem{}, false
 	}
-	item, reason, ok := i.ArchivedTaskItem(page)
+	item, reason, ok := i.ArchivedTaskItem(ctx, page)
 	if !ok {
 		glog.Warningf("archive: cannot project %q: %s", entry.Path, reason)
 		return TaskItem{}, false
 	}
 	applyArchiveEntryFields(&item, entry)
 	return item, true
+}
+
+// archivePageStore returns the page storage the index was built with, so an
+// on-demand archived page read uses the same storage and configuration as the
+// live build. A fallback default storage covers an index that was never built.
+func (i *Index) archivePageStore() storage.PageStorage {
+	i.mu.RLock()
+	store := i.archiveStore
+	i.mu.RUnlock()
+	if store == nil {
+		return storage.NewPageStorage(storage.DefaultConfig())
+	}
+	return store
 }
 
 // applyArchiveEntryFields pins an archived row's identity fields to its archive

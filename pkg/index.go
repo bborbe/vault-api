@@ -147,6 +147,9 @@ type Index struct {
 	archiveByID        map[string]ArchiveEntry
 	archiveUnreadable  int
 	archiveNonTerminal int
+	// archiveStore is the page storage the index was built with, used for the
+	// on-demand reads of archived non-terminal rows. Guarded by mu.
+	archiveStore storage.PageStorage
 	// verifiedAt is when the index was last confirmed to match the working tree:
 	// set by a successful Build, and advanced by Verify on every refresh tick that
 	// finds the HEAD unmoved. It is the index's staleness clock, so a loop that
@@ -532,6 +535,9 @@ func (i *Index) Build(ctx context.Context, store storage.PageStorage) error {
 // the published set stable past the build itself (RebuildFreshQuery) call this
 // so no other build can swap a different set in before they read it.
 func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) error {
+	i.mu.Lock()
+	i.archiveStore = store
+	i.mu.Unlock()
 	snap, err := i.snapshotBeforeReads(ctx)
 	if snap.cleanup != nil {
 		defer snap.cleanup()
