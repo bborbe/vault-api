@@ -562,6 +562,37 @@ func taskRowCacheKey(pos int, fields map[string]struct{}) string {
 	return strconv.Itoa(pos) + "\x00" + strings.Join(names, ",")
 }
 
+// partBufferCapacity estimates the encoded size of the part the build is about
+// to append its rows into, so the buffer does not grow and recopy itself row by
+// row: a row the previous set already holds contributes its cached body size
+// (a changed row is still about that size), and a row without a cached body is
+// estimated from the projection — a full row is larger than a projected one.
+// The estimate covers only the rows this build appends, so a filtered query
+// does not reserve the whole row set's bytes.
+func partBufferCapacity(
+	tasks []vaultapi.TaskItem,
+	indexes []int,
+	previous map[string]cachedRow,
+	plan rowEncodePlan,
+) int {
+	capacity := len(indexes)*16 + 2
+	missing := 0
+	for _, idx := range indexes {
+		rowKey := rowCacheKey(&tasks[idx])
+		if rowKey != "" {
+			if old, ok := previous[rowKey]; ok {
+				capacity += len(old.body) + 1
+				continue
+			}
+		}
+		missing++
+	}
+	if plan.fields != nil {
+		return capacity + missing*256
+	}
+	return capacity + missing*1024
+}
+
 // marshalTaskPartRows serialises the rows at indexes of tasks for one part,
 // reusing the cached encoded bytes of every row whose content did not change.
 // The result is byte-for-byte the same JSON array marshalTaskPartRows returns.
@@ -592,7 +623,7 @@ func (c *listCache) marshalTaskPartRows(
 	size := 0
 	values := reflect.ValueOf(tasks)
 	hasher := c.newRowHasher()
-	buf := make([]byte, 0, len(indexes)*64+2)
+	buf := make([]byte, 0, partBufferCapacity(tasks, indexes, previous, rowPlan))
 	buf = append(buf, '[')
 	for n, idx := range indexes {
 		if n > 0 {
