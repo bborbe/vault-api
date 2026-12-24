@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.96.4
 
 - perf: **the working-tree task-document cache is sized to the caller's anchored-task working set, so a repeat read of an unchanged task no longer re-reads the page and re-parses its frontmatter.** `documentCacheMaxEntries` rises from 256 to 16,384 and `documentCacheMaxTotalBytes` from 32 MiB to 512 MiB (`pkg/handler/document_cache.go`): attention-controller's task-index build reads `GET /api/v1/tasks/{id}` for every anchored task (8,837 in private-personal on 2026-12-24, 209 MB of pages, ~265 MB rendered), so the 256-entry FIFO cache thrashed — every scan evicted what the previous scan cached and each read re-read the page through `countingPageStorage.ReadPage` and re-parsed its frontmatter (`ParseFrontmatterMap`). The v0.96.2 live 30 s profile (20:38:25 CET, pid 41267) measured `handleGetTaskDocument` 1.06 s = 3.52 % of one core, `readDocument` 0.67 s, `ParseFrontmatterMap` 0.35 s = 1.16 %, `writeWorkingTreeDocument` 0.32 s and `gcBgMarkWorker` 1.26 s = 4.19 %; the pre-cut 200 s profile (21:16:01–21:19:25 CET, pid 41267) measured `handleGetTaskDocument` 0.14 s = 0.07 % and `ParseFrontmatterMap` 0.05 s (bursty). A hit still validates the page's size and mtime, so a changed page misses and is re-read; an API write still evicts its entry. Change set: `pkg/handler/document_cache.go`, `pkg/handler/document_cache_internal_test.go`, `pkg/handler/task_content_test.go`, `CHANGELOG.md`. Task: 8259EDFE-2088-44F4-B4F6-8119DE76EA0C
 
