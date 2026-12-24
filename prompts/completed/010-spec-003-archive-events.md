@@ -1,5 +1,6 @@
 ---
-status: approved
+status: completed
+summary: Emitter change implemented by hand on the branch in commit 2cc93a9 (pkg/emitter.go top-level task paths only, tombstone suppressed when the same diff adds an archive page with that identifier; 13 Emit specs + real git fixture test pass) — no cluster build needed.
 spec: [003-archive-task-index]
 created: "2026-12-24T14:40:00Z"
 queued: "2026-12-24T14:40:00Z"
@@ -54,3 +55,4 @@ Run `go test -mod=mod ./pkg -run TestVaultApi -ginkgo.focus="Emitter" -ginkgo.v`
 
 Run `go test -mod=mod ./pkg -run TestVaultApi -ginkgo.focus="GitDiffer" -ginkgo.v` — must pass, including the real move-into-archive and move-back case.
 </verification>
+completed: "2026-12-24T14:25:00Z"

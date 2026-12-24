@@ -13,6 +13,8 @@ queued: "2026-12-23T21:41:16Z"
 - The archive lookup table is updated incrementally: an archived page is added or removed by a refresh the same way a live page is.
 - The directory fingerprint and the page-state scan notice archive files being added or removed, so the idle backstop cannot miss a move.
 - A move out of the archive puts the live row back on the next tick.
+- A warm start from a snapshot restores the archive table and its ready state with the live rows, so a restart never turns archived lookups into a permanent 503.
+- A snapshot without a ready archive table is rejected, so the caller full-builds and scans the archive.
 - No behaviour change on a vault with no archive folder.
 </summary>
 
@@ -36,6 +38,7 @@ Read before changing anything:
 - `pkg/pagewatch.go` — `ScanPageState`, `ScanPageStateHint`, `scanPageState`, `scanPageDirState`, `ScanPageStateAndFingerprint`, `scanPageDirEntries`, `markdownPageEntries`, `pageStatePathPrefix`, `DiffPageState`, `ApplyPageChange`, `pageDirKind`.
 - `pkg/index.go` — `RefreshChanged`, `RefreshChangedNoFingerprint`, `RefreshChangedWithFingerprint`, `refreshBatch`, `generation`.
 - `pkg/changedset_test.go`, `pkg/pagewatch_internal_test.go`, `pkg/fingerprint_reuse_internal_test.go`, `pkg/watch_test.go`, `pkg/refresh_batch_test.go` — the existing fixtures and specs for these paths.
+- `pkg/index_snapshot.go` — `IndexSnapshotFormat` (2), `IndexSnapshotHeader` (`LockEnabled`), `IndexSnapshotBody`, `ExportSnapshot`, `ValidateSnapshotHeader`, `validateRestoredPages`, `WarmStart`, `installSnapshot`; `pkg/index_snapshot_test.go` and `pkg/lock_snapshot_test.go` — the snapshot fixtures. `installSnapshot` currently restores tasks/goals/topics only and `validateRestoredPages` accepts a `RefreshSeen` page only in `TasksDir`/`GoalsDir`/`TopicsDir` — both must learn about the archive table and archive date directories.
 - `pkg/handler/task_content_test.go` — the HTTP fixture for the list/read assertions.
 
 Patterns: errors wrapped with `github.com/bborbe/errors`; exported items have GoDoc; Ginkgo v2 / Gomega; `.golangci.yml` funlen 80 / gocognit 20.
@@ -73,7 +76,18 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; exported items have Go
    - A fingerprint / page-state test: the fingerprint and the page state change on a live→archive move and on the reverse.
    - A no-archive-folder test: fingerprint, page state and `QueryTasks` are identical to the pre-change behaviour.
 
-6. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criterion AC8 and the no-archive-folder behaviour (the AC9 half that this prompt touches) against the change.
+5. Snapshot warm start (`pkg/index_snapshot.go`):
+   - `IndexSnapshotBody` gains `Archive []ArchiveEntry` and `ArchiveState ArchiveState`; bump `IndexSnapshotFormat` from 2 to 3 (a shape change; old snapshots are discarded and rebuilt once — update the fixtures in `pkg/index_snapshot_test.go` that build a header by hand so they use `IndexSnapshotFormat`).
+   - `ExportSnapshot` copies `archiveByID` entries sorted by `Path` and `archiveState`; nothing else changes in the header (the `LockEnabled` check stays as it is — archive entries carry no lock fields).
+   - `installSnapshot` restores `archiveByID`, `archiveState`, `archiveUnreadable` and `archiveNonTerminal` (recomputed from the restored entries) and publishes the two archive gauges after releasing the lock, the same way `SetOpenTasks` is published today.
+   - `WarmStart` rejects a snapshot whose `ArchiveState != ArchiveReady` with `ErrSnapshotRejected` (so the caller runs a full build and scans the archive); a snapshot whose `ArchiveState` is not one of the three defined values is rejected too. The catch-up (`RefreshChangedNoFingerprint`) then applies any archive pages in the change set through requirement 2.
+   - `validateRestoredPages` accepts a `RefreshSeen` page whose `Dir` is either a configured page directory or an exact archive date directory `<tasksDir>/archive/YYYY/MM/DD` that `parseArchivePath` accepts (the same rule `pageFromPath` enforces), and rejects anything else. Also reject an archive entry whose `Path` does not satisfy `parseArchivePath` or whose `Title` is not a bare page name — the snapshot file is untrusted input.
+6. Tests (Ginkgo v2 / Gomega), added to requirement 5's list and named so their full text contains `Archive`:
+   - A warm start from a snapshot written by a built index that has archived pages: `GetArchivedTask` resolves the archived page after `WarmStart`, `ArchiveState()` is `ArchiveReady`, the two archive gauges read the restored counts, and a handler read of the archived title answers 200 (never 503 `archive_index_unavailable`).
+   - A snapshot whose `ArchiveState` is `ArchiveUnavailable` or `ArchiveNotLoaded` is rejected by `WarmStart` with `IsSnapshotRejected`.
+   - `validateRestoredPages` accepts a `RefreshSeen` entry in `25 Tasks/archive/2026/12/01` and rejects one in `25 Tasks/archive/notes` or `25 Tasks/archive/2026/12/01/deeper`; a snapshot archive entry with a path outside the exact archive shape is rejected.
+
+7. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criteria AC4 and AC5 (the no-archive-folder behaviour is checked too) against the change.
 </requirements>
 
 <constraints>
@@ -82,7 +96,7 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; exported items have Go
 - Archive layout matching is exact: `<tasks_dir>/archive/` followed by three numeric segments `YYYY/MM/DD`, then a safe base name ending `.md`. Anything else under `tasks_dir` is ignored.
 - An archived page's status is read from its frontmatter. A page with unreadable frontmatter or an unknown status keeps a filename-keyed entry and counts in the warnings and the gauge; it is never dropped.
 - Recurring pages are treated by the same rules, with no recurring special case.
-- Lock fields (`lock_*`) are neither read nor written here.
+- Lock fields (`lock_*`) are not read or written by the archive entries; the snapshot's existing `LockEnabled` header check and lock-field projection stay as they are, and the lock routes (`pkg/handler/lock.go`) are out of scope.
 - Tests use throwaway vaults in a temp folder and a real git repository, never a real vault.
 - Every new exported type and method carries GoDoc; errors are wrapped with `github.com/bborbe/errors`; tests use Ginkgo v2 / Gomega.
 - Keep new functions under the `.golangci.yml` funlen 80 / gocognit 20 limits.
@@ -93,5 +107,7 @@ Patterns: errors wrapped with `github.com/bborbe/errors`; exported items have Go
 <verification>
 Run `ROOTDIR=/workspace make precommit` — must pass.
 
-Run `go test -mod=mod ./pkg -run TestVaultApi -ginkgo.focus=Archive -ginkgo.v` — must report at least one spec passed and list the archive refresh cases.
+Run `go test -mod=mod ./pkg -run TestVaultApi -ginkgo.focus=Archive -ginkgo.v` — must report at least one spec passed and list the archive refresh and warm-start cases.
+
+Run `go test -mod=mod ./pkg -run TestVaultApi -ginkgo.focus="Snapshot" -ginkgo.v` — must report at least one spec passed (the existing snapshot and lock-snapshot specs still pass with the bumped format).
 </verification>
