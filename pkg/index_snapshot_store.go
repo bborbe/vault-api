@@ -149,6 +149,9 @@ func (noopIndexSnapshotStore) Remove(context.Context) error { return nil }
 // snapshot problem: every rejection is logged with its reason, the file is
 // removed, and the full build runs — the behaviour of a process with no snapshot.
 // The returned error is the full build's, exactly as Build's would be.
+//
+// A snapshot another build wrote in the same layout is served too, and the index
+// then reports it through StaleBuild: the caller owes it a RebuildStale.
 func WarmOrBuild(
 	ctx context.Context,
 	index *Index,
@@ -175,6 +178,15 @@ func WarmOrBuild(
 				applied,
 				time.Since(start).Round(time.Millisecond),
 			)
+			if stale := index.StaleBuild(); stale != "" {
+				glog.Infof(
+					"index snapshot for %s was written by build %q, this is %q: "+
+						"serving it until a full rebuild replaces it",
+					index.cfg.VaultName,
+					stale,
+					build,
+				)
+			}
 			return nil
 		}
 		err = warmErr

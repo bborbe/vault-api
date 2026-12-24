@@ -636,9 +636,9 @@ type ListResponse[T any] struct {
 	// to tell "no source for that vault" from "nothing in that vault".
 	//
 	// It is the CONFIGURED set, not a liveness claim: an attached vault whose
-	// last build failed still appears here, so a consumer must read
-	// /readiness.unavailable_vaults to tell "served and fresh" from "served but
-	// stale". omitempty exists for wire-compatibility with builds predating the
+	// last build failed, or whose first build is still running, still appears
+	// here, so a consumer must read /readiness's unavailable_vaults and
+	// indexing_vaults to tell "served and fresh" from "stale or missing". omitempty exists for wire-compatibility with builds predating the
 	// field; this producer always emits at least the primary vault, so an empty
 	// array never means "covers nothing".
 	Vaults []string `json:"vaults,omitempty"`
@@ -695,12 +695,17 @@ type Readiness struct {
 	// reported ready with a fresh index age.
 	IndexLagging bool `json:"index_lagging"`
 	Warnings     int  `json:"warnings"`
-	// UnavailableVaults names every attached vault whose index has not built. It
-	// is empty outside multi-vault mode. An attached vault never gates Ready —
+	// UnavailableVaults names every attached vault whose last build failed or whose
+	// tree cannot be read. It is empty outside multi-vault mode. An attached vault never gates Ready —
 	// the primary vault's freshness does — but a list query that silently lacks a
 	// vault's rows reads exactly like "that vault has nothing", so the gap is
 	// named here as well as in the log.
 	UnavailableVaults []string `json:"unavailable_vaults,omitempty"`
+	// IndexingVaults names every attached vault whose first build has not finished
+	// yet and has not failed. Its rows are missing for the same reason they are for
+	// an unavailable vault, but nothing is broken and the gap closes by itself, so a
+	// consumer must not present it as a fault.
+	IndexingVaults []string `json:"indexing_vaults,omitempty"`
 	// WriteStall is true when the git-rest write path is stalled: enough slow or
 	// timed-out round-trips landed inside the stall window (or are still in
 	// flight past the threshold) to be a sustained stall rather than one slow

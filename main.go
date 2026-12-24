@@ -66,6 +66,11 @@ const attachedWorktreeDiffInterval = 60 * time.Second
 // vault is already served while these run.
 const attachedWarmConcurrency = 2
 
+// staleRebuildRetryInterval spaces the attempts to replace rows another build
+// wrote. The rows keep serving meanwhile, so a failed attempt is not urgent, and
+// each one reads a whole vault.
+const staleRebuildRetryInterval = time.Minute
+
 // decisionsDirDefault is the directory decision record pages live in. vault-cli's
 // config carries no decisions dir, so an attached vault uses the same convention
 // the --decisions-dir flag defaults to.
@@ -346,6 +351,7 @@ func (a *application) attachedWarmAndRefresh(
 	extra attachedVault,
 	build string,
 	warmSem chan struct{},
+	warmed chan<- struct{},
 ) run.Func {
 	return func(ctx context.Context) error {
 		state, stateErr := vaultapi.ScanPageState(ctx, extra.cfg)
@@ -367,11 +373,69 @@ func (a *application) attachedWarmAndRefresh(
 		}
 		warmErr := vaultapi.WarmOrBuild(ctx, extra.index, extra.store, extra.snapshots, build)
 		<-warmSem
+		warmed <- struct{}{}
 		if warmErr != nil {
 			glog.Warningf("%s: %v", vaultapi.UnavailableLine(extra.cfg.VaultName), warmErr)
 		}
 		return a.attachedRefresh(extra)(ctx)
 	}
+}
+
+// rebuildStaleIndexes replaces the rows of every index that warmed from another
+// build's snapshot, one vault at a time. It waits until every attached vault has
+// warmed: a rebuild reads a whole vault, and competing with the snapshot loads
+// would delay the moment the other vaults are served at all.
+//
+// It returns only when ctx ends, because the first runner to finish stops the
+// process.
+func rebuildStaleIndexes(
+	index *vaultapi.Index,
+	store storage.PageStorage,
+	attached []attachedVault,
+	warmed <-chan struct{},
+	retryInterval time.Duration,
+) run.Func {
+	return func(ctx context.Context) error {
+		for range attached {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-warmed:
+			}
+		}
+		for {
+			pending := rebuildStale(ctx, index, store)
+			for _, extra := range attached {
+				pending = rebuildStale(ctx, extra.index, extra.store) || pending
+			}
+			if !pending {
+				<-ctx.Done()
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(retryInterval):
+			}
+		}
+	}
+}
+
+// rebuildStale rebuilds one index if it serves another build's rows, and reports
+// whether it still does afterwards. A failure leaves the served rows in place, so
+// it is logged and retried rather than reported as an outage.
+func rebuildStale(ctx context.Context, index *vaultapi.Index, store storage.PageStorage) bool {
+	if ctx.Err() != nil || index.StaleBuild() == "" {
+		return false
+	}
+	if err := index.RebuildStale(ctx, store); err != nil {
+		glog.Warningf(
+			"index rebuild failed for %s, still serving the saved index: %v",
+			index.VaultName(),
+			err,
+		)
+	}
+	return index.StaleBuild() != ""
 }
 
 // refreshLinks keeps every vault's page/link index current. The first tick
@@ -1136,13 +1200,16 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	glog.V(1).Infof("boot gate opened: first index published")
 
 	warmSem := make(chan struct{}, attachedWarmConcurrency)
+	// Buffered for every attached vault, so reporting a warm vault never blocks.
+	warmed := make(chan struct{}, len(attached))
 	runners := []run.Func{
 		a.refresh(index, store, feed, baselineStore),
 		a.publishTaskEvents(taskPublisher),
 		a.refreshLinks(links),
+		rebuildStaleIndexes(index, store, attached, warmed, staleRebuildRetryInterval),
 	}
 	for _, extra := range attached {
-		runners = append(runners, a.attachedWarmAndRefresh(extra, build, warmSem))
+		runners = append(runners, a.attachedWarmAndRefresh(extra, build, warmSem, warmed))
 	}
 	if a.IndexSnapshotDir != "" && build != "" {
 		runners = append(runners, a.persistIndexSnapshots(index, snapshots, attached, build))
