@@ -59,31 +59,58 @@ func (i *Index) RebuildStale(ctx context.Context, store storage.PageStorage) err
 	if err := replacement.catchUp(ctx, store); err != nil {
 		return err
 	}
-	for attempt := 0; attempt < maxAdoptAttempts; attempt++ {
-		if i.StaleBuild() == "" {
-			glog.Infof(
-				"index rebuild discarded for %s: another full build already replaced the rows",
-				i.cfg.VaultName,
-			)
-			return nil
-		}
+	outcome, err := retryAdopt(ctx, func() (adoptOutcome, error) {
+		return i.catchUpAndAdopt(ctx, store, replacement)
+	})
+	if err != nil {
+		return err
+	}
+	if outcome == adoptSuperseded {
+		glog.Infof(
+			"index rebuild discarded for %s: another full build already replaced the rows",
+			i.cfg.VaultName,
+		)
+		return nil
+	}
+	glog.Infof(
+		"index rebuild swapped in for %s, took=%s",
+		i.cfg.VaultName,
+		time.Since(start).Round(time.Millisecond),
+	)
+	return nil
+}
+
+// adoptOutcome is what one attempt to swap a replacement in came to.
+type adoptOutcome int
+
+const (
+	// adoptRaced means a write reached the served index during the catch-up, so
+	// the attempt has to be repeated.
+	adoptRaced adoptOutcome = iota
+	// adoptDone means the replacement is being served.
+	adoptDone
+	// adoptSuperseded means another full build replaced the stale rows first, so
+	// the replacement is not needed.
+	adoptSuperseded
+)
+
+// retryAdopt repeats attempt while it is raced, up to maxAdoptAttempts times. A
+// replacement that is superseded ends it without an error on any attempt,
+// including the last: the rows it was built to replace are gone.
+func retryAdopt(
+	ctx context.Context,
+	attempt func() (adoptOutcome, error),
+) (adoptOutcome, error) {
+	for n := 0; n < maxAdoptAttempts; n++ {
 		if err := ctx.Err(); err != nil {
-			return errors.Wrap(ctx, err, "swap in replacement index")
+			return adoptRaced, errors.Wrap(ctx, err, "swap in replacement index")
 		}
-		adopted, err := i.catchUpAndAdopt(ctx, store, replacement)
-		if err != nil {
-			return err
-		}
-		if adopted {
-			glog.Infof(
-				"index rebuild swapped in for %s, took=%s",
-				i.cfg.VaultName,
-				time.Since(start).Round(time.Millisecond),
-			)
-			return nil
+		outcome, err := attempt()
+		if err != nil || outcome != adoptRaced {
+			return outcome, err
 		}
 	}
-	return errors.Errorf(
+	return adoptRaced, errors.Errorf(
 		ctx,
 		"replacement index not swapped in: a write landed during each of %d catch-ups",
 		maxAdoptAttempts,
@@ -112,19 +139,20 @@ func (i *Index) catchUpAndAdopt(
 	ctx context.Context,
 	store storage.PageStorage,
 	replacement *Index,
-) (bool, error) {
+) (adoptOutcome, error) {
 	i.buildMu.Lock()
 	defer i.buildMu.Unlock()
 	if i.StaleBuild() == "" {
-		// Another full build published while this waited for the lock. The caller's
-		// next check sees that and reports it.
-		return false, nil
+		return adoptSuperseded, nil
 	}
 	generation := i.currentGeneration()
 	if err := replacement.catchUp(ctx, store); err != nil {
-		return false, err
+		return adoptRaced, err
 	}
-	return i.adopt(replacement, generation), nil
+	if !i.adopt(replacement, generation) {
+		return adoptRaced, nil
+	}
+	return adoptDone, nil
 }
 
 // adopt moves the replacement's rows into this index if no write committed since
