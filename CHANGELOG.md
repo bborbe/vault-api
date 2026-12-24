@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.96.3
 
 - perf: **the task-list part buffer is pre-sized from the previous row set, so a rebuild appends cached rows instead of growing and recopying the buffer row by row.** `listCache.marshalTaskPartRows` allocates its buffer with `partBufferCapacity`, which sums the cached body size of every row the previous set holds (a changed row is still about that size) and estimates a row without a cached body from the projection (256 B projected, 1024 B full), covering only the rows the build appends so a filtered query does not reserve the whole row set. The v0.96.2 live profile (19:55:30–19:58:35 CET, pid 41267, 180.80 s) measured `runtime.growslice` 0.83 s = 0.46 % and `runtime.memmove` 0.72 s = 0.40 % of one core inside the `(*listCache).appendRow` subtree, 83 % of the growth under `appendReusedRow`. Change set: `pkg/handler/list_cache.go`, `pkg/handler/list_cache_row_cache_internal_test.go`, `CHANGELOG.md`. Task: 106e7496-187a-4753-b597-88ff17f084ec
 
