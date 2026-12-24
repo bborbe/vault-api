@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.96.2
 
 - perf: **task-list rows are written by a direct JSON encoder instead of `encoding/json.Marshal`, so a cache miss no longer builds a projected map, runs the reflection marshaler and clones its buffer.** `appendTaskRowJSON` (`pkg/handler/list_cache_row_encode.go`) writes the full `TaskItem` in struct order (honouring `omitempty`) and a projected row in sorted field-name order straight into the row's own buffer, byte-for-byte what `json.Marshal` produces; plain strings take a verbatim fast path and anything needing escaping falls back to `encoding/json`, and a field without its own case falls back to `encoding/json` so a new row field is still served. `appendReusedRow` splices a fresh `updated_at` with the same direct time formatter instead of `json.Marshal`. The v0.96.1 live profile (15:15:35–15:18:35 CET, pid 65853, 180.50 s) measured `encoding/json.Marshal` under `(*listCache).appendRow` at 0.44 s = 44 samples (of 0.67 s total, 0.30 s of it `bytes.Clone`). Change set: `pkg/handler/list_cache.go`, `pkg/handler/list_cache_row_encode.go`, `pkg/handler/list_cache_row_encode_internal_test.go`, `CHANGELOG.md`. Task: 106e7496-187a-4753-b597-88ff17f084ec
 
