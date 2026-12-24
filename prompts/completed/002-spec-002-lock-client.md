@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [002-task-file-lock]
+summary: 'Implemented and verified the git-rest lock client (LockClient: TakeLock, ReadLock, ReleaseLock) with wire types, relayed LockError vs ErrLockUpstream classification, gateway headers, per-call timeouts, write-stall tracker opt-in, Ginkgo tests, and CHANGELOG entry.'
+execution_id: 81be29ac-6305-5f00-ad95-836521a8307f-exec-002-spec-002-lock-client
+dark-factory-version: dev
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:38:57Z"
+started: "2026-12-24T09:12:12Z"
+completed: "2026-12-24T09:19:42Z"
 ---
 
 # Git-rest lock client
