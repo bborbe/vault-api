@@ -55,6 +55,9 @@ type IndexSnapshotHeader struct {
 	// refresh diffs from on a warm start.
 	IndexedHead string
 	SavedAt     time.Time
+	// LockEnabled records the lock-field setting the rows were projected under, so
+	// a snapshot written with the feature on is never reused with it off.
+	LockEnabled bool
 }
 
 // IndexSnapshotPage is one page a refresh last applied from the working tree.
@@ -128,6 +131,7 @@ func (i *Index) ExportSnapshot(
 			TopicsDir:   i.cfg.TopicsDir,
 			IndexedHead: i.indexedHead,
 			SavedAt:     now,
+			LockEnabled: i.cfg.LockEnabled,
 		},
 		Body: IndexSnapshotBody{
 			Tasks:         append([]TaskItem(nil), i.tasks...),
@@ -183,6 +187,12 @@ func (i *Index) ValidateSnapshotHeader(
 		)
 	case header.IndexedHead == "":
 		return reject("no indexed head")
+	case header.LockEnabled != i.cfg.LockEnabled:
+		return reject(
+			"lock enabled %t, want %t",
+			header.LockEnabled,
+			i.cfg.LockEnabled,
+		)
 	}
 	return nil
 }

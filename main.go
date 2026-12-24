@@ -321,6 +321,7 @@ func (a *application) attachedVaults(
 			TopicsDir:     vault.GetTopicsDir(),
 			ObjectivesDir: vault.GetObjectivesDir(),
 			DecisionsDir:  decisionsDirDefault,
+			LockEnabled:   a.LockEnabled,
 		}
 		storageConfig := storage.DefaultConfig()
 		storageConfig.TasksDir = cfg.TasksDir
@@ -1001,6 +1002,7 @@ func (a *application) newIndex(metrics vaultapi.Metrics) *vaultapi.Index {
 		DecisionsDir:  a.DecisionsDir,
 		DailyDir:      a.DailyDir,
 		StaleAfter:    a.StaleAfter.Duration(),
+		LockEnabled:   a.LockEnabled,
 	}, metrics)
 }
 

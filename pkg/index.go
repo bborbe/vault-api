@@ -55,6 +55,9 @@ type Config struct {
 	// working tree's last fetch from its remote. Zero disables the rule, which is
 	// what a caller serving a tree nothing fetches (a plain clone) wants.
 	StaleAfter time.Duration
+	// LockEnabled, when true, projects the five lock fields onto task rows and
+	// serves them from the live-lock list accessor; false projects nothing.
+	LockEnabled bool
 }
 
 // TaskFilter narrows a task list. Empty fields are ignored; a query with no
@@ -1727,6 +1730,7 @@ func (i *Index) taskItem(
 		OpenQuestions:   nonNilOpenQuestions(openQuestions),
 	}
 	applyTaskRecordAndSweepFields(&item, task, body)
+	i.applyLockFields(&item, task)
 	return item, "", true
 }
 
@@ -1908,7 +1912,7 @@ func (i *Index) degradedTaskItemFromContent(
 			phaseRaw = rawPhase
 		}
 	}
-	return TaskItem{
+	item := TaskItem{
 		ID:             name,
 		Title:          name,
 		Path:           relPath(root, path),
@@ -1924,7 +1928,9 @@ func (i *Index) degradedTaskItemFromContent(
 		BlockedBy:      []string{},
 		Degraded:       true,
 		DegradedReason: "unparseable frontmatter",
-	}, true
+	}
+	i.applyDegradedLockFields(&item, fields, string(content))
+	return item, true
 }
 
 // frontmatterPhaseSet reports whether a degraded page's `phase:` line carries a
@@ -3473,6 +3479,47 @@ func (i *Index) Head() string {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.head
+}
+
+// LiveLocks returns the primary index's live lock rows at now, sorted by path.
+// Only rows whose lock_id is non-empty are considered; a row whose
+// lock_valid_until is absent or unparseable is live (fail closed). lock_keys is
+// always non-nil. It reads only this index's own task slice — never attached
+// vaults, git-rest or disk.
+func (i *Index) LiveLocks(now time.Time) []LockItem {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	locks := make([]LockItem, 0)
+	for _, task := range i.tasks {
+		if !LockLive(task.LockID, task.LockValidUntil, now) {
+			continue
+		}
+		keys := make([]string, len(task.LockKeys))
+		copy(keys, task.LockKeys)
+		locks = append(locks, LockItem{
+			TaskID:         task.ID,
+			Title:          task.Title,
+			Path:           task.Path,
+			LockCluster:    task.LockCluster,
+			LockJob:        task.LockJob,
+			LockID:         task.LockID,
+			LockValidUntil: task.LockValidUntil,
+			LockKeys:       keys,
+		})
+	}
+	sort.Slice(locks, func(a, b int) bool {
+		return locks[a].Path < locks[b].Path
+	})
+	return locks
+}
+
+// LastConfirmed returns the instant the index was last confirmed to match the
+// working tree — the instant index_age_seconds counts from. Zero before the
+// first build.
+func (i *Index) LastConfirmed() time.Time {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.verifiedAt
 }
 
 // IndexedHead returns the commit the index CONTENT corresponds to — the base the

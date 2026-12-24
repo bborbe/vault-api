@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [002-task-file-lock]
+summary: Projected the five lock fields onto indexed task rows only when enabled, served GET /api/v1/locks from the primary index with fail-closed liveness and envelope metadata, persisted the lock setting in snapshots, and added full tests, golden output, README and CHANGELOG updates.
+execution_id: 81be29ac-6305-5f00-ad95-836521a8307f-exec-004-spec-002-lock-list
+dark-factory-version: dev
 created: "2026-12-23T22:45:00Z"
 queued: "2026-12-23T21:39:09Z"
+started: "2026-12-24T09:34:56Z"
+completed: "2026-12-24T09:46:18Z"
 ---
 
 # Live-lock list and index lock projection

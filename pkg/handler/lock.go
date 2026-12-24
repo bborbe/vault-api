@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bborbe/errors"
+	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 	"github.com/gorilla/mux"
 
@@ -80,12 +81,56 @@ type lockReleaseResponse struct {
 	HeadSHA string `json:"head_sha"`
 }
 
+// LockListResponse is the body of GET /api/v1/locks.
+type LockListResponse struct {
+	Items           []vaultapi.LockItem `json:"items"`
+	Total           int                 `json:"total"`
+	Vault           string              `json:"vault"`
+	Head            string              `json:"head"`
+	IndexAgeSeconds int64               `json:"index_age_seconds"`
+	AsOf            string              `json:"as_of"`
+}
+
 // registerLockRoutes registers the task-file lock routes. They sit under the
 // existing /api/v1 subrouter, so the gateway-secret middleware applies unchanged.
 func registerLockRoutes(api *mux.Router, deps writeDeps) {
 	api.Path("/tasks/{id}/lock").Methods(http.MethodPost).HandlerFunc(handleTakeLock(deps))
 	api.Path("/tasks/{id}/lock").Methods(http.MethodGet).HandlerFunc(handleCheckLock(deps))
 	api.Path("/tasks/{id}/lock").Methods(http.MethodDelete).HandlerFunc(handleReleaseLock(deps))
+	api.Path("/locks").Methods(http.MethodGet).HandlerFunc(handleListLocks(deps.index, deps.clock))
+}
+
+// handleListLocks serves GET /api/v1/locks from the primary index: no git-rest
+// call, no per-request disk read and no query parameters.
+func handleListLocks(
+	index *vaultapi.Index,
+	clock libtime.CurrentDateTime,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		now := clock.Now().Time()
+		items := index.LiveLocks(now)
+		if items == nil {
+			items = []vaultapi.LockItem{}
+		}
+		asOf := index.LastConfirmed()
+		var age int64
+		asOfString := ""
+		if !asOf.IsZero() {
+			age = int64(now.Sub(asOf).Seconds())
+			if age < 0 {
+				age = 0
+			}
+			asOfString = asOf.UTC().Format(time.RFC3339)
+		}
+		writeJSON(w, http.StatusOK, LockListResponse{
+			Items:           items,
+			Total:           len(items),
+			Vault:           index.VaultName(),
+			Head:            index.Head(),
+			IndexAgeSeconds: age,
+			AsOf:            asOfString,
+		})
+	}
 }
 
 // resolveLockTask resolves a task id through the primary index and accepts only

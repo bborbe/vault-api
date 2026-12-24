@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"time"
@@ -769,5 +770,285 @@ var _ = Describe("Lock handlers", func() {
 		Expect(recorder.Code).To(Equal(http.StatusConflict))
 		Expect(recorder.Body.String()).To(Equal(answer))
 		Expect(stderrors.Is(client.takeErr, gitrest.ErrLockUpstream)).To(BeFalse())
+	})
+})
+
+// lockOffFixtureTask is the deterministic pre-change fixture page carrying the
+// five lock fields, pinned so updated_at is stable in the golden comparison.
+const lockOffFixtureTask = "---\n" +
+	"task_identifier: task-1\n" +
+	"status: in_progress\n" +
+	"phase: execution\n" +
+	"lock_cluster: nukeprod\n" +
+	"lock_job: job-1\n" +
+	"lock_id: lock-1\n" +
+	"lock_valid_until: 2026-12-25T12:00:00Z\n" +
+	"lock_keys:\n" +
+	"    - task/task-1\n" +
+	"    - pr/Seibert-Data/agent/60\n" +
+	"    - repo/Seibert-Data/agent\n" +
+	"---\n\nBody\n"
+
+// newLockOffGoldenFixture builds the deterministic one-task vault the golden
+// file was generated from, with pinned mtimes and a fixed injected clock.
+func newLockOffGoldenFixture(
+	ctx context.Context,
+) (*vaultapi.Index, string, libtime.CurrentDateTime) {
+	root := GinkgoT().TempDir()
+	tasksDir := filepath.Join(root, "25 Tasks")
+	Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+	Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
+	alphaPath := filepath.Join(tasksDir, "Alpha.md")
+	Expect(os.WriteFile(alphaPath, []byte(lockOffFixtureTask), 0o600)).To(Succeed())
+	pinned := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	Expect(os.Chtimes(alphaPath, pinned, pinned)).To(Succeed())
+	index := vaultapi.NewIndex(vaultapi.Config{
+		VaultPath:   root,
+		VaultName:   "test",
+		TasksDir:    "25 Tasks",
+		GoalsDir:    "24 Goals",
+		LockEnabled: false,
+	}, fakeMetrics{})
+	Expect(index.Build(ctx, newTestStore())).To(Succeed())
+	clock := libtime.NewCurrentDateTime()
+	clock.SetNow(libtime.NewDateTime(2026, 12, 24, 12, 0, 0, 0, time.UTC))
+	return index, root, clock
+}
+
+func initLockTestGitRepo(vaultPath string) {
+	run := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", vaultPath}, args...)...)
+		out, err := cmd.CombinedOutput()
+		Expect(err).To(BeNil(), "git %v: %s", args, string(out))
+	}
+	run("init", "-q")
+	run("config", "user.email", "test@local")
+	run("config", "user.name", "test")
+	run("add", "-A")
+	run("commit", "-qm", "seed")
+}
+
+var _ = Describe("Lock list", func() {
+	const secret = "test-secret"
+
+	var (
+		ctx       context.Context
+		vaultPath string
+		tasksDir  string
+		clock     libtime.CurrentDateTime
+		client    *fakeLockClient
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		client = &fakeLockClient{}
+	})
+
+	callRouter := func(
+		router http.Handler,
+		method, target string,
+	) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, target, nil)
+		request.Header.Set("X-Gateway-Secret", secret)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	Describe("AC3 live-lock list", func() {
+		const offset = 90 * time.Second
+
+		var index *vaultapi.Index
+
+		BeforeEach(func() {
+			vaultPath = GinkgoT().TempDir()
+			tasksDir = filepath.Join(vaultPath, "25 Tasks")
+			Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+
+			base := time.Now().UTC().Truncate(time.Second).Add(offset)
+			writeTask := func(name, frontmatter string) {
+				Expect(os.WriteFile(
+					filepath.Join(tasksDir, name+".md"),
+					[]byte("---\n"+frontmatter+"---\n\nBody\n"),
+					0o600,
+				)).To(Succeed())
+			}
+			writeTask("LiveLock", "task_identifier: live-lock\n"+
+				"status: in_progress\nphase: execution\n"+
+				"lock_cluster: nukeprod\nlock_job: job-live\n"+
+				"lock_id: lock-live\n"+
+				"lock_valid_until: "+base.Add(5*time.Minute).Format(time.RFC3339)+"\n"+
+				"lock_keys:\n"+
+				"    - task/live-lock\n"+
+				"    - pr/Seibert-Data/agent/60\n"+
+				"    - repo/Seibert-Data/agent\n")
+			writeTask("EndedLock", "task_identifier: ended-lock\n"+
+				"status: in_progress\nphase: execution\n"+
+				"lock_cluster: nukeprod\nlock_job: job-ended\n"+
+				"lock_id: lock-ended\n"+
+				"lock_valid_until: "+base.Add(-5*time.Minute).Format(time.RFC3339)+"\n")
+			writeTask("MarginLock", "task_identifier: margin-lock\n"+
+				"status: in_progress\nphase: execution\n"+
+				"lock_cluster: nukeprod\nlock_job: job-margin\n"+
+				"lock_id: lock-margin\n"+
+				"lock_valid_until: "+base.Add(-1*time.Minute).Format(time.RFC3339)+"\n")
+			writeTask("BadExpiryLock", "task_identifier: bad-expiry-lock\n"+
+				"status: in_progress\nphase: execution\n"+
+				"lock_cluster: nukeprod\nlock_job: job-bad\n"+
+				"lock_id: lock-bad\nlock_valid_until: not-a-time\n")
+			writeTask("NoExpiryLock", "task_identifier: no-expiry-lock\n"+
+				"status: in_progress\nphase: execution\n"+
+				"lock_cluster: nukeprod\nlock_job: job-no-expiry\n"+
+				"lock_id: lock-no-expiry\n")
+			writeTask("Unlocked", "task_identifier: unlocked\n"+
+				"status: in_progress\nphase: execution\n")
+
+			initLockTestGitRepo(vaultPath)
+
+			index = vaultapi.NewIndex(vaultapi.Config{
+				VaultPath:   vaultPath,
+				VaultName:   "test",
+				TasksDir:    "25 Tasks",
+				GoalsDir:    "24 Goals",
+				LockEnabled: true,
+			}, fakeMetrics{})
+			Expect(index.Build(ctx, newTestStore())).To(Succeed())
+			clock = libtime.NewCurrentDateTime()
+			clock.SetNow(libtime.DateTime(index.LastConfirmed().Add(offset)))
+		})
+
+		It("returns only live locks with keys and a truthful envelope", func() {
+			router := handler.NewHandlerWithLocks(
+				ctx, index, newTestStore(), secret, vaultPath, "25 Tasks", "test",
+				&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+				handler.LockDeps{Enabled: true, Client: client},
+			)
+			recorder := callRouter(router, http.MethodGet, "/api/v1/locks")
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+
+			var body handler.LockListResponse
+			Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+			Expect(body.Total).To(Equal(4))
+			Expect(body.Items).To(HaveLen(4))
+			Expect(body.Vault).To(Equal("test"))
+			Expect(body.Head).To(Equal(index.Head()))
+			Expect(body.Head).NotTo(BeEmpty())
+			now := clock.Now().Time()
+			expectedAge := int64(
+				now.Truncate(time.Second).
+					Sub(index.LastConfirmed().Truncate(time.Second)).
+					Seconds(),
+			)
+			Expect(body.IndexAgeSeconds).To(Equal(expectedAge))
+			Expect(body.IndexAgeSeconds).To(Equal(int64(offset.Seconds())))
+			Expect(body.AsOf).To(Equal(index.LastConfirmed().UTC().Format(time.RFC3339)))
+
+			paths := make([]string, 0, len(body.Items))
+			for _, item := range body.Items {
+				paths = append(paths, item.Path)
+			}
+			Expect(paths).To(Equal([]string{
+				"25 Tasks/BadExpiryLock.md",
+				"25 Tasks/LiveLock.md",
+				"25 Tasks/MarginLock.md",
+				"25 Tasks/NoExpiryLock.md",
+			}))
+
+			live := body.Items[1]
+			Expect(live.TaskID).To(Equal("live-lock"))
+			Expect(live.Title).To(Equal("LiveLock"))
+			Expect(live.Path).To(Equal("25 Tasks/LiveLock.md"))
+			Expect(live.LockCluster).To(Equal("nukeprod"))
+			Expect(live.LockJob).To(Equal("job-live"))
+			Expect(live.LockID).To(Equal("lock-live"))
+			Expect(live.LockValidUntil).NotTo(BeEmpty())
+			Expect(live.LockKeys).To(Equal([]string{
+				"task/live-lock",
+				"pr/Seibert-Data/agent/60",
+				"repo/Seibert-Data/agent",
+			}))
+
+			var raw struct {
+				Items []map[string]any `json:"items"`
+			}
+			Expect(json.Unmarshal(recorder.Body.Bytes(), &raw)).To(Succeed())
+			for _, item := range raw.Items {
+				for _, key := range []string{
+					"task_id", "title", "path", "lock_cluster", "lock_job",
+					"lock_id", "lock_valid_until", "lock_keys",
+				} {
+					Expect(item).To(HaveKey(key))
+				}
+			}
+			Expect(client.calls).To(BeZero())
+		})
+	})
+
+	Describe("AC4 golden and default config", func() {
+		It("keeps the task list output identical to the golden when disabled", func() {
+			index, root, clock := newLockOffGoldenFixture(ctx)
+			router := handler.NewHandler(
+				ctx, index, newTestStore(), secret, root, "25 Tasks", "test",
+				&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+			)
+			recorder := callRouter(router, http.MethodGet, "/api/v1/tasks")
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+
+			goldenBytes, err := os.ReadFile(
+				filepath.Join("testdata", "lock-off-task-list.json"),
+			)
+			Expect(err).To(BeNil())
+
+			var actual, golden map[string]any
+			Expect(json.Unmarshal(recorder.Body.Bytes(), &actual)).To(Succeed())
+			Expect(json.Unmarshal(goldenBytes, &golden)).To(Succeed())
+			actual["index_age_seconds"] = float64(0)
+			golden["index_age_seconds"] = float64(0)
+			Expect(actual).To(Equal(golden))
+
+			items, ok := actual["items"].([]any)
+			Expect(ok).To(BeTrue())
+			Expect(items).To(HaveLen(1))
+			row, ok := items[0].(map[string]any)
+			Expect(ok).To(BeTrue())
+			for key := range row {
+				Expect(key).NotTo(HavePrefix("lock_"))
+			}
+		})
+
+		It("answers 404 on every lock route with default config and no client call", func() {
+			index, root, clock := newLockOffGoldenFixture(ctx)
+			router := handler.NewHandler(
+				ctx, index, newTestStore(), secret, root, "25 Tasks", "test",
+				&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+			)
+			for _, tc := range []struct{ method, target string }{
+				{http.MethodPost, "/api/v1/tasks/task-1/lock"},
+				{http.MethodGet, "/api/v1/tasks/task-1/lock"},
+				{http.MethodDelete, "/api/v1/tasks/task-1/lock"},
+				{http.MethodGet, "/api/v1/locks"},
+			} {
+				recorder := callRouter(router, tc.method, tc.target)
+				Expect(recorder.Code).To(Equal(http.StatusNotFound))
+			}
+			Expect(client.calls).To(BeZero())
+
+			disabledRouter := handler.NewHandlerWithLocks(
+				ctx, index, newTestStore(), secret, root, "25 Tasks", "test",
+				&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+				handler.LockDeps{Enabled: false, Client: client},
+			)
+			for _, tc := range []struct{ method, target string }{
+				{http.MethodPost, "/api/v1/tasks/task-1/lock"},
+				{http.MethodGet, "/api/v1/tasks/task-1/lock"},
+				{http.MethodDelete, "/api/v1/tasks/task-1/lock"},
+				{http.MethodGet, "/api/v1/locks"},
+			} {
+				recorder := callRouter(disabledRouter, tc.method, tc.target)
+				Expect(recorder.Code).To(Equal(http.StatusNotFound))
+			}
+			Expect(client.calls).To(BeZero())
+		})
 	})
 })
