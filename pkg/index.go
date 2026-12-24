@@ -150,6 +150,15 @@ type Index struct {
 	// leaves the previous data in place and clears this, so the read path keeps
 	// serving while Readiness reports the index unusable.
 	built bool
+	// buildFailed records that the last build failed, so Readiness can tell a
+	// vault that is still being indexed for the first time (not built, nothing
+	// failed) from one that cannot be read. Cleared wherever built is set.
+	buildFailed bool
+	// staleBuild names the build whose persisted rows this index is serving, and
+	// is empty once the rows are this build's own. Rows with the same layout can
+	// still have been computed by older code, so they are served only until
+	// RebuildStale replaces them, and never exported meanwhile. Guarded by mu.
+	staleBuild string
 	// scanUnavailable records that the last page scan failed with a permission
 	// error. A scan that cannot read the tree leaves the last-good index in place
 	// (built stays true), so without this flag Readiness().UnavailableVaults names
@@ -390,7 +399,7 @@ func NewListVersion(generations ...uint64) ListVersion {
 
 // ListVersion snapshots the generation of this index and every attached vault,
 // primary first. It reads the attached list under this index's read lock, on the
-// same lock order as unavailableAttached: this index first, then each attached.
+// same lock order as unservedAttached: this index first, then each attached.
 func (i *Index) ListVersion() ListVersion {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
@@ -856,6 +865,8 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.head = snap.head
 	i.indexedHead = snap.head
 	i.built = true
+	i.buildFailed = false
+	i.staleBuild = ""
 	i.mu.Unlock()
 	// Published after the lock is released, like every other change: a
 	// subscriber that blocks on its own channel must not hold the index's lock.
@@ -864,27 +875,33 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	// through this stream — so without the delta the board keeps serving the
 	// pre-rebuild card and a task write can go unannounced entirely.
 	if hadPublishedSet {
-		events, resync := rebuildDeltaEvents(
+		i.publishRebuildDelta(rebuildDeltaEvents(
 			previousTasks,
 			result.tasks,
 			previousGoals,
 			result.goals,
 			previousTopics,
 			result.topics,
-		)
-		// A bulk rewrite — a checkout or a merge in the vault — moves every page's
-		// mtime, which is the row's UpdatedAt, so the delta would announce the whole
-		// vault. One resync is the same information at a bounded cost, and it keeps
-		// the stream from flushing every consumer's replay buffer.
-		if resync {
-			i.PublishResync()
-		} else {
-			for _, ev := range events {
-				i.publishChange(ev)
-			}
-		}
+		))
 	}
 	return true
+}
+
+// publishRebuildDelta announces what a swapped-in set changed. It is called after
+// the index lock is released, like every other change.
+//
+// A bulk rewrite — a checkout or a merge in the vault — moves every page's mtime,
+// which is the row's UpdatedAt, so the delta would announce the whole vault. One
+// resync is the same information at a bounded cost, and it keeps the stream from
+// flushing every consumer's replay buffer.
+func (i *Index) publishRebuildDelta(events []stream.Event, resync bool) {
+	if resync {
+		i.PublishResync()
+		return
+	}
+	for _, ev := range events {
+		i.publishChange(ev)
+	}
 }
 
 // markUnbuilt records that the last build failed. It deliberately leaves
@@ -894,6 +911,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 func (i *Index) markUnbuilt() {
 	i.mu.Lock()
 	i.built = false
+	i.buildFailed = true
 	i.mu.Unlock()
 }
 
@@ -3223,7 +3241,7 @@ func (i *Index) Readiness() Readiness {
 		readiness.TreeAgeSeconds = &treeAge
 		readiness.Ready = readiness.Ready && i.fresh(treeAge)
 	}
-	readiness.UnavailableVaults = i.unavailableAttached()
+	readiness.UnavailableVaults, readiness.IndexingVaults = i.unservedAttached()
 	writeHealth := i.writeHealth
 	i.mu.RUnlock()
 
@@ -3448,18 +3466,24 @@ func (i *Index) attachedIndexes() []*Index {
 	return append([]*Index(nil), i.attached...)
 }
 
-// unavailableAttached names every attached vault whose last build did not
-// succeed, or whose last page scan failed with a permission error. Called under
-// i.mu's read lock, so it reads i.attached directly and asks each attached index
-// for its own state through that index's own lock.
-func (i *Index) unavailableAttached() []string {
-	var names []string
+// unservedAttached names every attached vault whose rows are missing or frozen,
+// split by whether anything went wrong: unavailable vaults failed their last build
+// or were denied their last page scan, indexing vaults are still waiting for their
+// first build. Called under i.mu's read lock, so it reads i.attached directly and
+// asks each attached index for its own state through that index's own lock.
+func (i *Index) unservedAttached() (unavailable []string, indexing []string) {
 	for _, extra := range i.attached {
-		if !extra.Built() || extra.ScanUnavailable() {
-			names = append(names, extra.cfg.VaultName)
+		extra.mu.RLock()
+		built, failed := extra.built, extra.buildFailed || extra.scanUnavailable
+		extra.mu.RUnlock()
+		switch {
+		case failed:
+			unavailable = append(unavailable, extra.cfg.VaultName)
+		case !built:
+			indexing = append(indexing, extra.cfg.VaultName)
 		}
 	}
-	return names
+	return unavailable, indexing
 }
 
 // fresh reports whether one age is inside the staleness window. A zero
@@ -3653,6 +3677,7 @@ func (i *Index) markRefreshed(head string) {
 	i.indexedHead = head
 	i.head = head
 	i.built = true
+	i.buildFailed = false
 	i.mu.Unlock()
 	// Verify restamps verifiedAt under its own lock, so a refresh adds no second
 	// time source to this file: the index is confirmed against the tree at this

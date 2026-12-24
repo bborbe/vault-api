@@ -166,7 +166,7 @@ var _ = Describe("Index snapshot", func() {
 			emptyStore := storage.NewPageStorage(storageConfig)
 			snap := &vaultapi.IndexSnapshot{
 				Header: vaultapi.IndexSnapshotHeader{
-					Format:      vaultapi.IndexSnapshotFormat,
+					Layout:      vaultapi.SnapshotLayout(),
 					Build:       build,
 					VaultName:   emptyCfg.VaultName,
 					VaultPath:   emptyCfg.VaultPath,
@@ -211,7 +211,7 @@ var _ = Describe("Index snapshot", func() {
 			placeholderStore := storage.NewPageStorage(storageConfig)
 			snap := &vaultapi.IndexSnapshot{
 				Header: vaultapi.IndexSnapshotHeader{
-					Format:      vaultapi.IndexSnapshotFormat,
+					Layout:      vaultapi.SnapshotLayout(),
 					Build:       build,
 					VaultName:   placeholderCfg.VaultName,
 					VaultPath:   placeholderCfg.VaultPath,
@@ -232,7 +232,7 @@ var _ = Describe("Index snapshot", func() {
 		It("rejects an empty snapshot for a vault whose pages exist at that commit", func() {
 			snap := &vaultapi.IndexSnapshot{
 				Header: vaultapi.IndexSnapshotHeader{
-					Format:      vaultapi.IndexSnapshotFormat,
+					Layout:      vaultapi.SnapshotLayout(),
 					Build:       build,
 					VaultName:   cfg.VaultName,
 					VaultPath:   cfg.VaultPath,
@@ -280,17 +280,24 @@ var _ = Describe("Index snapshot", func() {
 			expectFullBuild(snap)
 		})
 
-		It("(b) rejects a snapshot written in another format", func() {
+		It("(b) rejects a snapshot written in another row layout", func() {
 			snap := warmIndex()
 			poison(snap)
-			snap.Header.Format = vaultapi.IndexSnapshotFormat + 1
+			snap.Header.Layout = "0000000000000000"
 			expectFullBuild(snap)
 		})
 
-		It("(b) rejects a snapshot written by another build", func() {
+		It("(b) rejects a snapshot from before layouts were recorded", func() {
 			snap := warmIndex()
 			poison(snap)
-			snap.Header.Build = "v1.2.2+def"
+			snap.Header.Layout = ""
+			expectFullBuild(snap)
+		})
+
+		It("(b) rejects a snapshot that names no build", func() {
+			snap := warmIndex()
+			poison(snap)
+			snap.Header.Build = ""
 			expectFullBuild(snap)
 		})
 
@@ -356,6 +363,147 @@ var _ = Describe("Index snapshot", func() {
 				snap.Body.RefreshSeen = append(snap.Body.RefreshSeen, page)
 				expectFullBuild(snap)
 			}
+		})
+	})
+
+	Context("snapshot written by another build", func() {
+		const olderBuild = "v1.2.2+def"
+
+		var snapshots vaultapi.IndexSnapshotStore
+
+		snapshotFiles := func() []string {
+			files, err := filepath.Glob(filepath.Join(snapshotDir, "*.gob"))
+			Expect(err).To(BeNil())
+			return files
+		}
+
+		// outdated marks one row the way older code would have computed it, so the
+		// older build's rows are distinguishable from a full build's.
+		outdated := func() *vaultapi.IndexSnapshot {
+			snap := warmIndex()
+			snap.Header.Build = olderBuild
+			snap.Body.Tasks[0].Status = "computed-by-older-code"
+			return snap
+		}
+
+		upgraded := func() *vaultapi.Index {
+			Expect(snapshots.Save(ctx, outdated())).To(Succeed())
+			index := newIndex()
+			Expect(vaultapi.WarmOrBuild(ctx, index, store, snapshots, build)).To(Succeed())
+			return index
+		}
+
+		BeforeEach(func() {
+			snapshots = vaultapi.NewFileIndexSnapshotStore(snapshotDir, cfg.VaultName)
+		})
+
+		It("serves its rows at once and keeps the file", func() {
+			index := upgraded()
+
+			Expect(index.Built()).To(BeTrue())
+			Expect(index.StaleBuild()).To(Equal(olderBuild))
+			Expect(served(index).rows).To(HaveLen(taskCount))
+			Expect(
+				served(index).rows,
+			).To(ContainElement(ContainSubstring("computed-by-older-code")))
+			Expect(snapshotFiles()).To(HaveLen(1), "a restart mid-rebuild needs it")
+		})
+
+		It("never re-stamps the older build's rows as its own", func() {
+			index := upgraded()
+
+			_, _, ok := index.ExportSnapshot(build, time.Now())
+			Expect(ok).To(BeFalse())
+			vaultapi.SaveSnapshotIfChanged(
+				ctx,
+				index,
+				snapshots,
+				build,
+				vaultapi.IndexSnapshotKey{},
+			)
+
+			restarted := newIndex()
+			Expect(vaultapi.WarmOrBuild(ctx, restarted, store, snapshots, build)).To(Succeed())
+			Expect(restarted.StaleBuild()).To(Equal(olderBuild), "the rebuild is still owed")
+		})
+
+		It("replaces every row with a full build's and persists the result", func() {
+			index := upgraded()
+
+			Expect(index.RebuildStale(ctx, store)).To(Succeed())
+
+			Expect(index.StaleBuild()).To(BeEmpty())
+			Expect(served(index)).To(Equal(freshBuild()))
+			vaultapi.SaveSnapshotIfChanged(
+				ctx,
+				index,
+				snapshots,
+				build,
+				vaultapi.IndexSnapshotKey{},
+			)
+			restarted := newIndex()
+			Expect(vaultapi.WarmOrBuild(ctx, restarted, store, snapshots, build)).To(Succeed())
+			Expect(restarted.StaleBuild()).To(BeEmpty())
+			Expect(served(restarted)).To(Equal(freshBuild()))
+		})
+
+		It("keeps uncommitted edits, new pages and deletions across the swap", func() {
+			index := upgraded()
+			tasksDir := filepath.Join(vaultPath, "25 Tasks")
+			writeFile(tasksDir, "Task 05", taskPage("completed"))
+			writeFile(tasksDir, "Untracked", taskPage("next"))
+			Expect(os.Remove(filepath.Join(tasksDir, "Task 06.md"))).To(Succeed())
+
+			Expect(index.RebuildStale(ctx, store)).To(Succeed())
+
+			rows := served(index).rows
+			Expect(rows).To(HaveLen(taskCount))
+			Expect(rows).To(ContainElement(HaveSuffix("|completed|25 Tasks/Task 05.md")))
+			Expect(rows).To(ContainElement(HaveSuffix("|next|25 Tasks/Untracked.md")))
+			Expect(rows).NotTo(ContainElement(ContainSubstring("Task 06.md")))
+
+			// Reverting the edit is visible only through the carried-over refresh
+			// state: no diff names the page any more.
+			writeFile(tasksDir, "Task 05", taskPage("in_progress"))
+			_, _, err := index.RefreshChangedNoFingerprint(ctx, store)
+			Expect(err).To(BeNil())
+			Expect(served(index).rows).To(
+				ContainElement(HaveSuffix("|in_progress|25 Tasks/Task 05.md")),
+			)
+		})
+
+		It("announces the rows the rebuild changed", func() {
+			index := upgraded()
+			sink := &recordingSink{}
+			index.SetChangeSink(sink)
+
+			Expect(index.RebuildStale(ctx, store)).To(Succeed())
+
+			Expect(sink.events).NotTo(BeEmpty())
+		})
+
+		It("keeps serving the older rows when the rebuild fails", func() {
+			index := upgraded()
+			before := served(index)
+			hidden := vaultPath + "-hidden"
+			Expect(os.Rename(vaultPath, hidden)).To(Succeed())
+
+			Expect(index.RebuildStale(ctx, store)).NotTo(Succeed())
+
+			Expect(os.Rename(hidden, vaultPath)).To(Succeed())
+			Expect(index.Built()).To(BeTrue())
+			Expect(index.StaleBuild()).To(Equal(olderBuild))
+			Expect(served(index)).To(Equal(before))
+		})
+
+		It("does nothing for rows this build computed", func() {
+			index := newIndex()
+			Expect(index.Build(ctx, store)).To(Succeed())
+			published := index.Publishes()
+
+			Expect(index.RebuildStale(ctx, store)).To(Succeed())
+
+			Expect(index.Publishes()).To(Equal(published))
 		})
 	})
 

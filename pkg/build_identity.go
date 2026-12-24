@@ -10,9 +10,10 @@ import (
 	"github.com/bborbe/vault-api/pkg/version"
 )
 
-// BuildIdentity names the exact code this binary was built from. It keys the
-// persisted index: a snapshot written by any other build is discarded, because
-// the row types it encodes may have changed shape.
+// BuildIdentity names the exact code this binary was built from. It is stamped on
+// the persisted index: rows written by any other build are served only until a
+// full rebuild has replaced them, because the code that computed them may differ.
+// Whether they can be decoded at all is SnapshotLayout's question.
 //
 // A release tag is the identity on its own: it names a distinct build, and the
 // commit is appended only when the tree is clean. A goreleaser build reports

@@ -143,6 +143,36 @@ var _ = Describe("Index with attached vaults", func() {
 			To(Equal("vault=seibert-personal rows_source=unavailable"))
 	})
 
+	It("tells a vault still waiting for its first build from one that failed", func() {
+		root, err := os.MkdirTemp("", "vault-api-attached-indexing")
+		Expect(err).To(BeNil())
+		roots = append(roots, root)
+		cfg := vaultapi.Config{
+			VaultPath: filepath.Join(root, "vault"),
+			VaultName: "private-agent",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir = cfg.TasksDir, cfg.GoalsDir
+		store := storage.NewPageStorage(storageConfig)
+		waiting := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		primary.Attach(waiting)
+
+		Expect(primary.Readiness().IndexingVaults).To(ConsistOf("private-agent"))
+		Expect(primary.Readiness().UnavailableVaults).To(BeEmpty())
+
+		Expect(waiting.Build(ctx, store)).NotTo(Succeed())
+		Expect(primary.Readiness().IndexingVaults).To(BeEmpty())
+		Expect(primary.Readiness().UnavailableVaults).To(ConsistOf("private-agent"))
+
+		Expect(os.MkdirAll(filepath.Join(cfg.VaultPath, cfg.TasksDir), 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(cfg.VaultPath, cfg.GoalsDir), 0o700)).To(Succeed())
+		Expect(waiting.Build(ctx, store)).To(Succeed())
+		Expect(primary.Readiness().IndexingVaults).To(BeEmpty())
+		Expect(primary.Readiness().UnavailableVaults).To(BeEmpty())
+	})
+
 	It("reports a named vault's own readiness", func() {
 		good, root := newVaultIndex(ctx, "seibert-brogrammers", vaultapi.NewNoopMetrics())
 		roots = append(roots, root)

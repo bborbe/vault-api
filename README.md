@@ -86,7 +86,7 @@ The two ages are separate because they fail independently: a rebuild can fail on
 
 A stalled git-rest write path is a **separate signal, not a readiness failure**. `write_stall` (with `write_stall_reason`) is set in the `/readiness` body, the `vault_api_gitrest_write_stalled` gauge reads `1` (0 at boot) and a `git-rest write path stalled` warning line is logged when the stall crosses the threshold — `Ready` and the HTTP status are unaffected. Vault-api runs one replica per vault with its index in memory, so a 503 would drain the only Service endpoint and turn a git-rest slowdown into caller timeouts while the pod still serves reads. A round-trip counts as stalled when it ends at or above 8 s, times out, or is still in flight past 8 s; the signal reports stalled only once at least 3 stalled round-trips land inside the 60 s window, so one slow or timed-out call does not raise it. The stall stays reported for the 60 s window after the last stalled round-trip.
 
-`?vault=<name>` scopes the answer to one vault this instance serves: the primary when the name matches its own, otherwise the attached vault with that name. The named body is that vault's own readiness (the same fields, 200 or 503 by its own `ready`), which is how an attached vault's failure becomes visible: the unscoped primary body lists a failing attached vault only by name in `unavailable_vaults`, with no reason and no state fields. A name this instance does not serve answers `404 {"error":"unknown_vault","vault":"<name>"}`; an empty, repeated or comma-separated value answers `400 invalid_filter`, and an unknown query parameter answers `400 unknown_filter` — a typo that silently answered for the primary would read exactly like a healthy primary. The `pkg/snapshot.go` export-failure warning line names the failing vault (`vault=<name> index build reads the live working tree: cannot export HEAD …`), so an attached vault's export failure is identifiable in the log too.
+`?vault=<name>` scopes the answer to one vault this instance serves: the primary when the name matches its own, otherwise the attached vault with that name. The named body is that vault's own readiness (the same fields, 200 or 503 by its own `ready`), which is how an attached vault's failure becomes visible: the unscoped primary body lists a failing attached vault only by name in `unavailable_vaults`, with no reason and no state fields. A vault whose first build is still running and has not failed is listed in `indexing_vaults` instead: its rows are missing too, but nothing is broken. A name this instance does not serve answers `404 {"error":"unknown_vault","vault":"<name>"}`; an empty, repeated or comma-separated value answers `400 invalid_filter`, and an unknown query parameter answers `400 unknown_filter` — a typo that silently answered for the primary would read exactly like a healthy primary. The `pkg/snapshot.go` export-failure warning line names the failing vault (`vault=<name> index build reads the live working tree: cannot export HEAD …`), so an attached vault's export failure is identifiable in the log too.
 
 The inbound gate and the outbound git-rest credential are separate settings:
 
@@ -120,19 +120,27 @@ the same.
 
 `--index-snapshot-dir` / `INDEX_SNAPSHOT_DIR` keeps each vault's index across restarts,
 as one file per vault (`index-<vault>.gob`). Without it every start is a full build,
-during which the boot gate answers `503 {"status":"starting"}`. With it a restart of the
-**same build** loads the snapshot and re-reads only the pages the git diff since the
-snapshot's commit names.
+during which the boot gate answers `503 {"status":"starting"}`. With it a restart loads the
+snapshot and re-reads only the pages the git diff since the snapshot's commit names.
+
+After an **upgrade** the snapshot was written by another build. Its rows are served at once
+in the same way, and a full rebuild then replaces them in the background, one vault at a
+time, once every attached vault has loaded. Until the log says `index rebuild swapped in for
+<vault>`, rows can still carry values the older version computed. The file keeps the older
+build's stamp until then, so a restart mid-rebuild serves it again and still rebuilds.
 
 The snapshot is written whenever the published index changes (checked every minute) and
 once more on shutdown. It is used only when all of these hold; otherwise the log says
 `index snapshot discarded for <vault>, full build: <reason>`, the file is removed, and a
 full build runs:
 
-- it was written by this exact build — the release tag plus the commit Go stamps into the
-  binary. A build from a modified tree, or one with no VCS stamp, has no identity and never
-  persists. A new version therefore always starts from scratch;
-- its format version and vault configuration (name, path, page dirs) match;
+- its row layout matches. The layout key is derived from the persisted Go types, so a field
+  that is added, removed, renamed or retyped invalidates the file by itself, including one
+  that arrives with a vault-cli update;
+- it names the build that wrote it — the release tag plus the commit Go stamps into the
+  binary. A build from a modified tree, or one with no VCS stamp, has no identity and
+  neither writes nor reads snapshots;
+- its vault configuration (name, path, page dirs, lock setting) matches;
 - its commit still exists in the vault repository;
 - the change set since it names at most 20 % of the vault's pages.
 
