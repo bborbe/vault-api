@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault-cli/pkg/ops"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -419,3 +421,105 @@ func (s *archiveFailingStore) ReadPage(
 	}
 	return s.PageStorage.ReadPage(ctx, vaultPath, pagesDir, name)
 }
+
+var _ = Describe("Build root head", func() {
+	It("records the commit it exported on the build root", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-build-root")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(vaultPath, "25 Tasks", "Alpha.md"),
+			[]byte("---\nstatus: in_progress\n---\n\nAlpha\n"),
+			0o600,
+		)).To(Succeed())
+		runGitTestCmd(ctx, vaultPath, "init", "-q")
+		runGitTestCmd(ctx, vaultPath, "config", "user.email", "test@local")
+		runGitTestCmd(ctx, vaultPath, "config", "user.name", "test")
+		runGitTestCmd(ctx, vaultPath, "add", "-A")
+		runGitTestCmd(ctx, vaultPath, "commit", "-qm", "seed")
+		head := ResolveHead(vaultPath)
+		Expect(head).NotTo(BeEmpty())
+
+		index := NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		root, failure := index.buildRootFor(ctx, head)
+		Expect(failure).To(BeNil())
+		Expect(root.cleanup).NotTo(BeNil())
+		Expect(root.head).To(Equal(head))
+		root.cleanup()
+	})
+})
+
+func runGitTestCmd(ctx context.Context, dir string, args ...string) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	Expect(err).To(BeNil(), "git %v: %s", args, string(out))
+}
+
+var _ = Describe("Archive tasks dir normalisation", func() {
+	It("accepts a tasks dir with a leading ./ and builds the same path", func() {
+		dateDir, name, ok := parseArchivePath(
+			"./25 Tasks", "25 Tasks/archive/2026/12/01/Gamma.md",
+		)
+		Expect(ok).To(BeTrue())
+		Expect(dateDir).To(Equal("25 Tasks/archive/2026/12/01"))
+		Expect(name).To(Equal("Gamma"))
+		Expect(archivePath("./25 Tasks", "2026/12/01", "Gamma")).
+			To(Equal("25 Tasks/archive/2026/12/01/Gamma.md"))
+	})
+
+	It("classifies a watcher event for an archive page with a ./ tasks dir", func() {
+		index := NewIndex(Config{
+			VaultPath: "/tmp/vault",
+			VaultName: "test",
+			TasksDir:  "./25 Tasks",
+		}, NewNoopMetrics())
+		dateDir, name, archive, ignored := index.taskEventPath(ops.WatchEvent{
+			Event: "created",
+			Type:  "task",
+			Name:  "Gamma",
+			Path:  "25 Tasks/archive/2026/12/01/Gamma.md",
+		})
+		Expect(ignored).To(BeFalse())
+		Expect(archive).To(BeTrue())
+		Expect(dateDir).To(Equal("25 Tasks/archive/2026/12/01"))
+		Expect(name).To(Equal("Gamma"))
+	})
+
+	It("matches no archived row for an empty task type filter", func() {
+		empty := TaskItem{TaskType: ""}
+		Expect(taskMatchesFilter(empty, TaskFilter{TaskTypes: []string{""}})).To(BeFalse())
+		Expect(taskMatchesFilter(empty, TaskFilter{TaskTypes: []string{"llm"}})).To(BeFalse())
+		llm := TaskItem{TaskType: "llm"}
+		Expect(taskMatchesFilter(llm, TaskFilter{TaskTypes: []string{"llm"}})).To(BeTrue())
+	})
+
+	It("skips a symlinked archived page in the scan", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-archive-symlink")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		archiveDir := filepath.Join(vaultPath, "25 Tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		target := filepath.Join(vaultPath, "target.md")
+		Expect(os.WriteFile(
+			target, []byte("---\nstatus: completed\n---\n\nTarget\n"), 0o600,
+		)).To(Succeed())
+		Expect(os.Symlink(target, filepath.Join(archiveDir, "Link.md"))).To(Succeed())
+		index := NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+		}, NewNoopMetrics())
+		entries, _, err := index.scanArchive(ctx, vaultPath, "")
+		Expect(err).To(BeNil())
+		Expect(entries).To(BeEmpty())
+	})
+})

@@ -22,6 +22,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/handler"
 )
 
@@ -590,14 +591,14 @@ var _ = Describe("Archive not ready blocks every identifier write", func() {
 		}
 		Expect(fixture.writer.calls).To(BeEmpty())
 
-		// PUT content and PATCH do not write a task_identifier, so the archive
-		// guard does not block them.
+		// PUT content and a PATCH of an ordinary field do not write a
+		// task_identifier, so the archive guard does not block them.
 		put := fixture.call(http.MethodPut, "/api/v1/tasks/Alpha/content", `{"body":"new body\n"}`)
 		Expect(put.Code).To(Equal(http.StatusOK))
 		patch := fixture.call(
-			http.MethodPatch, "/api/v1/tasks/Alpha", `{"task_identifier":"task-alpha-3"}`,
+			http.MethodPatch, "/api/v1/tasks/Alpha", `{"assignee":"operator"}`,
 		)
-		Expect(patch.Code).NotTo(Equal(http.StatusServiceUnavailable))
+		Expect(patch.Code).To(Equal(http.StatusOK))
 	})
 
 	It("answers 503 when the fresh rebuild cannot build the archived rows", func() {
@@ -621,5 +622,218 @@ var _ = Describe("Archive not ready blocks every identifier write", func() {
 		fixture.router.ServeHTTP(recorder, request.WithContext(cancelled))
 		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
 		Expect(fixture.decode(recorder)["error"]).To(Equal("index_not_fresh"))
+	})
+})
+
+func newAttachedArchiveRouter(
+	ctx context.Context,
+	metrics vaultapi.Metrics,
+	attachedSetup func(attachedRoot string),
+) (http.Handler, *fakeWriter, []string) {
+	primaryRoot, err := os.MkdirTemp("", "vault-api-att-primary")
+	Expect(err).To(BeNil())
+	attachedRoot, err := os.MkdirTemp("", "vault-api-att-attached")
+	Expect(err).To(BeNil())
+	roots := []string{primaryRoot, attachedRoot}
+	for _, root := range roots {
+		Expect(os.MkdirAll(filepath.Join(root, "25 Tasks"), 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
+	}
+	Expect(os.WriteFile(
+		filepath.Join(primaryRoot, "25 Tasks", "Alpha.md"),
+		[]byte("---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n"),
+		0o600,
+	)).To(Succeed())
+	attachedSetup(attachedRoot)
+
+	primary := vaultapi.NewIndex(vaultapi.Config{
+		VaultPath: primaryRoot,
+		VaultName: "primary",
+		TasksDir:  "25 Tasks",
+		GoalsDir:  "24 Goals",
+	}, metrics)
+	attached := vaultapi.NewIndex(vaultapi.Config{
+		VaultPath: attachedRoot,
+		VaultName: "attached",
+		TasksDir:  "25 Tasks",
+		GoalsDir:  "24 Goals",
+	}, metrics)
+	Expect(primary.Build(ctx, newTestStore())).To(Succeed())
+	Expect(attached.Build(ctx, newTestStore())).To(Succeed())
+	primary.Attach(attached)
+	primary.SetAttachedWriters(map[string]gitrest.Client{
+		"attached": vaultapi.NewLocalFileWriter(attachedRoot),
+	})
+	clock := libtime.NewCurrentDateTime()
+	clock.SetNow(libtime.NewDateTime(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+	writer := &fakeWriter{}
+	router := handler.NewHandler(
+		ctx, primary, newTestStore(), "test-secret", primaryRoot, "25 Tasks", "primary",
+		writer, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+	)
+	return router, writer, roots
+}
+
+func serveAttached(
+	router http.Handler,
+	method, path, body string,
+) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+	request.Header.Set("X-Gateway-Secret", "test-secret")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+	return recorder
+}
+
+var _ = Describe("Attached vault archive readiness", func() {
+	It("checks the target vault's archive readiness on readdress", func() {
+		ctx := context.Background()
+		metrics, _ := sharedArchiveMetrics()
+		router, writer, roots := newAttachedArchiveRouter(
+			ctx, metrics, func(attachedRoot string) {
+				Expect(os.WriteFile(
+					filepath.Join(attachedRoot, "25 Tasks", "Beta.md"),
+					[]byte("---\ntask_identifier: task-beta\nstatus: in_progress\n---\n\nBeta\n"),
+					0o600,
+				)).To(Succeed())
+				Expect(os.WriteFile(
+					filepath.Join(attachedRoot, "25 Tasks", "archive"), []byte("x"), 0o600,
+				)).To(Succeed())
+			},
+		)
+		DeferCleanup(func() {
+			for _, root := range roots {
+				_ = os.RemoveAll(root)
+			}
+		})
+
+		recorder := serveAttached(
+			router, http.MethodPost,
+			"/api/v1/tasks/task-beta/readdress?vault=attached",
+			`{"task_identifier":"task-beta-2"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
+		var body map[string]any
+		Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+		Expect(body["error"]).To(Equal("archive_index_unavailable"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("lets a readdress in an attached vault through when only the attached archive is ready", func() {
+		ctx := context.Background()
+		metrics, _ := sharedArchiveMetrics()
+		router, writer, roots := newAttachedArchiveRouter(
+			ctx, metrics, func(attachedRoot string) {
+				Expect(os.MkdirAll(
+					filepath.Join(attachedRoot, "25 Tasks", "archive", "2026", "12", "01"), 0o700,
+				)).To(Succeed())
+				Expect(os.WriteFile(
+					filepath.Join(attachedRoot, "25 Tasks", "Beta.md"),
+					[]byte("---\ntask_identifier: task-beta\nstatus: in_progress\n---\n\nBeta\n"),
+					0o600,
+				)).To(Succeed())
+			},
+		)
+		DeferCleanup(func() {
+			for _, root := range roots {
+				_ = os.RemoveAll(root)
+			}
+		})
+
+		recorder := serveAttached(
+			router, http.MethodPost,
+			"/api/v1/tasks/task-beta/readdress?vault=attached",
+			`{"task_identifier":"task-beta-2"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(BeEmpty())
+	})
+})
+
+var _ = Describe("Attached vault archive lookups", func() {
+	It("serves an archived attached page and refuses an archived write", func() {
+		ctx := context.Background()
+		metrics, _ := sharedArchiveMetrics()
+		router, writer, roots := newAttachedArchiveRouter(
+			ctx, metrics, func(attachedRoot string) {
+				dir := filepath.Join(attachedRoot, "25 Tasks", "archive", "2026", "12", "01")
+				Expect(os.MkdirAll(dir, 0o700)).To(Succeed())
+				Expect(os.WriteFile(
+					filepath.Join(dir, "Beta.md"),
+					[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"),
+					0o600,
+				)).To(Succeed())
+				Expect(os.WriteFile(
+					filepath.Join(dir, "Delta.md"),
+					[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
+					0o600,
+				)).To(Succeed())
+				Expect(os.WriteFile(
+					filepath.Join(dir, "Broken.md"),
+					[]byte("---\nbad: [unclosed\n---\n\nBroken\n"),
+					0o600,
+				)).To(Succeed())
+			},
+		)
+		DeferCleanup(func() {
+			for _, root := range roots {
+				_ = os.RemoveAll(root)
+			}
+		})
+
+		read := serveAttached(router, http.MethodGet, "/api/v1/tasks/task-beta", "")
+		Expect(read.Code).To(Equal(http.StatusOK))
+		var doc map[string]any
+		Expect(json.Unmarshal(read.Body.Bytes(), &doc)).To(Succeed())
+		Expect(doc["path"]).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+
+		broken := serveAttached(
+			router, http.MethodGet, "/api/v1/tasks/Broken?vault=attached", "",
+		)
+		Expect(broken.Code).To(Equal(http.StatusUnprocessableEntity))
+		var brokenBody map[string]any
+		Expect(json.Unmarshal(broken.Body.Bytes(), &brokenBody)).To(Succeed())
+		Expect(brokenBody["error"]).To(Equal("invalid_frontmatter"))
+		Expect(brokenBody["path"]).To(Equal("25 Tasks/archive/2026/12/01/Broken.md"))
+
+		write := serveAttached(
+			router, http.MethodPatch, "/api/v1/tasks/task-delta?vault=attached",
+			`{"assignee":"operator"}`,
+		)
+		Expect(write.Code).To(Equal(http.StatusConflict))
+		var writeBody map[string]any
+		Expect(json.Unmarshal(write.Body.Bytes(), &writeBody)).To(Succeed())
+		Expect(writeBody["error"]).To(Equal("archive_task_read_only"))
+		Expect(writer.calls).To(BeEmpty())
+
+		missing := serveAttached(
+			router, http.MethodGet, "/api/v1/tasks/unknown-id?vault=attached", "",
+		)
+		Expect(missing.Code).To(Equal(http.StatusNotFound))
+	})
+
+	It("fails closed on an unknown id while the attached archive is not ready", func() {
+		ctx := context.Background()
+		metrics, _ := sharedArchiveMetrics()
+		router, _, roots := newAttachedArchiveRouter(
+			ctx, metrics, func(attachedRoot string) {
+				Expect(os.WriteFile(
+					filepath.Join(attachedRoot, "25 Tasks", "archive"), []byte("x"), 0o600,
+				)).To(Succeed())
+			},
+		)
+		DeferCleanup(func() {
+			for _, root := range roots {
+				_ = os.RemoveAll(root)
+			}
+		})
+
+		missing := serveAttached(
+			router, http.MethodGet, "/api/v1/tasks/unknown-id?vault=attached", "",
+		)
+		Expect(missing.Code).To(Equal(http.StatusServiceUnavailable))
+		var body map[string]any
+		Expect(json.Unmarshal(missing.Body.Bytes(), &body)).To(Succeed())
+		Expect(body["error"]).To(Equal("archive_index_unavailable"))
 	})
 })

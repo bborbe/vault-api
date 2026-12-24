@@ -55,7 +55,11 @@ type exportFailure struct {
 // it (nil when the build reads the live working tree), and — for an export —
 // the task pages already parsed from the export stream.
 type buildRoot struct {
-	path      string
+	path string
+	// head is the commit actually exported (an export retry may re-resolve HEAD
+	// to a newer commit than the one the caller asked for). Empty for a
+	// live-working-tree root.
+	head      string
 	cleanup   func()
 	taskPages *taskPageSet
 }
@@ -110,6 +114,7 @@ func (i *Index) buildRootFor(ctx context.Context, head string) (buildRoot, *expo
 			cleanupCtx := context.WithoutCancel(ctx)
 			return buildRoot{
 				path:      dir,
+				head:      attemptHead,
 				taskPages: taskPages,
 				cleanup: func() {
 					if err := removeExportTree(cleanupCtx, dir); err != nil {

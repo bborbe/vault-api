@@ -70,7 +70,7 @@ type ArchiveEntry struct {
 // date directory, the bare filename stem and whether the path matched. Anything
 // else under the tasks directory is rejected.
 func parseArchivePath(tasksDir, rel string) (dateDir, name string, ok bool) {
-	dir := strings.Trim(strings.ReplaceAll(tasksDir, "\\", "/"), "/")
+	dir := archiveTasksDir(tasksDir)
 	if dir == "" {
 		return "", "", false
 	}
@@ -103,12 +103,23 @@ func parseArchivePath(tasksDir, rel string) (dateDir, name string, ok bool) {
 // in one place. dateDir may be either the full vault-relative date directory
 // ("25 Tasks/archive/2026/12/01") or the date subpath ("2026/12/01").
 func archivePath(tasksDir, dateDir, name string) string {
-	dir := strings.Trim(strings.ReplaceAll(tasksDir, "\\", "/"), "/")
+	dir := archiveTasksDir(tasksDir)
 	date := strings.ReplaceAll(dateDir, "\\", "/")
 	if dir != "" && !strings.HasPrefix(date, dir+"/") {
 		date = path.Join(dir, "archive", date)
 	}
 	return path.Join(date, name+".md")
+}
+
+// archiveTasksDir returns the configured tasks directory in the vault-relative
+// slash form the archive layout matcher expects: cleaned of a leading "./" and
+// trailing slashes, matching how pageDirKind and the emitter normalise it.
+func archiveTasksDir(tasksDir string) string {
+	cleaned := path.Clean(strings.ReplaceAll(tasksDir, "\\", "/"))
+	if cleaned == "." || cleaned == "/" {
+		return ""
+	}
+	return strings.Trim(cleaned, "/")
 }
 
 func isASCIIDigits(value string, length int) bool {
@@ -764,7 +775,10 @@ func taskMatchesScope(item TaskItem, filter TaskFilter) bool {
 	if filter.Cluster != "" && (item.Cluster == nil || *item.Cluster != filter.Cluster) {
 		return false
 	}
-	if len(filter.TaskTypes) > 0 && !containsString(filter.TaskTypes, item.TaskType) {
+	if len(filter.TaskTypes) > 0 &&
+		(item.TaskType == "" || !containsString(filter.TaskTypes, item.TaskType)) {
+		// Live rows never register an empty task type, so an archived row with
+		// none never matches a TaskTypes filter (including [""] = match nothing).
 		return false
 	}
 	if filter.ShortID != "" && item.ShortID != filter.ShortID {

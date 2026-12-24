@@ -454,7 +454,7 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 			readdressRetry(ctx, w, deps, &document, previous)
 			return
 		}
-		if readdressRefused(ctx, w, deps, document, next) {
+		if readdressRefused(w, deps, document, next) {
 			return
 		}
 		document.set("task_identifier", next)
@@ -475,21 +475,26 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 	}
 }
 
-// readdressOccupant resolves the page that already answers to a re-address
+// readdressOccupant resolves the live page that already answers to a re-address
 // target, inside the vault the task being moved belongs to. A primary-only lookup
 // would miss a collision in an attached vault — and would report a collision with
-// a primary page that the move never touches.
+// a primary page that the move never touches. Live rows only: an archived
+// occupant is answered by readdressArchivedOccupant for every vault, so the
+// attached vault returns the same archived-occupant payload as the primary.
 func readdressOccupant(
-	ctx context.Context,
 	deps writeDeps,
 	doc document,
 	next string,
 ) (vaultapi.TaskItem, bool) {
-	if deps.isPrimaryVault(doc.vault) {
-		item, found, _ := deps.index.GetTask(next)
-		return item, found
+	target := deps.index
+	if !deps.isPrimaryVault(doc.vault) {
+		index, ok := deps.index.VaultIndex(doc.vault)
+		if !ok {
+			return vaultapi.TaskItem{}, false
+		}
+		target = index
 	}
-	item, _, _, found := deps.index.GetAttachedTaskInVault(ctx, doc.vault, next)
+	item, found, _ := target.GetTask(next)
 	return item, found
 }
 
@@ -498,16 +503,15 @@ func readdressOccupant(
 // guard), a different live page already answers to the target (409), or an
 // archived page holds it (409). It reports whether the caller must stop.
 func readdressRefused(
-	ctx context.Context,
 	w http.ResponseWriter,
 	deps writeDeps,
 	document document,
 	next string,
 ) bool {
-	if !archiveReadyForIdentifierWrite(w, deps) {
+	if !archiveReadyForVault(w, deps, document.vault) {
 		return true
 	}
-	if occupant, found := readdressOccupant(ctx, deps, document, next); found &&
+	if occupant, found := readdressOccupant(deps, document, next); found &&
 		occupant.Path != document.item.Path {
 		// A different page already answers to the target. The Path comparison
 		// is what separates that from the task's own title or slug resolving
@@ -1071,12 +1075,30 @@ func reopenTerminalTask(
 }
 
 // archiveReadyForIdentifierWrite reports whether a write that creates a page or
-// persists a task_identifier may proceed: while the archive has not been scanned
-// successfully the table is empty and cannot prove the identifier is free, so
-// the write fails closed with 503 and writes nothing. It is the one guard every
-// such write calls.
+// persists a task_identifier in the primary vault may proceed: while the archive
+// has not been scanned successfully the table is empty and cannot prove the
+// identifier is free, so the write fails closed with 503 and writes nothing. It
+// is the one guard every such write calls.
 func archiveReadyForIdentifierWrite(w http.ResponseWriter, deps writeDeps) bool {
-	if deps.index.ArchiveState() == vaultapi.ArchiveReady {
+	return archiveReadyForVault(w, deps, "")
+}
+
+// archiveReadyForVault reports whether the archive of the vault a write targets
+// has been scanned successfully. The vault is resolved the way the write
+// resolved it — the primary for an unnamed or primary vault, otherwise the named
+// attached vault — so an attached vault's archive state is never judged by the
+// primary's.
+func archiveReadyForVault(w http.ResponseWriter, deps writeDeps, vault string) bool {
+	target := deps.index
+	if !deps.isPrimaryVault(vault) {
+		index, ok := deps.index.VaultIndex(vault)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return false
+		}
+		target = index
+	}
+	if target.ArchiveState() == vaultapi.ArchiveReady {
 		return true
 	}
 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{

@@ -7,85 +7,94 @@ package vaultapi
 import (
 	"fmt"
 	"testing"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 )
 
-// TestArchiveLookupAllocations pins the per-request archive cost at 40,000
-// archived pages: a lookup miss and the empty archive subsets must not build or
-// sort the table. The derived slices and counts are computed once per published
-// archive change, so a request costs O(1) when no unreadable or open archived
-// page exists.
-func TestArchiveLookupAllocations(t *testing.T) {
+var _ = Describe("Archive lookup cost", func() {
+	// 40,000 archived pages: a lookup miss and the empty archive subsets must not
+	// build or sort the table. The derived slices and counts are computed once
+	// per published archive change, so a request costs O(1) when no unreadable
+	// or open archived page exists.
 	const pageCount = 40000
-	entries := make([]ArchiveEntry, 0, pageCount)
-	for i := 0; i < pageCount; i++ {
-		name := fmt.Sprintf("Task-%05d", i)
-		entries = append(entries, ArchiveEntry{
-			TaskIdentifier: fmt.Sprintf("id-%05d", i),
-			Title:          name,
-			Slug:           slugify(name),
-			Path:           fmt.Sprintf("25 Tasks/archive/2026/12/01/%s.md", name),
-			Status:         "completed",
+
+	buildIndex := func(entries []ArchiveEntry) *Index {
+		index := NewIndex(Config{
+			VaultPath: "/tmp/vault",
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+		}, NewNoopMetrics())
+		index.mu.Lock()
+		index.setArchiveLocked(archiveByPathOf(entries))
+		index.mu.Unlock()
+		return index
+	}
+
+	terminalEntries := func() []ArchiveEntry {
+		entries := make([]ArchiveEntry, 0, pageCount)
+		for i := 0; i < pageCount; i++ {
+			name := fmt.Sprintf("Task-%05d", i)
+			entries = append(entries, ArchiveEntry{
+				TaskIdentifier: fmt.Sprintf("id-%05d", i),
+				Title:          name,
+				Slug:           slugify(name),
+				Path:           fmt.Sprintf("25 Tasks/archive/2026/12/01/%s.md", name),
+				Status:         "completed",
+			})
+		}
+		return entries
+	}
+
+	It("allocates nothing for a miss or an empty subset with 40,000 archived pages", func() {
+		index := buildIndex(terminalEntries())
+
+		var found bool
+		allocs := testing.AllocsPerRun(200, func() {
+			_, found = index.GetArchivedTask("missing-id")
 		})
-	}
-	index := NewIndex(Config{
-		VaultPath: "/tmp/vault",
-		VaultName: "test",
-		TasksDir:  "25 Tasks",
-	}, NewNoopMetrics())
-	index.mu.Lock()
-	index.setArchiveLocked(archiveByPathOf(entries))
-	index.mu.Unlock()
+		Expect(found).To(BeFalse())
+		Expect(allocs).To(Equal(float64(0)), "GetArchivedTask miss")
 
-	if allocs := testing.AllocsPerRun(200, func() {
-		if _, found := index.GetArchivedTask("missing-id"); found {
-			t.Fatal("unexpected hit")
-		}
-	}); allocs != 0 {
-		t.Fatalf("GetArchivedTask miss allocated %.1f objects, want 0", allocs)
-	}
-	if allocs := testing.AllocsPerRun(200, func() {
-		index.mu.RLock()
-		got := index.nonTerminalArchiveEntriesLocked()
-		index.mu.RUnlock()
-		if len(got) != 0 {
-			t.Fatal("unexpected open archived rows")
-		}
-	}); allocs != 0 {
-		t.Fatalf("empty non-terminal list allocated %.1f objects, want 0", allocs)
-	}
-	if allocs := testing.AllocsPerRun(200, func() {
-		index.mu.RLock()
-		got := archiveExcludedPages("test", index.archiveUnreadableList)
-		index.mu.RUnlock()
-		if len(got) != 0 {
-			t.Fatal("unexpected excluded pages")
-		}
-	}); allocs != 0 {
-		t.Fatalf("empty excluded pages allocated %.1f objects, want 0", allocs)
-	}
+		var open []ArchiveEntry
+		allocs = testing.AllocsPerRun(200, func() {
+			index.mu.RLock()
+			open = index.nonTerminalArchiveEntriesLocked()
+			index.mu.RUnlock()
+		})
+		Expect(open).To(BeEmpty())
+		Expect(allocs).To(Equal(float64(0)), "empty non-terminal list")
 
-	// One unreadable page among 40,000: a miss scans only the unreadable subset
-	// and allocates nothing.
-	withUnreadable := append([]ArchiveEntry(nil), entries...)
-	withUnreadable[0] = ArchiveEntry{
-		Title:      "Broken",
-		Slug:       "broken",
-		Path:       "25 Tasks/archive/2026/12/01/Broken.md",
-		Unreadable: true,
-		Raw:        []byte("task_identifier: id-broken\nbad: [unclosed\n"),
-	}
-	index.mu.Lock()
-	index.setArchiveLocked(archiveByPathOf(withUnreadable))
-	index.mu.Unlock()
-	if allocs := testing.AllocsPerRun(200, func() {
-		if _, found := index.GetArchivedTask("missing-id"); found {
-			t.Fatal("unexpected hit")
+		var excluded []ExcludedPage
+		allocs = testing.AllocsPerRun(200, func() {
+			index.mu.RLock()
+			excluded = archiveExcludedPages("test", index.archiveUnreadableList)
+			index.mu.RUnlock()
+		})
+		Expect(excluded).To(BeEmpty())
+		Expect(allocs).To(Equal(float64(0)), "empty excluded pages")
+	})
+
+	It("allocates nothing for a miss with one unreadable page among 40,000", func() {
+		entries := terminalEntries()
+		entries[0] = ArchiveEntry{
+			Title:      "Broken",
+			Slug:       "broken",
+			Path:       "25 Tasks/archive/2026/12/01/Broken.md",
+			Unreadable: true,
+			Raw:        []byte("task_identifier: id-broken\nbad: [unclosed\n"),
 		}
-	}); allocs != 0 {
-		t.Fatalf("GetArchivedTask miss with one unreadable page allocated %.1f, want 0", allocs)
-	}
-	entry, found := index.GetArchivedTask("id-broken")
-	if !found || entry.Path != "25 Tasks/archive/2026/12/01/Broken.md" {
-		t.Fatalf("exact unreadable identifier lookup failed: found=%v entry=%q", found, entry.Path)
-	}
-}
+		index := buildIndex(entries)
+
+		var found bool
+		allocs := testing.AllocsPerRun(200, func() {
+			_, found = index.GetArchivedTask("missing-id")
+		})
+		Expect(found).To(BeFalse())
+		Expect(allocs).To(Equal(float64(0)), "miss with one unreadable page")
+
+		entry, found := index.GetArchivedTask("id-broken")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Broken.md"))
+	})
+})

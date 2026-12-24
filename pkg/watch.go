@@ -359,14 +359,15 @@ func (i *Index) taskEventPath(ev ops.WatchEvent) (
 	dateDir, name string,
 	archive, ignored bool,
 ) {
-	if i.cfg.TasksDir == "" || ev.Path == "" {
+	tasksDir := archiveTasksDir(i.cfg.TasksDir)
+	if tasksDir == "" || ev.Path == "" {
 		return "", "", false, false
 	}
 	rel := strings.ReplaceAll(ev.Path, "\\", "/")
-	if dateDir, name, ok := parseArchivePath(i.cfg.TasksDir, rel); ok {
+	if dateDir, name, ok := parseArchivePath(tasksDir, rel); ok {
 		return dateDir, name, true, false
 	}
-	prefix := strings.Trim(strings.ReplaceAll(i.cfg.TasksDir, "\\", "/"), "/") + "/"
+	prefix := tasksDir + "/"
 	if !strings.HasPrefix(rel, prefix) {
 		return "", "", false, false
 	}

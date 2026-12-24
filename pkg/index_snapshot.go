@@ -474,11 +474,13 @@ func (i *Index) installSnapshot(snap *IndexSnapshot) {
 	// scrape never sees the new counts against the old index. Without this the gauge
 	// stays empty after a warm start and a quiet vault never corrects it.
 	counts := openTasksByState(body.Tasks)
+	archiveUnreadable := len(i.archiveUnreadableList)
+	archiveNonTerminal := len(i.archiveNonTerminalList)
 	i.mu.Unlock()
 
 	i.metrics.SetOpenTasks(counts)
-	i.metrics.SetArchiveUnreadablePages(len(i.archiveUnreadableList))
-	i.metrics.SetArchiveNonterminalPages(len(i.archiveNonTerminalList))
+	i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
+	i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
 }
 
 // restoreArchive rebuilds the path-keyed archive source table from the

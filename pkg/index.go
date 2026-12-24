@@ -651,6 +651,12 @@ func (i *Index) snapshotBeforeReads(ctx context.Context) (*buildSnapshot, error)
 	snap.taskPages = root.taskPages
 	snap.exportFailure = exportFailure
 	snap.fromExport = snap.cleanup != nil
+	// An export retry may have re-resolved HEAD and exported a newer commit; the
+	// build's head, and the SourceHead every archive entry records, is the commit
+	// that was actually exported, never the stale one resolved before the retry.
+	if snap.fromExport && root.head != "" {
+		snap.head = root.head
+	}
 	// Recorded before the reads so a build that is then abandoned still leaves
 	// the reason on the index: the abandonment is the case where an operator
 	// most needs to know the build read the live tree.
