@@ -3341,8 +3341,9 @@ func (i *Index) DecisionsDir() string {
 //
 // It is the CONFIGURED set, not a liveness claim. An attached vault whose last
 // build failed still appears here — its last-good rows keep being merged into
-// the list queries — so a consumer that needs "served and fresh" must also read
-// Readiness().UnavailableVaults. Names are as configured and may repeat if two
+// the list queries — and so does one still waiting for its first build, which has
+// no rows yet. A consumer that needs "served and fresh" must also read
+// Readiness().UnavailableVaults and Readiness().IndexingVaults. Names are as configured and may repeat if two
 // indexes share a VaultName; a caller joining them into a set is unaffected.
 //
 // It reads the attached list through attachedIndexes, so a caller never holds

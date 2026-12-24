@@ -60,6 +60,13 @@ func (i *Index) RebuildStale(ctx context.Context, store storage.PageStorage) err
 		return err
 	}
 	for attempt := 0; attempt < maxAdoptAttempts; attempt++ {
+		if i.StaleBuild() == "" {
+			glog.Infof(
+				"index rebuild discarded for %s: another full build already replaced the rows",
+				i.cfg.VaultName,
+			)
+			return nil
+		}
 		if err := ctx.Err(); err != nil {
 			return errors.Wrap(ctx, err, "swap in replacement index")
 		}
@@ -98,8 +105,9 @@ func (i *Index) catchUp(ctx context.Context, store storage.PageStorage) error {
 // unless a write reached the served index in between: that write may have hit the
 // disk after the catch-up read it, and swapping would take it back.
 //
-// The build lock keeps every other build and refresh out, so the only writer left
-// is an API write, which the generation check catches.
+// The build lock keeps every other build and changed-set refresh out. API writes
+// and the attached poll's page changes do not take it; the generation check
+// catches both.
 func (i *Index) catchUpAndAdopt(
 	ctx context.Context,
 	store storage.PageStorage,
@@ -108,8 +116,9 @@ func (i *Index) catchUpAndAdopt(
 	i.buildMu.Lock()
 	defer i.buildMu.Unlock()
 	if i.StaleBuild() == "" {
-		// Another full build published while the replacement was built.
-		return true, nil
+		// Another full build published while this waited for the lock. The caller's
+		// next check sees that and reports it.
+		return false, nil
 	}
 	generation := i.currentGeneration()
 	if err := replacement.catchUp(ctx, store); err != nil {

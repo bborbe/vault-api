@@ -636,9 +636,9 @@ type ListResponse[T any] struct {
 	// to tell "no source for that vault" from "nothing in that vault".
 	//
 	// It is the CONFIGURED set, not a liveness claim: an attached vault whose
-	// last build failed still appears here, so a consumer must read
-	// /readiness.unavailable_vaults to tell "served and fresh" from "served but
-	// stale". omitempty exists for wire-compatibility with builds predating the
+	// last build failed, or whose first build is still running, still appears
+	// here, so a consumer must read /readiness's unavailable_vaults and
+	// indexing_vaults to tell "served and fresh" from "stale or missing". omitempty exists for wire-compatibility with builds predating the
 	// field; this producer always emits at least the primary vault, so an empty
 	// array never means "covers nothing".
 	Vaults []string `json:"vaults,omitempty"`
