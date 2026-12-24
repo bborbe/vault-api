@@ -293,7 +293,7 @@ var _ = Describe("attachedRefresh", func() {
 		Expect(ev.Kind).To(Equal("task"))
 		Expect(ev.Deleted).To(BeFalse())
 
-		items, _, _ := extra.index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := extra.index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 	})
 
@@ -320,7 +320,7 @@ var _ = Describe("attachedRefresh", func() {
 		Eventually(ch, 2*time.Second).Should(Receive(&deleted))
 		Expect(deleted.Deleted).To(BeTrue())
 
-		items, _, _ := extra.index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := extra.index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(BeEmpty())
 	})
 
@@ -343,7 +343,7 @@ var _ = Describe("attachedRefresh", func() {
 
 		Consistently(ch, 300*time.Millisecond).ShouldNot(Receive())
 
-		items, _, _ := extra.index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := extra.index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(BeEmpty())
 	})
 })
@@ -510,7 +510,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 		Expect(index.ScanUnavailable()).To(BeFalse())
 		Expect(next).To(HaveKey("T/Two.md"))
 
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(2))
 		for _, item := range items {
 			if item.Title == "One" {
@@ -530,7 +530,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 		)
 		Expect(cursor.lastWalk).To(BeTemporally("==", savedWalk))
 		Expect(next).NotTo(HaveKey("T/One.md"))
-		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ = index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Title).To(Equal("Two"))
 	})
@@ -553,7 +553,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 		)
 		Expect(cursor.lastWalk).To(BeTemporally(">", savedWalk))
 		Expect(next).To(HaveKey("T/One.md"))
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("completed"))
 	})
@@ -576,7 +576,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 			&cursor,
 		)
 		Expect(cursor.lastWalk).To(BeTemporally(">", savedWalk))
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("completed"))
 	})
@@ -619,7 +619,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 		Expect(cursor.lastWalk).To(BeTemporally("==", savedWalk))
 		Expect(next).To(HaveKey("T/One.md"))
 		Expect(next["T/One.md"]).NotTo(Equal(state["T/One.md"]))
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("completed"))
 	})
@@ -645,7 +645,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 			&cursor,
 		)
 		Expect(next).To(Equal(state))
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("next"))
 
@@ -658,7 +658,7 @@ var _ = Describe("attachedTick incremental scan", func() {
 			&cursor,
 		)
 		Expect(next).To(HaveKey("T/One.md"))
-		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ = index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("completed"))
 	})
@@ -819,14 +819,14 @@ var _ = Describe("skipIdleTick", func() {
 		// worktree-diff cadence, exactly as before the fingerprint walk was removed.
 		next := app.attachedTick(ctx, extra, state, &unavail, &cursor)
 		Expect(next).NotTo(BeNil())
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("next"))
 
 		cursor.lastWorktreeDiff = time.Time{}
 		next = app.attachedTick(ctx, extra, state, &unavail, &cursor)
 		Expect(next).NotTo(BeNil())
-		items, _, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ = index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("completed"))
 	})
@@ -902,7 +902,7 @@ var _ = Describe("skipIdleTick", func() {
 		// so the tree-diff path itself must advance it or /readiness stays lagging.
 		Expect(index.Readiness().Head).To(Equal(head))
 		Expect(index.Readiness().IndexLagging).To(BeFalse())
-		items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("completed"))
 		Expect(app.skipIdleTick(extra, head, &cursor)).To(BeTrue())
