@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **the task-list row cache keeps rows outside a filtered build's matching set, so a filtered query no longer forces the next query to re-encode the rest of the vault.** `listCache.marshalTaskPartRows` stores the union of the previous row set and the current build's matching rows (the row set is shared by every query for the same position and projection) instead of replacing it with the filtered subset; a changed row is still re-encoded by its content hash when it is matched again. The v0.95.1 live profile (10:20:40–10:23:43 CET, pid 41682, 180.93 s, load 67.94–104.97) measured `encoding/json.Marshal` under `(*listCache).appendRow` at 0.93 s = 93 samples while the row set keyed by (pos, fields) was overwritten by each query's subset. Change set: `pkg/handler/list_cache.go`, `pkg/handler/list_cache_row_cache_internal_test.go`, `CHANGELOG.md`. Task: 106e7496-187a-4753-b597-88ff17f084ec
+
 ## v0.95.1
 
 - perf: **the task-list row cache keys reuse on each row's content, so an unchanged row's encoded JSON is reused across vault rebuilds instead of re-encoded.** `listCache.marshalTaskPartRows` hashes each matching row's served fields (excluding `updated_at`, which the git-export build stamps with one shared extraction time on every row) and reuses the cached bytes of a row whose hash is unchanged, splicing the current `updated_at` into the cached row; a row whose content changed is re-encoded and can never be served stale. Row sets are bounded at 64 MiB and 256 sets (evicting the oldest), an empty result caches nothing, rows without a path or id are not cached, and the output stays byte-for-byte the JSON `marshalTaskPartRows` produces. Change set: `pkg/handler/list_cache.go`, `pkg/handler/project.go`, `pkg/handler/list_cache_row_cache_internal_test.go`, `CHANGELOG.md`. Task: 106e7496-187a-4753-b597-88ff17f084ec

@@ -280,15 +280,55 @@ var _ = Describe("listCache row reuse", func() {
 		Expect(body).To(Equal(expected))
 	})
 
-	It("drops rows that are no longer in the matching set", func() {
+	It("keeps rows outside the current matching set so another query can reuse them", func() {
 		cache := newListCache()
 		tasks := makeRows(exportTime())
-		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, []int{0, 1, 2}, nil)
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
 		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+
+		// A filtered query rebuilds the shared row set with its own matching
+		// subset only; the rows it did not match must stay cached.
 		_, ok = cache.marshalTaskPartRows("0\x00*", tasks, []int{0}, nil)
 		Expect(ok).To(BeTrue())
-		Expect(cache.rowSets["0\x00*"].rows).To(HaveLen(1))
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+		Expect(cache.rowReuses.Load()).To(Equal(int64(1)))
+		Expect(cache.rowSets["0\x00*"].rows).To(HaveLen(3))
 		Expect(cache.rowSets["0\x00*"].rows).To(HaveKey("25 Tasks/A.md"))
+		Expect(cache.rowSets["0\x00*"].rows).To(HaveKey("25 Tasks/B.md"))
+		Expect(cache.rowSets["0\x00*"].rows).To(HaveKey("25 Tasks/C.md"))
+
+		// The next unfiltered build reuses every row again.
+		second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+		Expect(cache.rowReuses.Load()).To(Equal(int64(4)))
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(second).To(Equal(expected))
+	})
+
+	It("re-encodes a row whose content changed while it was outside the matching set", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+
+		tasks[2].Title = "C changed"
+		_, ok = cache.marshalTaskPartRows("0\x00*", tasks, []int{0}, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
+
+		second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(4)))
+		Expect(cache.rowReuses.Load()).To(Equal(int64(3)))
+		Expect(string(second)).To(ContainSubstring("C changed"))
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(second).To(Equal(expected))
 	})
 
 	It("matches the single marshal byte for byte on a cold and a warm build", func() {

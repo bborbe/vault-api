@@ -153,7 +153,9 @@ type cachedRow struct {
 }
 
 // rowSet holds the cached rows of one (vault position, projection), keyed by
-// the row's path (or its id when the path is empty).
+// the row's path (or its id when the path is empty). It keeps the rows of
+// every query for that position and projection: a filtered build adds its
+// matching rows and leaves the others in place, so the next query reuses them.
 type rowSet struct {
 	rows map[string]cachedRow
 	size int
@@ -562,6 +564,11 @@ func taskRowCacheKey(pos int, fields map[string]struct{}) string {
 // changed row whose mtime did not move would be served stale. UpdatedAt is the
 // one served field excluded from the hash; a reused row carries the current
 // updated_at spliced into its cached bytes. An empty result caches nothing.
+//
+// The row set is shared by every query for the same position and projection,
+// so a filtered build keeps the previous rows it did not match: a build that
+// replaced the set with its own matching subset would make the next query
+// re-encode every row missing from that subset.
 func (c *listCache) marshalTaskPartRows(
 	key string,
 	tasks []vaultapi.TaskItem,
@@ -573,7 +580,7 @@ func (c *listCache) marshalTaskPartRows(
 	}
 	rowPlan := newRowEncodePlan(fields)
 	previous := c.previousRows(key)
-	rows := make(map[string]cachedRow, len(indexes))
+	rows := make(map[string]cachedRow, len(indexes)+len(previous))
 	size := 0
 	values := reflect.ValueOf(tasks)
 	hasher := c.newRowHasher()
@@ -598,6 +605,13 @@ func (c *listCache) marshalTaskPartRows(
 		}
 	}
 	buf = append(buf, ']')
+	for rowKey, old := range previous {
+		if _, ok := rows[rowKey]; ok {
+			continue
+		}
+		rows[rowKey] = old
+		size += old.size
+	}
 	if len(rows) > 0 {
 		c.storeRowSet(key, &rowSet{rows: rows, size: size})
 	}
