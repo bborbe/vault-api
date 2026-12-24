@@ -627,15 +627,22 @@ func (c *listCache) marshalTaskPartRows(
 type rowEncodePlan struct {
 	fields                 map[string]struct{}
 	selected               []projectionField
+	selectedSorted         []projectionField
 	hashFields             []projectionField
 	projectionHasUpdatedAt bool
 }
 
-// newRowEncodePlan resolves the projection once per part build.
+// newRowEncodePlan resolves the projection once per part build. selectedSorted
+// is the projection in the order a map marshal serves it: sorted by field name.
 func newRowEncodePlan(fields map[string]struct{}) rowEncodePlan {
 	plan := rowEncodePlan{fields: fields}
 	if fields != nil {
 		plan.selected = selectedProjectionFields[vaultapi.TaskItem](fields)
+		plan.selectedSorted = make([]projectionField, len(plan.selected))
+		copy(plan.selectedSorted, plan.selected)
+		sort.Slice(plan.selectedSorted, func(i, j int) bool {
+			return plan.selectedSorted[i].name < plan.selectedSorted[j].name
+		})
 	}
 	plan.hashFields = contentHashFields(planFor[vaultapi.TaskItem](), plan.selected, fields)
 	plan.projectionHasUpdatedAt = fields == nil || hasProjectedField(fields, updatedAtFieldName)
@@ -663,13 +670,19 @@ func (c *listCache) appendRow(
 			}
 		}
 	}
-	var row any = item
+	// The row is written straight into its own buffer: the body is kept in the
+	// row cache and copied into the part array, so encoding into a scratch
+	// buffer and cloning it (what json.Marshal does) would pay the copy twice.
+	// The bytes equal json.Marshal's for the full row or the projected map.
+	var body []byte
+	var ok bool
 	if plan.fields != nil {
-		row = projectRowValue(value, plan.selected)
+		body, ok = appendTaskRowJSON(make([]byte, 0, 256), item, plan.selectedSorted)
+	} else {
+		body, ok = appendTaskRowJSON(make([]byte, 0, 1024), item, nil)
 	}
-	body, err := json.Marshal(row)
-	if err != nil {
-		glog.Warningf("task list cache marshal failed: %v", err)
+	if !ok {
+		glog.Warningf("task list cache encode failed for row %q", rowKey)
 		return buf, rowKey, nil, false
 	}
 	c.rowMarshals.Add(1)
@@ -726,12 +739,8 @@ func appendReusedRow(
 	if item.UpdatedAt == nil {
 		return buf, false
 	}
-	fresh, err := json.Marshal(item.UpdatedAt)
-	if err != nil {
-		return buf, false
-	}
 	buf = append(buf, old.body[:old.updatedAtStart]...)
-	buf = append(buf, fresh...)
+	buf = appendJSONTime(buf, *item.UpdatedAt)
 	return append(buf, old.body[old.updatedAtEnd:]...), true
 }
 
