@@ -1019,7 +1019,7 @@ var _ = Describe("attachedWarmAndRefresh", func() {
 		}
 		sem := make(chan struct{}, 1)
 		done := make(chan error, 1)
-		go func() { done <- app.attachedWarmAndRefresh(extra, "", sem)(ctx) }()
+		go func() { done <- app.attachedWarmAndRefresh(extra, "", sem, make(chan struct{}, 1))(ctx) }()
 
 		Eventually(index.Built, 5*time.Second).Should(BeTrue())
 		Eventually(index.IndexedHead, 5*time.Second).Should(Equal(vaultapi.ResolveHead(root)))

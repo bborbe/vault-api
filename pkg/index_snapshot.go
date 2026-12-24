@@ -17,15 +17,6 @@ import (
 	"github.com/golang/glog"
 )
 
-// IndexSnapshotFormat versions the on-disk layout of a persisted index. Bump it
-// whenever IndexSnapshotHeader or IndexSnapshotBody changes shape; a snapshot
-// written under another format is discarded, never decoded best-effort.
-//
-// The build identity already invalidates every snapshot a different binary
-// wrote, so this constant is the second key, for the case the identity cannot
-// see: two builds of the same commit that disagree on the layout (a dirty tree).
-const IndexSnapshotFormat = 3
-
 // MaxCatchUpRatio bounds a warm start: when the changed set since the snapshot's
 // commit names more than this share of the vault's pages, a full build is
 // cheaper and is what runs. It also bounds how far a snapshot may lag.
@@ -42,9 +33,14 @@ var ErrSnapshotRejected = stderrors.New("index snapshot rejected")
 // IndexSnapshotHeader is decoded before the body, so a snapshot from another
 // build or another vault is rejected without paying for its rows.
 type IndexSnapshotHeader struct {
-	Format int
-	// Build is the BuildIdentity of the binary that wrote the snapshot. A new
-	// build always starts from scratch: the row types may have changed shape.
+	// Layout is the SnapshotLayout of the binary that wrote the snapshot. A
+	// snapshot written under another layout is discarded, never decoded
+	// best-effort.
+	Layout string
+	// Build is the BuildIdentity of the binary that wrote the snapshot. Rows
+	// another build wrote are served only until a full rebuild has replaced them
+	// (see RebuildStale): their shape is the same, but the code that computed them
+	// is not.
 	Build     string
 	VaultName string
 	VaultPath string
@@ -106,13 +102,18 @@ type IndexSnapshotKey struct {
 // It reports false when there is nothing worth persisting: no build has
 // published, or the index has no commit to diff from (a vault without git),
 // which a warm start could not catch up from.
+//
+// It also reports false while the index serves rows another build wrote.
+// Stamping those with this build would make the next restart trust them and skip
+// the rebuild for good; leaving the file alone keeps the other build's stamp on
+// it, so a restart mid-rebuild still has rows to serve and still rebuilds.
 func (i *Index) ExportSnapshot(
 	build string,
 	now time.Time,
 ) (*IndexSnapshot, IndexSnapshotKey, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	if !i.built || i.indexedHead == "" || build == "" {
+	if !i.built || i.indexedHead == "" || build == "" || i.staleBuild != "" {
 		return nil, IndexSnapshotKey{}, false
 	}
 	seen := make([]IndexSnapshotPage, 0, len(i.refreshSeen))
@@ -127,7 +128,7 @@ func (i *Index) ExportSnapshot(
 	})
 	snap := &IndexSnapshot{
 		Header: IndexSnapshotHeader{
-			Format:      IndexSnapshotFormat,
+			Layout:      SnapshotLayout(),
 			Build:       build,
 			VaultName:   i.cfg.VaultName,
 			VaultPath:   i.cfg.VaultPath,
@@ -177,9 +178,10 @@ func (i *Index) SnapshotKey() IndexSnapshotKey {
 	return IndexSnapshotKey{generation: i.generation, indexedHead: i.indexedHead}
 }
 
-// ValidateSnapshotHeader checks that a header was written by this build, in this
-// format, for this vault's configuration. Every failure wraps ErrSnapshotRejected
-// and names the field that differs.
+// ValidateSnapshotHeader checks that a header was written in this binary's row
+// layout, for this vault's configuration. Every failure wraps ErrSnapshotRejected
+// and names the field that differs. A header from another build is accepted: its
+// rows are served while RebuildStale replaces them.
 func (i *Index) ValidateSnapshotHeader(
 	ctx context.Context,
 	header IndexSnapshotHeader,
@@ -191,10 +193,10 @@ func (i *Index) ValidateSnapshotHeader(
 	switch {
 	case build == "":
 		return reject("this binary has no build identity")
-	case header.Format != IndexSnapshotFormat:
-		return reject("format %d, want %d", header.Format, IndexSnapshotFormat)
-	case header.Build != build:
-		return reject("build identity %q, want %q", header.Build, build)
+	case header.Layout != SnapshotLayout():
+		return reject("layout %q, want %q", header.Layout, SnapshotLayout())
+	case header.Build == "":
+		return reject("no build identity in the snapshot")
 	case header.VaultName != i.cfg.VaultName,
 		header.VaultPath != i.cfg.VaultPath,
 		header.TasksDir != i.cfg.TasksDir,
@@ -377,7 +379,7 @@ func (i *Index) WarmStart(
 	i.mu.Lock()
 	i.archiveStore = store
 	i.mu.Unlock()
-	i.installSnapshot(snap)
+	i.installSnapshot(snap, build)
 	// The catch-up does not gate on a fingerprint, so it skips the walk.
 	_, parsed, err := i.RefreshChangedNoFingerprint(ctx, store)
 	if err != nil && !stderrors.Is(err, ErrPartialRefresh) {
@@ -421,8 +423,9 @@ func (i *Index) validateEmptySnapshot(ctx context.Context, base string) error {
 
 // installSnapshot swaps the snapshot's rows in and rebuilds the derived maps. It
 // does not mark the index built: only the catch-up that follows makes the rows
-// current, and markRefreshed is what records that.
-func (i *Index) installSnapshot(snap *IndexSnapshot) {
+// current, and markRefreshed is what records that. Rows another build wrote are
+// marked stale, which is what schedules their rebuild and blocks their export.
+func (i *Index) installSnapshot(snap *IndexSnapshot, build string) {
 	i.buildMu.Lock()
 	defer i.buildMu.Unlock()
 
@@ -470,6 +473,10 @@ func (i *Index) installSnapshot(snap *IndexSnapshot) {
 	i.refreshStat = map[changedPage]PageFileState{}
 	i.indexedHead = snap.Header.IndexedHead
 	i.head = snap.Header.IndexedHead
+	i.staleBuild = ""
+	if snap.Header.Build != build {
+		i.staleBuild = snap.Header.Build
+	}
 	// Read under the lock, set after releasing it — the same order Build uses, so a
 	// scrape never sees the new counts against the old index. Without this the gauge
 	// stays empty after a warm start and a quiet vault never corrects it.

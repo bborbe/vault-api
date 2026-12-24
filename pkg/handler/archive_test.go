@@ -785,7 +785,9 @@ var _ = Describe("Attached vault archive lookups", func() {
 		Expect(read.Code).To(Equal(http.StatusOK))
 		var doc map[string]any
 		Expect(json.Unmarshal(read.Body.Bytes(), &doc)).To(Succeed())
-		Expect(doc["path"]).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+		Expect(doc["id"]).To(Equal("task-beta"))
+		Expect(doc["frontmatter"]).To(HaveKeyWithValue("status", "completed"))
+		Expect(doc["body"]).To(Equal("Beta\n"))
 
 		broken := serveAttached(
 			router, http.MethodGet, "/api/v1/tasks/Broken?vault=attached", "",

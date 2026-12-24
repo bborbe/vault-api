@@ -338,7 +338,7 @@ var _ = Describe("Archive snapshot restore", func() {
 					{Dir: "25 Tasks", Name: "Alpha"},
 				},
 			},
-		})
+		}, "")
 		_, archived := index.refreshSeen[changedPage{
 			dir: "25 Tasks/archive/2026/12/01", name: "Gamma", archive: true,
 		}]
@@ -521,5 +521,52 @@ var _ = Describe("Archive tasks dir normalisation", func() {
 		entries, _, err := index.scanArchive(ctx, vaultPath, "")
 		Expect(err).To(BeNil())
 		Expect(entries).To(BeEmpty())
+	})
+})
+
+var _ = Describe("Archive rebuild adopt", func() {
+	It("takes the replacement's archive table and state", func() {
+		cfg := Config{
+			VaultPath: "/tmp/vault",
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}
+		primary := NewIndex(cfg, NewNoopMetrics())
+		primary.installSnapshot(&IndexSnapshot{
+			Body: IndexSnapshotBody{
+				ArchiveState: ArchiveReady,
+				Archive: []ArchiveEntry{{
+					TaskIdentifier: "task-old",
+					Title:          "Old",
+					Slug:           "old",
+					Path:           "25 Tasks/archive/2026/12/01/Old.md",
+					Status:         "completed",
+				}},
+			},
+		}, "")
+		replacement := NewIndex(cfg, NewNoopMetrics())
+		replacement.installSnapshot(&IndexSnapshot{
+			Body: IndexSnapshotBody{
+				ArchiveState: ArchiveReady,
+				Archive: []ArchiveEntry{{
+					TaskIdentifier: "task-new",
+					Title:          "New",
+					Slug:           "new",
+					Path:           "25 Tasks/archive/2026/12/01/New.md",
+					Status:         "completed",
+				}},
+			},
+		}, "")
+
+		Expect(primary.adopt(replacement, primary.currentGeneration())).To(BeTrue())
+		entries := primary.ArchivedEntries()
+		Expect(entries).To(HaveLen(1))
+		Expect(entries[0].TaskIdentifier).To(Equal("task-new"))
+		Expect(primary.ArchiveState()).To(Equal(ArchiveReady))
+		_, found := primary.GetArchivedTask("task-new")
+		Expect(found).To(BeTrue())
+		_, found = primary.GetArchivedTask("task-old")
+		Expect(found).To(BeFalse())
 	})
 })
