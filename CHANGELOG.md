@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- perf: **the task-list row cache keys reuse on each row's content, so an unchanged row's encoded JSON is reused across vault rebuilds instead of re-encoded.** `listCache.marshalTaskPartRows` hashes each matching row's served fields (excluding `updated_at`, which the git-export build stamps with one shared extraction time on every row) and reuses the cached bytes of a row whose hash is unchanged, splicing the current `updated_at` into the cached row; a row whose content changed is re-encoded and can never be served stale. Row sets are bounded at 64 MiB and 256 sets (evicting the oldest), an empty result caches nothing, rows without a path or id are not cached, and the output stays byte-for-byte the JSON `marshalTaskPartRows` produces. Change set: `pkg/handler/list_cache.go`, `pkg/handler/project.go`, `pkg/handler/list_cache_row_cache_internal_test.go`, `CHANGELOG.md`. Task: 106e7496-187a-4753-b597-88ff17f084ec
+
 ## v0.95.0
 
 - feat: **every vault-api instance reports its release through a `vault_api_build_info` gauge on `/metrics`.** `pkg/version` registers a gauge named `vault_api_build_info` with a single `version` label and value always `1`; the version resolves in the order link-time `version.Version`, `BUILD_GIT_VERSION`, then `dev` via `version.Resolve`, so release archives report their link-time version, container images report `BUILD_GIT_VERSION`, and local builds report `dev`. `version.NewBuildInfoCollector` builds the gauge and the package `init()` registers it with the default registry so no wiring is needed. Change set: `pkg/version/build_info.go`, `pkg/version/version_suite_test.go`, `pkg/version/build_info_test.go`, `README.md`, `CHANGELOG.md`.
