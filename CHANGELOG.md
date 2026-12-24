@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- perf: **task-list rows are written by a direct JSON encoder instead of `encoding/json.Marshal`, so a cache miss no longer builds a projected map, runs the reflection marshaler and clones its buffer.** `appendTaskRowJSON` (`pkg/handler/list_cache_row_encode.go`) writes the full `TaskItem` in struct order (honouring `omitempty`) and a projected row in sorted field-name order straight into the row's own buffer, byte-for-byte what `json.Marshal` produces; plain strings take a verbatim fast path and anything needing escaping falls back to `encoding/json`, and a field without its own case falls back to `encoding/json` so a new row field is still served. `appendReusedRow` splices a fresh `updated_at` with the same direct time formatter instead of `json.Marshal`. The v0.96.1 live profile (15:15:35–15:18:35 CET, pid 65853, 180.50 s) measured `encoding/json.Marshal` under `(*listCache).appendRow` at 0.44 s = 44 samples (of 0.67 s total, 0.30 s of it `bytes.Clone`). Change set: `pkg/handler/list_cache.go`, `pkg/handler/list_cache_row_encode.go`, `pkg/handler/list_cache_row_encode_internal_test.go`, `CHANGELOG.md`. Task: 106e7496-187a-4753-b597-88ff17f084ec
+
 ## v0.96.1
 
 - perf: **the task-list row cache keeps up to 256 MiB of reused rows instead of 64 MiB, so the full-row and projected row sets of the whole corpus fit together and a rebuild reuses rows instead of evicting and re-encoding them.** On v0.95.2 the 64 MiB budget could not hold the row sets of the current corpus (71,864 rows across 10 vaults; full-row sets alone ≈ 79 MB), so sets were evicted and re-encoded on the next rebuild — the live profile measured `encoding/json.Marshal` under `(*listCache).appendRow` at 0.82 s = 82 samples. The row-set count bound stays ≤ 256; eviction when either bound is exceeded is unchanged. The operator raised the bound on 2026-12-24 (task card f83d6f47f849c353426e81f3c2a4b5c5). Change set: `pkg/handler/list_cache.go`, `pkg/handler/list_cache_row_cache_internal_test.go`, `CHANGELOG.md`. Task: 106e7496-187a-4753-b597-88ff17f084ec
