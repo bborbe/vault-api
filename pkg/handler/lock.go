@@ -39,10 +39,38 @@ const (
 )
 
 // LockDeps carries the task-file lock surface's dependencies: the git-rest lock
-// client and the flag that decides whether the routes are registered at all.
+// client, the flag that decides whether the routes are registered at all, and
+// the LOCK_TIMEOUT that bounds one take or release call.
 type LockDeps struct {
 	Client  gitrest.LockClient
 	Enabled bool
+	// Timeout is LOCK_TIMEOUT. Take and release extend the response write
+	// deadline to Timeout plus lockWriteDeadlineMargin so a slow git-rest lock
+	// push does not lose its answer to the server's 30 s WriteTimeout. Zero
+	// leaves the server's own deadline in place.
+	Timeout time.Duration
+}
+
+// lockWriteDeadlineMargin is added to LOCK_TIMEOUT when the lock take and
+// release handlers extend the response write deadline. The server's default
+// WriteTimeout is 30 s, shorter than LOCK_TIMEOUT (60 s default), so a lock call
+// that uses its whole timeout would have its answer cut before the client can
+// read it. The margin leaves room to write the JSON answer and keeps the
+// deadline (65 s by default) inside the executor's 70 s lock-call timeout.
+const lockWriteDeadlineMargin = 5 * time.Second
+
+// extendLockWriteDeadline sets the response write deadline to now + LOCK_TIMEOUT
+// + margin for this response only. A writer that cannot carry a deadline
+// (httptest.ResponseRecorder) or a handler with no Timeout wired is left alone;
+// a wrapper in the response chain must implement Unwrap() http.ResponseWriter
+// for ResponseController to reach the server's writer.
+func extendLockWriteDeadline(w http.ResponseWriter, timeout time.Duration) {
+	if timeout <= 0 {
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(
+		time.Now().Add(timeout + lockWriteDeadlineMargin),
+	)
 }
 
 // lockRequest is the POST /api/v1/tasks/{id}/lock body. Its five fields are
@@ -199,6 +227,7 @@ func lockRequestError(request lockRequest) string {
 // handleTakeLock serves POST /api/v1/tasks/{id}/lock.
 func handleTakeLock(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		extendLockWriteDeadline(w, deps.lock.Timeout)
 		item, ok := resolveLockTask(deps.index, deps.tasksDir, mux.Vars(r)["id"])
 		if !ok {
 			writeLockError(w, http.StatusNotFound, ErrorCodeNotFound, "task not found")
@@ -267,6 +296,7 @@ func handleCheckLock(deps writeDeps) http.HandlerFunc {
 // handleReleaseLock serves DELETE /api/v1/tasks/{id}/lock?lock_id=<id>.
 func handleReleaseLock(deps writeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		extendLockWriteDeadline(w, deps.lock.Timeout)
 		item, ok := resolveLockTask(deps.index, deps.tasksDir, mux.Vars(r)["id"])
 		if !ok {
 			writeLockError(w, http.StatusNotFound, ErrorCodeNotFound, "task not found")
