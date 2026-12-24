@@ -50,6 +50,8 @@ var _ = Describe("Flag sets running", func() {
 			VaultPath: vaultPath, VaultName: "test",
 			TasksDir: "25 Tasks", GoalsDir: "24 Goals", TopicsDir: "23 Topics",
 		}, fakeMetrics{})
+		// Scan the empty archive once so creates and lookups are not failed closed.
+		Expect(index.Build(ctx, newTestStore())).To(Succeed())
 		writer = &fakeWriter{}
 		clock := libtime.NewCurrentDateTime()
 		clock.SetNow(libtime.NewDateTime(2026, time.October, 23, 12, 0, 0, 0, time.UTC))

@@ -79,6 +79,9 @@ var _ = Describe("Create then address the created task", func() {
 			TasksDir:  "25 Tasks",
 			GoalsDir:  "24 Goals",
 		}, fakeMetrics{})
+		// Build the empty vault once so the archive is scanned and ready; the
+		// create-then-address specs below still run no rebuild after the create.
+		Expect(index.Build(ctx, newTestStore())).To(Succeed())
 
 		writer = &diskWriter{vaultPath: vaultPath}
 		clock := libtime.NewCurrentDateTime()

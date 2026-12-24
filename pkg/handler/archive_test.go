@@ -1,0 +1,389 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package handler_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	libtime "github.com/bborbe/time"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/prometheus"
+
+	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/handler"
+)
+
+// The real Prometheus registry rejects a second NewMetrics in the same process
+// because the file-read counter carries no constant labels, so the archive
+// specs share one instance and one vault label.
+var (
+	archiveMetricsOnce sync.Once
+	archiveMetricsInst vaultapi.Metrics
+	archiveMetricsName string
+)
+
+func sharedArchiveMetrics() (vaultapi.Metrics, string) {
+	archiveMetricsOnce.Do(func() {
+		archiveMetricsName = "archive-metrics-vault"
+		archiveMetricsInst = vaultapi.NewMetrics("test", archiveMetricsName)
+	})
+	return archiveMetricsInst, archiveMetricsName
+}
+
+func gatherGaugeValue(name, vault string) float64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	Expect(err).To(BeNil())
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "vault" && label.GetValue() == vault {
+					return metric.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	return -1
+}
+
+type archiveFixture struct {
+	ctx       context.Context
+	vaultPath string
+	tasksDir  string
+	index     *vaultapi.Index
+	writer    *fakeWriter
+	router    http.Handler
+}
+
+func newArchiveFixture(
+	ctx context.Context,
+	vaultName string,
+	metrics vaultapi.Metrics,
+) *archiveFixture {
+	vaultPath, err := os.MkdirTemp("", "vault-api-archive-handler")
+	Expect(err).To(BeNil())
+	tasksDir := filepath.Join(vaultPath, "25 Tasks")
+	Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+	Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+
+	index := vaultapi.NewIndex(vaultapi.Config{
+		VaultPath: vaultPath,
+		VaultName: vaultName,
+		TasksDir:  "25 Tasks",
+		GoalsDir:  "24 Goals",
+	}, metrics)
+	writer := &fakeWriter{}
+	clock := libtime.NewCurrentDateTime()
+	clock.SetNow(libtime.NewDateTime(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+	router := handler.NewHandler(
+		ctx,
+		index,
+		newTestStore(),
+		"test-secret",
+		vaultPath,
+		"25 Tasks",
+		vaultName,
+		writer,
+		clock,
+		&recordingPublisher{},
+		&fakeRefClient{},
+		nil,
+	)
+	return &archiveFixture{
+		ctx:       ctx,
+		vaultPath: vaultPath,
+		tasksDir:  tasksDir,
+		index:     index,
+		writer:    writer,
+		router:    router,
+	}
+}
+
+func (f *archiveFixture) cleanup() {
+	Expect(os.RemoveAll(f.vaultPath)).To(Succeed())
+}
+
+func (f *archiveFixture) writeLive(name, content string) {
+	Expect(os.WriteFile(
+		filepath.Join(f.tasksDir, name+".md"), []byte(content), 0o600,
+	)).To(Succeed())
+}
+
+func (f *archiveFixture) writeArchived(date, name, content string) {
+	dir := filepath.Join(f.tasksDir, "archive", filepath.FromSlash(date))
+	Expect(os.MkdirAll(dir, 0o700)).To(Succeed())
+	Expect(os.WriteFile(filepath.Join(dir, name+".md"), []byte(content), 0o600)).To(Succeed())
+}
+
+func (f *archiveFixture) build() {
+	Expect(f.index.Build(f.ctx, newTestStore())).To(Succeed())
+}
+
+func (f *archiveFixture) call(method, path, body string) *httptest.ResponseRecorder {
+	request := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+	request.Header.Set("X-Gateway-Secret", "test-secret")
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	f.router.ServeHTTP(recorder, request)
+	return recorder
+}
+
+func (f *archiveFixture) decode(recorder *httptest.ResponseRecorder) map[string]any {
+	var body map[string]any
+	Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+	return body
+}
+
+var _ = Describe("Archived task lookup and list visibility", func() {
+	It(
+		"serves archived pages by identifier, title and slug and lists only non-terminal ones",
+		func() {
+			ctx := context.Background()
+			metrics, vaultName := sharedArchiveMetrics()
+			fixture := newArchiveFixture(ctx, vaultName, metrics)
+			defer fixture.cleanup()
+
+			const identifier = "11111111-2222-3333-4444-555555555555"
+			fixedTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+			fixture.writeLive(
+				"Alpha",
+				"---\nstatus: completed\ntask_identifier: task-alpha\n---\n\nAlpha\n",
+			)
+			Expect(os.Chtimes(
+				filepath.Join(fixture.tasksDir, "Alpha.md"), fixedTime, fixedTime,
+			)).To(Succeed())
+			fixture.writeArchived(
+				"2026/12/01",
+				"Beta",
+				"---\ntask_identifier: "+identifier+"\nstatus: completed\n---\n\nBeta\n",
+			)
+			fixture.build()
+
+			for _, id := range []string{identifier, "Beta", "beta"} {
+				recorder := fixture.call(http.MethodGet, "/api/v1/tasks/"+id, "")
+				Expect(
+					recorder.Code,
+				).To(Equal(http.StatusOK), "id=%q body=%s", id, recorder.Body.String())
+				body := fixture.decode(recorder)
+				Expect(body["id"]).To(Equal(identifier))
+				Expect(body["title"]).To(Equal("Beta"))
+			}
+
+			list := fixture.call(http.MethodGet, "/api/v1/tasks", "")
+			Expect(list.Code).To(Equal(http.StatusOK))
+			var listBody struct {
+				Items []struct {
+					Title string `json:"title"`
+				} `json:"items"`
+				Total int `json:"total"`
+			}
+			Expect(json.Unmarshal(list.Body.Bytes(), &listBody)).To(Succeed())
+			Expect(listBody.Total).To(Equal(1))
+			Expect(listBody.Items).To(HaveLen(1))
+			Expect(listBody.Items[0].Title).To(Equal("Alpha"))
+			Expect(list.Body.String()).NotTo(ContainSubstring("Beta"))
+
+			completed := fixture.call(http.MethodGet, "/api/v1/tasks?status=completed", "")
+			Expect(completed.Code).To(Equal(http.StatusOK))
+			Expect(json.Unmarshal(completed.Body.Bytes(), &listBody)).To(Succeed())
+			Expect(listBody.Total).To(Equal(1))
+			Expect(listBody.Items).To(HaveLen(1))
+			Expect(listBody.Items[0].Title).To(Equal("Alpha"))
+			Expect(completed.Body.String()).NotTo(ContainSubstring("Beta"))
+
+			// The same vault without the archive folder must serialise identically.
+			bare := newArchiveFixture(ctx, vaultName, fakeMetrics{})
+			defer bare.cleanup()
+			bare.writeLive(
+				"Alpha",
+				"---\nstatus: completed\ntask_identifier: task-alpha\n---\n\nAlpha\n",
+			)
+			Expect(os.Chtimes(
+				filepath.Join(bare.tasksDir, "Alpha.md"), fixedTime, fixedTime,
+			)).To(Succeed())
+			bare.build()
+			bareList := bare.call(http.MethodGet, "/api/v1/tasks", "")
+			Expect(bareList.Code).To(Equal(http.StatusOK))
+			Expect(list.Body.String()).To(Equal(bareList.Body.String()))
+
+			fixture.writeArchived(
+				"2026/12/01",
+				"Delta",
+				"---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n",
+			)
+			fixture.build()
+
+			all := fixture.call(http.MethodGet, "/api/v1/tasks", "")
+			Expect(all.Code).To(Equal(http.StatusOK))
+			var items struct {
+				Items []struct {
+					Title string `json:"title"`
+					Path  string `json:"path"`
+				} `json:"items"`
+				Total int `json:"total"`
+			}
+			Expect(json.Unmarshal(all.Body.Bytes(), &items)).To(Succeed())
+			Expect(items.Total).To(Equal(2))
+			Expect(items.Items).To(HaveLen(2))
+			Expect(items.Items[0].Title).To(Equal("Alpha"))
+			Expect(items.Items[1].Title).To(Equal("Delta"))
+			Expect(items.Items[1].Path).To(Equal("25 Tasks/archive/2026/12/01/Delta.md"))
+
+			inProgress := fixture.call(http.MethodGet, "/api/v1/tasks?status=in_progress", "")
+			Expect(inProgress.Code).To(Equal(http.StatusOK))
+			Expect(json.Unmarshal(inProgress.Body.Bytes(), &items)).To(Succeed())
+			Expect(items.Total).To(Equal(1))
+			Expect(items.Items).To(HaveLen(1))
+			Expect(items.Items[0].Title).To(Equal("Delta"))
+			Expect(items.Items[0].Path).To(Equal("25 Tasks/archive/2026/12/01/Delta.md"))
+
+			Expect(gatherGaugeValue("vault_api_archive_nonterminal_pages", vaultName)).
+				To(Equal(1.0))
+		},
+	)
+})
+
+var _ = Describe("Archived task lookup fail-closed", func() {
+	const unknownCreate = `{"title":"Fresh Task","frontmatter":` +
+		`{"task_identifier":"fresh-task-1","status":"next"},"body":"Body\n"}`
+
+	It("answers 503 and writes nothing while the archive path is a regular file", func() {
+		ctx := context.Background()
+		fixture := newArchiveFixture(ctx, "archive-ac2-file", fakeMetrics{})
+		defer fixture.cleanup()
+		Expect(os.WriteFile(
+			filepath.Join(fixture.tasksDir, "archive"),
+			[]byte("not a directory"),
+			0o600,
+		)).To(Succeed())
+		fixture.build()
+
+		lookup := fixture.call(http.MethodGet, "/api/v1/tasks/unknown-id", "")
+		fmt.Fprintf(GinkgoWriter, "regular-file archive GET unknown status=%d\n", lookup.Code)
+		Expect(lookup.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(lookup)["error"]).To(Equal("archive_index_unavailable"))
+
+		create := fixture.call(http.MethodPost, "/api/v1/tasks", unknownCreate)
+		fmt.Fprintf(GinkgoWriter, "regular-file archive POST create status=%d\n", create.Code)
+		Expect(create.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(create)["error"]).To(Equal("archive_index_unavailable"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+
+		Expect(os.Remove(filepath.Join(fixture.tasksDir, "archive"))).To(Succeed())
+		fixture.build()
+
+		missing := fixture.call(http.MethodGet, "/api/v1/tasks/unknown-id", "")
+		fmt.Fprintf(GinkgoWriter, "archive-removed GET unknown status=%d\n", missing.Code)
+		Expect(missing.Code).To(Equal(http.StatusNotFound))
+		Expect(fixture.decode(missing)["error"]).To(Equal("not_found"))
+
+		created := fixture.call(http.MethodPost, "/api/v1/tasks", unknownCreate)
+		fmt.Fprintf(GinkgoWriter, "archive-removed POST create status=%d\n", created.Code)
+		Expect(created.Code).To(Equal(http.StatusCreated))
+		Expect(fixture.writer.calls).To(HaveLen(1))
+	})
+
+	It("answers 503 and writes nothing on a fresh index whose archive scan has not run", func() {
+		ctx := context.Background()
+		fixture := newArchiveFixture(ctx, "archive-ac2-fresh", fakeMetrics{})
+		defer fixture.cleanup()
+
+		lookup := fixture.call(http.MethodGet, "/api/v1/tasks/unknown-id", "")
+		fmt.Fprintf(GinkgoWriter, "fresh-index GET unknown status=%d\n", lookup.Code)
+		Expect(lookup.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(lookup)["error"]).To(Equal("archive_index_unavailable"))
+
+		create := fixture.call(http.MethodPost, "/api/v1/tasks", unknownCreate)
+		fmt.Fprintf(GinkgoWriter, "fresh-index POST create status=%d\n", create.Code)
+		Expect(create.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(create)["error"]).To(Equal("archive_index_unavailable"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+
+		fixture.build()
+
+		missing := fixture.call(http.MethodGet, "/api/v1/tasks/unknown-id", "")
+		fmt.Fprintf(GinkgoWriter, "fresh-index-after-build GET unknown status=%d\n", missing.Code)
+		Expect(missing.Code).To(Equal(http.StatusNotFound))
+
+		created := fixture.call(http.MethodPost, "/api/v1/tasks", unknownCreate)
+		fmt.Fprintf(GinkgoWriter, "fresh-index-after-build POST create status=%d\n", created.Code)
+		Expect(created.Code).To(Equal(http.StatusCreated))
+		Expect(fixture.writer.calls).To(HaveLen(1))
+	})
+})
+
+var _ = Describe("Archived unreadable pages", func() {
+	It("answers 422 on read and refuses creates naming the archived path", func() {
+		ctx := context.Background()
+		metrics, vaultName := sharedArchiveMetrics()
+		fixture := newArchiveFixture(ctx, vaultName, metrics)
+		defer fixture.cleanup()
+
+		const brokenID = "11111111-2222-3333-4444-555555555555"
+		fixture.writeArchived(
+			"2026/12/01",
+			"Broken",
+			"---\ntask_identifier: "+brokenID+"\nbad: [unclosed\n---\n\nBroken\n",
+		)
+		fixture.writeArchived(
+			"2026/12/01",
+			"Odd",
+			"---\nstatus: sideways\n---\n\nOdd\n",
+		)
+		fixture.build()
+
+		read := fixture.call(http.MethodGet, "/api/v1/tasks/Broken", "")
+		Expect(read.Code).To(Equal(http.StatusUnprocessableEntity))
+		readBody := fixture.decode(read)
+		Expect(readBody["error"]).To(Equal("invalid_frontmatter"))
+		Expect(readBody["path"]).To(Equal("25 Tasks/archive/2026/12/01/Broken.md"))
+
+		createByTitle := fixture.call(
+			http.MethodPost,
+			"/api/v1/tasks",
+			`{"title":"Broken","frontmatter":{"status":"next"},"body":"Body\n"}`,
+		)
+		Expect(createByTitle.Code).To(Equal(http.StatusConflict))
+		titleBody := fixture.decode(createByTitle)
+		Expect(titleBody["error"]).To(Equal("task_exists"))
+		Expect(titleBody["path"]).To(Equal("25 Tasks/archive/2026/12/01/Broken.md"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+
+		createByIdentifier := fixture.call(
+			http.MethodPost,
+			"/api/v1/tasks",
+			`{"title":"Other Task","frontmatter":{"task_identifier":"`+brokenID+
+				`","status":"next"},"body":"Body\n"}`,
+		)
+		Expect(createByIdentifier.Code).To(Equal(http.StatusConflict))
+		idBody := fixture.decode(createByIdentifier)
+		Expect(idBody["error"]).To(Equal("task_exists"))
+		Expect(idBody["path"]).To(Equal("25 Tasks/archive/2026/12/01/Broken.md"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+
+		list := fixture.call(http.MethodGet, "/api/v1/tasks", "")
+		Expect(list.Code).To(Equal(http.StatusOK))
+		var listBody struct {
+			Warnings int `json:"warnings"`
+		}
+		Expect(json.Unmarshal(list.Body.Bytes(), &listBody)).To(Succeed())
+		Expect(listBody.Warnings).To(Equal(2))
+
+		Expect(gatherGaugeValue("vault_api_archive_unreadable_pages", vaultName)).
+			To(Equal(2.0))
+	})
+})

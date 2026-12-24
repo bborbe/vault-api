@@ -182,36 +182,39 @@ var _ = Describe("GitDiffer", func() {
 		}))
 	})
 
-	It("publishes no event for a real move commit into the archive and one upsert for the move back", func() {
-		publisher := &fakePublisher{}
-		emitter := vaultapi.NewEmitter(vaultapi.Config{
-			VaultPath: vaultPath,
-			VaultName: "private-personal",
-			TasksDir:  "25 Tasks",
-			GoalsDir:  "24 Goals",
-		}, differ, publisher)
-		content := "---\ntask_identifier: 11111111-2222-3333-4444-555555555555\nstatus: completed\n---\n# Probe\n"
-		write("25 Tasks/Probe Task.md", content)
-		beforeMove := commit("add finished probe")
+	It(
+		"publishes no event for a real move commit into the archive and one upsert for the move back",
+		func() {
+			publisher := &fakePublisher{}
+			emitter := vaultapi.NewEmitter(vaultapi.Config{
+				VaultPath: vaultPath,
+				VaultName: "private-personal",
+				TasksDir:  "25 Tasks",
+				GoalsDir:  "24 Goals",
+			}, differ, publisher)
+			content := "---\ntask_identifier: 11111111-2222-3333-4444-555555555555\nstatus: completed\n---\n# Probe\n"
+			write("25 Tasks/Probe Task.md", content)
+			beforeMove := commit("add finished probe")
 
-		Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks/Probe Task.md"))).To(Succeed())
-		write("25 Tasks/archive/2026/12/15/Probe Task.md", content)
-		afterMove := commit("archive probe")
-		Expect(emitter.Emit(ctx, beforeMove, afterMove)).To(Succeed())
-		Expect(publisher.changed).To(BeEmpty())
-		Expect(publisher.deleted).To(BeEmpty())
+			Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks/Probe Task.md"))).To(Succeed())
+			write("25 Tasks/archive/2026/12/15/Probe Task.md", content)
+			afterMove := commit("archive probe")
+			Expect(emitter.Emit(ctx, beforeMove, afterMove)).To(Succeed())
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
 
-		Expect(os.Remove(
-			filepath.Join(vaultPath, "25 Tasks/archive/2026/12/15/Probe Task.md"),
-		)).To(Succeed())
-		write(
-			"25 Tasks/Probe Task.md",
-			"---\ntask_identifier: 11111111-2222-3333-4444-555555555555\nstatus: in_progress\n---\n# Reopened\n",
-		)
-		afterReopen := commit("reopen probe")
-		Expect(emitter.Emit(ctx, afterMove, afterReopen)).To(Succeed())
-		Expect(publisher.deleted).To(BeEmpty())
-		Expect(publisher.changed).To(HaveLen(1))
-		Expect(string(publisher.changed[0].Content)).To(Equal("# Reopened\n"))
-	})
+			Expect(os.Remove(
+				filepath.Join(vaultPath, "25 Tasks/archive/2026/12/15/Probe Task.md"),
+			)).To(Succeed())
+			write(
+				"25 Tasks/Probe Task.md",
+				"---\ntask_identifier: 11111111-2222-3333-4444-555555555555\nstatus: in_progress\n---\n# Reopened\n",
+			)
+			afterReopen := commit("reopen probe")
+			Expect(emitter.Emit(ctx, afterMove, afterReopen)).To(Succeed())
+			Expect(publisher.deleted).To(BeEmpty())
+			Expect(publisher.changed).To(HaveLen(1))
+			Expect(string(publisher.changed[0].Content)).To(Equal("# Reopened\n"))
+		},
+	)
 })

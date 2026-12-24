@@ -118,9 +118,13 @@ func (b *refreshBatch) commit() {
 		c.apply(op)
 	}
 	counts, tasksChanged := c.finishLocked()
+	archiveUnreadable := c.i.archiveUnreadable
+	archiveNonTerminal := c.i.archiveNonTerminal
 	c.i.mu.Unlock()
 	if tasksChanged {
 		c.i.metrics.SetOpenTasks(counts)
+		c.i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
+		c.i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
 	}
 	for _, ev := range c.events {
 		c.i.publishChange(ev)

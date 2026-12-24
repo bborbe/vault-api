@@ -102,6 +102,10 @@ func (fakeMetrics) SetOpenTasks(map[vaultapi.OpenTaskKey]int) {}
 
 func (fakeMetrics) SetGitRestWriteStalled(bool) {}
 
+func (fakeMetrics) SetArchiveUnreadablePages(int) {}
+
+func (fakeMetrics) SetArchiveNonterminalPages(int) {}
+
 // newTestStore is the page storage every handler suite hands to NewHandler. The
 // handlers read through it rather than the filesystem, so it must be a real
 // store even where the spec never exercises a read.

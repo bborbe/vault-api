@@ -84,6 +84,7 @@ type Metrics interface {
 	FileReadMetrics
 	OpenTaskMetrics
 	GitRestWriteMetrics
+	ArchiveMetrics
 }
 
 // FileReadMetrics counts vault file reads, by read kind.
@@ -103,6 +104,16 @@ type GitRestWriteMetrics interface {
 	// a readiness gate: a single replica draining on a transient git-rest
 	// slowdown would remove the only Service endpoint.
 	SetGitRestWriteStalled(stalled bool)
+}
+
+// ArchiveMetrics publishes the archived task page gauges.
+type ArchiveMetrics interface {
+	// SetArchiveUnreadablePages publishes the number of archived task pages whose
+	// frontmatter could not be parsed or whose status is unknown.
+	SetArchiveUnreadablePages(count int)
+	// SetArchiveNonterminalPages publishes the number of archived task pages whose
+	// status is neither completed nor aborted.
+	SetArchiveNonterminalPages(count int)
 }
 
 // NewMetrics creates the service metrics and registers them. The file-read
@@ -141,21 +152,58 @@ func NewMetrics(instanceStage string, vault string) Metrics {
 				"vault":          vault,
 			},
 		}),
+		archiveUnreadable: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vault_api_archive_unreadable_pages",
+			Help: "Number of archived task pages whose frontmatter could not be parsed or whose status is unknown.",
+			ConstLabels: prometheus.Labels{
+				"instance_stage": instanceStage,
+				"vault":          vault,
+			},
+		}),
+		archiveNonterminal: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "vault_api_archive_nonterminal_pages",
+			Help: "Number of archived task pages whose status is neither completed nor aborted.",
+			ConstLabels: prometheus.Labels{
+				"instance_stage": instanceStage,
+				"vault":          vault,
+			},
+		}),
 	}
-	prometheus.MustRegister(m.fileReads, m.openTasks, m.writeStalled)
+	prometheus.MustRegister(
+		m.fileReads,
+		m.openTasks,
+		m.writeStalled,
+		m.archiveUnreadable,
+		m.archiveNonterminal,
+	)
 	for _, kind := range []string{FileReadKindList, FileReadKindRead} {
 		m.fileReads.WithLabelValues(kind).Add(0)
 	}
 	// Pre-initialise the stall gauge at 0 so the series exists from boot and an
 	// alert on `== 1` has a healthy baseline to compare against.
 	m.writeStalled.Set(0)
+	// Pre-initialise the archive gauges at 0 so both series exist from boot.
+	m.archiveUnreadable.Set(0)
+	m.archiveNonterminal.Set(0)
 	return m
 }
 
 type metrics struct {
-	fileReads    *prometheus.CounterVec
-	openTasks    *prometheus.GaugeVec
-	writeStalled prometheus.Gauge
+	fileReads          *prometheus.CounterVec
+	openTasks          *prometheus.GaugeVec
+	writeStalled       prometheus.Gauge
+	archiveUnreadable  prometheus.Gauge
+	archiveNonterminal prometheus.Gauge
+}
+
+// SetArchiveUnreadablePages publishes the unreadable archived page count.
+func (m *metrics) SetArchiveUnreadablePages(count int) {
+	m.archiveUnreadable.Set(float64(count))
+}
+
+// SetArchiveNonterminalPages publishes the non-terminal archived page count.
+func (m *metrics) SetArchiveNonterminalPages(count int) {
+	m.archiveNonterminal.Set(float64(count))
 }
 
 func (m *metrics) SetGitRestWriteStalled(stalled bool) {

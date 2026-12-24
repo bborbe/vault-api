@@ -442,11 +442,9 @@ func handleTarEntry(
 	if header.Typeflag != tar.TypeReg {
 		return nil
 	}
-	if name, isCapture, isNested := classifyExportEntry(rel, captureDir); isCapture ||
-		isNested {
-		if !isCapture || taskPages == nil || parse == nil {
-			// Nested files under the captured directory are never listed by
-			// the task build, so they are neither written nor retained.
+	name, isCapture, isNested := classifyExportEntry(rel, captureDir)
+	if isCapture {
+		if taskPages == nil || parse == nil {
 			return nil
 		}
 		data, err := readTarPayload(reader, header.Size)
@@ -458,6 +456,12 @@ func handleTarEntry(
 			return errors.Wrap(ctx, ctx.Err(), "untar cancelled")
 		case captureJobs <- captureJob{name: name, content: data}:
 		}
+		return nil
+	}
+	if isNested && !isArchivedExportEntry(rel, captureDir) {
+		// Nested files under the captured directory are never listed by the task
+		// build, so they are neither written nor retained — except archived task
+		// pages, which the archive scan reads from the export root.
 		return nil
 	}
 	// The payload is read into a buffer before a worker opens the file, so a
@@ -510,6 +514,19 @@ func classifyExportEntry(rel, captureDir string) (name string, isCapture, isNest
 		return "", false, true
 	}
 	return strings.TrimSuffix(rest, ".md"), true, false
+}
+
+// isArchivedExportEntry reports whether a nested export entry is an archived
+// task page the archive scan reads, so the export must materialize it at its own
+// relative path. Every other nested file under the captured directory stays
+// skipped.
+func isArchivedExportEntry(rel, captureDir string) bool {
+	if captureDir == "" {
+		return false
+	}
+	vaultRel := strings.TrimPrefix(filepath.ToSlash(rel), "/")
+	_, _, ok := parseArchivePath(captureDir, vaultRel)
+	return ok
 }
 
 // writeTarEntry writes one extracted file, creating its parent directory if

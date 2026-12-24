@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [003-archive-task-index]
+summary: Added the archived task lookup table, fail-closed archive state, archive-aware reads/writes/lists, export extraction, two archive gauges, tests, and changelog entry.
+execution_id: 9ca0496e-2cff-5021-866e-a87c7071ef1c-exec-006-spec-003-archive-table
+dark-factory-version: dev
 created: "2026-12-23T22:30:00Z"
 queued: "2026-12-23T21:41:16Z"
+started: "2026-12-24T14:36:38Z"
+completed: "2026-12-24T15:09:50Z"
 ---
 
 # Archived task pages: lookup table, lookup fallback, fail-closed state and list visibility

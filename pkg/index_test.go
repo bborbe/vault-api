@@ -1697,11 +1697,13 @@ var _ = Describe("FetchAge", func() {
 })
 
 type testMetrics struct {
-	mu           sync.Mutex
-	reads        map[string]int64
-	openTasks    map[vaultapi.OpenTaskKey]int
-	setCalls     int
-	writeStalled bool
+	mu                      sync.Mutex
+	reads                   map[string]int64
+	openTasks               map[vaultapi.OpenTaskKey]int
+	setCalls                int
+	writeStalled            bool
+	archiveUnreadablePages  int
+	archiveNonterminalPages int
 }
 
 func (m *testMetrics) AddFileReads(kind string, count int64) {
@@ -1721,6 +1723,18 @@ func (m *testMetrics) SetGitRestWriteStalled(stalled bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.writeStalled = stalled
+}
+
+func (m *testMetrics) SetArchiveUnreadablePages(count int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.archiveUnreadablePages = count
+}
+
+func (m *testMetrics) SetArchiveNonterminalPages(count int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.archiveNonterminalPages = count
 }
 
 func taskFrontmatter(lines ...string) string {

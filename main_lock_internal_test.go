@@ -59,17 +59,23 @@ var _ = Describe("Lock config", func() {
 		}
 		client := app.lockClient()
 		for i := 0; i < 3; i++ {
-			result, err := client.TakeLock(context.Background(), "25 Tasks/Alpha.md", gitrest.LockRequest{
-				LockCluster:    "nukeprod",
-				LockJob:        "job-1",
-				LockID:         "lock-1",
-				LockValidUntil: "2026-12-23T12:00:00Z",
-				LockKeys:       []string{"task/task-1"},
-			})
+			result, err := client.TakeLock(
+				context.Background(),
+				"25 Tasks/Alpha.md",
+				gitrest.LockRequest{
+					LockCluster:    "nukeprod",
+					LockJob:        "job-1",
+					LockID:         "lock-1",
+					LockValidUntil: "2026-12-23T12:00:00Z",
+					LockKeys:       []string{"task/task-1"},
+				},
+			)
 			Expect(err).To(BeNil())
 			Expect(result.LockID).To(Equal("lock-1"))
 		}
 		stalled, reason := health.Stalled()
-		Expect(stalled).To(BeFalse(), "lockClient must not feed the write-stall tracker: %s", reason)
+		Expect(
+			stalled,
+		).To(BeFalse(), "lockClient must not feed the write-stall tracker: %s", reason)
 	})
 })

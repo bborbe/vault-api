@@ -236,18 +236,38 @@ func loadCommittedDocument(
 	ref string,
 ) (document, bool) {
 	item, found, invalid := deps.index.GetTask(id)
-	if !found {
-		if invalid != "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-				"error":  "invalid_frontmatter",
-				"reason": invalid,
-				"path":   id,
-			})
-			return document{}, false
-		}
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+	if found {
+		return committedDocument(ctx, w, deps, item, ref)
+	}
+	if invalid != "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":  "invalid_frontmatter",
+			"reason": invalid,
+			"path":   id,
+		})
 		return document{}, false
 	}
+	entry, archived := deps.index.GetArchivedTask(id)
+	if !archived {
+		writeArchiveMiss(w, deps.index.ArchiveState())
+		return document{}, false
+	}
+	_, item, ok := resolveArchivedTaskItem(ctx, w, deps, deps.index, entry, deps.vaultPath)
+	if !ok {
+		return document{}, false
+	}
+	return committedDocument(ctx, w, deps, item, ref)
+}
+
+// committedDocument reads the indexed item's page at ref and parses its
+// frontmatter, answering the differ and parse failures itself.
+func committedDocument(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	item vaultapi.TaskItem,
+	ref string,
+) (document, bool) {
 	raw, err := deps.differ.ReadAt(ctx, ref, item.Path)
 	if err != nil {
 		// A path absent from a ref that does resolve is the ordinary
@@ -713,8 +733,18 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 			return
 		}
 		path := filepath.ToSlash(filepath.Join(deps.tasksDir, title+".md"))
+		// A create must not land while the archive has not been scanned: an
+		// unscanned archive cannot prove the new task is not a duplicate of a
+		// finished one, so the route fails closed and writes nothing.
+		if !archiveReadyForCreate(w, deps) {
+			return
+		}
 		if _, err := os.Stat(filepath.Join(deps.vaultPath, filepath.FromSlash(path))); err == nil {
 			answerOccupiedPath(ctx, w, deps, request, title, path)
+			return
+		}
+		if entry, archived := deps.index.GetArchivedTask(title); archived {
+			writeTaskExists(w, entry.Path, archivedOccupant(entry), true)
 			return
 		}
 		frontmatter, ok := prepareCreateFrontmatter(w, deps, request.Frontmatter, path)
@@ -990,6 +1020,35 @@ func reopenTerminalTask(
 	})
 }
 
+// archiveReadyForCreate reports whether a create may proceed: an archive that
+// has not been scanned successfully fails closed with 503, so a create writes
+// nothing while a finished task could be hidden in the archive.
+func archiveReadyForCreate(w http.ResponseWriter, deps writeDeps) bool {
+	if deps.index.ArchiveState() == vaultapi.ArchiveReady {
+		return true
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": "archive_index_unavailable",
+	})
+	return false
+}
+
+// archivedOccupant builds the occupant identity a create refusal names for an
+// archived page, so the caller can tell which archived record holds the title or
+// identifier.
+func archivedOccupant(entry vaultapi.ArchiveEntry) vaultapi.TaskItem {
+	id := entry.TaskIdentifier
+	if id == "" {
+		id = entry.Slug
+	}
+	return vaultapi.TaskItem{
+		ID:     id,
+		Title:  entry.Title,
+		Path:   entry.Path,
+		Status: entry.Status,
+	}
+}
+
 // prepareCreateFrontmatter validates the caller's frontmatter and returns it
 // ready to serialise, answering the request itself when any of it is refused.
 func prepareCreateFrontmatter(
@@ -1034,6 +1093,14 @@ func prepareCreateFrontmatter(
 				"error": "task_exists",
 				"id":    identifier,
 				"path":  path,
+			})
+			return nil, false
+		}
+		if entry, archived := deps.index.GetArchivedTask(identifier); archived {
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": "task_exists",
+				"id":    identifier,
+				"path":  entry.Path,
 			})
 			return nil, false
 		}

@@ -140,6 +140,13 @@ type Index struct {
 	taskWarnings     int
 	goalWarnings     int
 	topicWarnings    int
+	// archiveState, archiveByID, archiveUnreadable and archiveNonTerminal are
+	// the archive lookup table and its counts, published alongside the task rows.
+	// They are plain data so a later snapshot can persist them. Guarded by mu.
+	archiveState       ArchiveState
+	archiveByID        map[string]ArchiveEntry
+	archiveUnreadable  int
+	archiveNonTerminal int
 	// verifiedAt is when the index was last confirmed to match the working tree:
 	// set by a successful Build, and advanced by Verify on every refresh tick that
 	// finds the HEAD unmoved. It is the index's staleness clock, so a loop that
@@ -488,6 +495,8 @@ func NewIndex(cfg Config, metrics Metrics) *Index {
 		taskSets:      newTaskSets(),
 		refreshStat:   map[changedPage]PageFileState{},
 		clock:         libtime.NewCurrentDateTime(),
+		archiveState:  ArchiveNotLoaded,
+		archiveByID:   map[string]ArchiveEntry{},
 	}
 }
 
@@ -548,6 +557,8 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 	// Published after the swap so a scrape never sees the new counts against
 	// the old index.
 	i.metrics.SetOpenTasks(openTasksByState(result.tasks))
+	i.metrics.SetArchiveUnreadablePages(result.archiveUnreadable)
+	i.metrics.SetArchiveNonterminalPages(result.archiveNonTerminal)
 	return nil
 }
 
@@ -652,6 +663,11 @@ type buildResult struct {
 	topicWarnings int
 	invalidTopics map[string]string
 	topicByID     map[string]int
+
+	archiveByID        map[string]ArchiveEntry
+	archiveState       ArchiveState
+	archiveUnreadable  int
+	archiveNonTerminal int
 }
 
 // readPages reads the task, goal and topic pages under root into one result. A
@@ -698,6 +714,23 @@ func (i *Index) readPages(
 				root,
 			)
 			return err
+		},
+		func(ctx context.Context) error {
+			entries, unreadable, err := i.scanArchive(ctx, root)
+			if err != nil {
+				// An archive scan failure must not fail the build: the rest of the
+				// index keeps serving, Readiness is unaffected, and a lookup that
+				// misses the live rows fails closed because the state is unavailable.
+				glog.Warningf("archive scan failed for vault %q: %v", i.cfg.VaultName, err)
+				result.archiveState = ArchiveUnavailable
+				result.archiveByID = map[string]ArchiveEntry{}
+				return nil
+			}
+			result.archiveByID = entries
+			result.archiveState = ArchiveReady
+			result.archiveUnreadable = unreadable
+			result.archiveNonTerminal = countArchiveNonTerminal(entries)
+			return nil
 		},
 	)
 	if err != nil {
@@ -852,6 +885,13 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.invalidTopics = nonNilStringMap(result.invalidTopics)
 	i.topicWarnings = result.topicWarnings
 	i.topicByID = result.topicByID
+	i.archiveByID = result.archiveByID
+	if i.archiveByID == nil {
+		i.archiveByID = map[string]ArchiveEntry{}
+	}
+	i.archiveState = result.archiveState
+	i.archiveUnreadable = result.archiveUnreadable
+	i.archiveNonTerminal = result.archiveNonTerminal
 	i.verifiedAt = time.Now()
 	i.head = snap.head
 	i.indexedHead = snap.head
@@ -1518,11 +1558,15 @@ func (i *Index) upsertTaskItem(item TaskItem) {
 	// describe the index as it stood when this write committed, not a state a
 	// concurrent upsert has since replaced.
 	counts := openTasksByState(tasks)
+	archiveUnreadable := i.archiveUnreadable
+	archiveNonTerminal := i.archiveNonTerminal
 	i.mu.Unlock()
 
 	// Published after the swap, like Build, so a scrape never sees the new counts
 	// against the old index.
 	i.metrics.SetOpenTasks(counts)
+	i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
+	i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
 	i.publishChange(stream.Event{Kind: "task", ID: item.ID, Path: item.Path, Item: item})
 }
 
@@ -1550,9 +1594,13 @@ func (i *Index) RemoveTask(path string) (TaskItem, bool) {
 	i.taskByID = byID
 	i.taskSets = sets
 	counts := openTasksByState(tasks)
+	archiveUnreadable := i.archiveUnreadable
+	archiveNonTerminal := i.archiveNonTerminal
 	i.mu.Unlock()
 
 	i.metrics.SetOpenTasks(counts)
+	i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
+	i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
 	i.publishChange(stream.Event{Kind: "task", ID: removed.ID, Path: removed.Path, Deleted: true})
 	return removed, true
 }
@@ -2527,8 +2575,15 @@ func (i *Index) TaskParts(filter TaskFilter) []TaskPart {
 // pair old rows with a new generation.
 func (i *Index) queryOwnTasksWithGeneration(filter TaskFilter) ([]TaskItem, int64, uint64) {
 	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.filterTasks(filter), ageSeconds(i.verifiedAt), i.generation
+	items := i.filterTasks(filter)
+	entries := i.nonTerminalArchiveEntriesLocked()
+	age := ageSeconds(i.verifiedAt)
+	gen := i.generation
+	i.mu.RUnlock()
+	if len(entries) > 0 {
+		items = append(items, i.archiveListItems(context.Background(), entries, filter)...)
+	}
+	return items, age, gen
 }
 
 // TaskPartVersion names one served index's row-set generation and index age
@@ -2587,9 +2642,28 @@ func (i *Index) TaskPartRows(
 		target = extras[pos-1]
 	}
 	target.mu.RLock()
-	defer target.mu.RUnlock()
-	return target.tasks, target.matchingTaskIndexes(filter),
-		ageSeconds(target.verifiedAt), target.generation, true
+	liveTasks := target.tasks
+	indexes := target.matchingTaskIndexes(filter)
+	entries := target.nonTerminalArchiveEntriesLocked()
+	age := ageSeconds(target.verifiedAt)
+	gen := target.generation
+	target.mu.RUnlock()
+	if len(entries) == 0 {
+		return liveTasks, indexes, age, gen, true
+	}
+	archived := target.archiveListItems(context.Background(), entries, filter)
+	if len(archived) == 0 {
+		return liveTasks, indexes, age, gen, true
+	}
+	combined := make([]TaskItem, 0, len(liveTasks)+len(archived))
+	combined = append(combined, liveTasks...)
+	combined = append(combined, archived...)
+	allIndexes := make([]int, 0, len(indexes)+len(archived))
+	allIndexes = append(allIndexes, indexes...)
+	for idx := range archived {
+		allIndexes = append(allIndexes, len(liveTasks)+idx)
+	}
+	return combined, allIndexes, age, gen, true
 }
 
 // QueryTaskPart returns the matching rows of the served index at position pos
@@ -2639,6 +2713,10 @@ func (i *Index) ExcludedTasks(vaults []string) []ExcludedPage {
 	i.mu.RLock()
 	if include(i.cfg.VaultName) {
 		excluded = append(excluded, excludedPagesOf(i.cfg.VaultName, i.invalidTasks)...)
+		excluded = append(
+			excluded,
+			archiveExcludedPages(i.cfg.VaultName, i.archiveByID)...,
+		)
 	}
 	i.mu.RUnlock()
 	for _, extra := range i.attachedIndexes() {
@@ -2647,6 +2725,10 @@ func (i *Index) ExcludedTasks(vaults []string) []ExcludedPage {
 		}
 		extra.mu.RLock()
 		excluded = append(excluded, excludedPagesOf(extra.cfg.VaultName, extra.invalidTasks)...)
+		excluded = append(
+			excluded,
+			archiveExcludedPages(extra.cfg.VaultName, extra.archiveByID)...,
+		)
 		extra.mu.RUnlock()
 	}
 	sort.Slice(excluded, func(a, b int) bool {
@@ -2685,11 +2767,37 @@ func excludedPagesOf(vault string, invalid map[string]string) []ExcludedPage {
 }
 
 // queryOwnTasks answers the task query from this index alone, without the
-// attached vaults.
+// attached vaults. Readable non-terminal archived rows are built on demand from
+// the pages on disk and appended after the live rows.
 func (i *Index) queryOwnTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.filterTasks(filter), i.taskWarnings, ageSeconds(i.verifiedAt)
+	items := i.filterTasks(filter)
+	warnings := i.taskWarnings + i.archiveUnreadable
+	age := ageSeconds(i.verifiedAt)
+	entries := i.nonTerminalArchiveEntriesLocked()
+	i.mu.RUnlock()
+	if len(entries) > 0 {
+		items = append(items, i.archiveListItems(context.Background(), entries, filter)...)
+	}
+	return items, warnings, age
+}
+
+// archiveExcludedPages turns one index's unreadable archived entries into
+// excluded-page rows, one per archived path.
+func archiveExcludedPages(vault string, byID map[string]ArchiveEntry) []ExcludedPage {
+	entries := uniqueArchiveEntries(byID)
+	excluded := make([]ExcludedPage, 0)
+	for _, entry := range entries {
+		if !entry.Unreadable {
+			continue
+		}
+		excluded = append(excluded, ExcludedPage{
+			Vault:  vault,
+			Name:   entry.Path,
+			Reason: "unreadable frontmatter",
+		})
+	}
+	return excluded
 }
 
 func (i *Index) filterTasks(filter TaskFilter) []TaskItem {
@@ -3400,8 +3508,18 @@ func matchesAnyVault(v string, vaults []string) bool {
 // identifier, so it serves the READ that follows a list row. A write names its
 // vault and resolves through GetAttachedTaskInVault instead.
 func (i *Index) GetAttachedTask(id string) (TaskItem, Config, bool) {
-	for _, extra := range i.attachedIndexes() {
+	extras := i.attachedIndexes()
+	for _, extra := range extras {
 		if item, found, _ := extra.GetTask(id); found {
+			return item, extra.cfg, true
+		}
+	}
+	for _, extra := range extras {
+		entry, found := extra.GetArchivedTask(id)
+		if !found || entry.Unreadable {
+			continue
+		}
+		if item, ok := extra.archivedTaskItemFromEntry(context.Background(), entry); ok {
 			return item, extra.cfg, true
 		}
 	}
@@ -3431,13 +3549,47 @@ func (i *Index) GetAttachedTaskInVault(vault, id string) (
 		if !strings.EqualFold(extra.cfg.VaultName, vault) {
 			continue
 		}
-		foundItem, found, invalidFrontmatter := extra.GetTask(id)
-		if !found {
+		if foundItem, ok, invalidFrontmatter := extra.GetTask(id); ok {
+			return foundItem, extra.cfg, "", true
+		} else if invalidFrontmatter != "" {
 			return TaskItem{}, Config{}, invalidFrontmatter, false
 		}
-		return foundItem, extra.cfg, "", true
+		if entry, archived := extra.GetArchivedTask(id); archived {
+			if entry.Unreadable {
+				return TaskItem{}, extra.cfg, "unreadable frontmatter", false
+			}
+			if item, ok := extra.archivedTaskItemFromEntry(context.Background(), entry); ok {
+				return item, extra.cfg, "", true
+			}
+		}
+		return TaskItem{}, Config{}, "", false
 	}
 	return TaskItem{}, Config{}, "", false
+}
+
+// AttachedIndexes returns a copy of the attached vault indexes in attach order.
+func (i *Index) AttachedIndexes() []*Index {
+	return i.attachedIndexes()
+}
+
+// VaultIndex returns the index serving the named vault: the primary when the
+// name matches it, otherwise the attached vault carrying that name. The name
+// comparison is case-insensitive, matching every other vault-name lookup.
+func (i *Index) VaultIndex(vault string) (*Index, bool) {
+	if strings.EqualFold(vault, i.cfg.VaultName) {
+		return i, true
+	}
+	for _, extra := range i.attachedIndexes() {
+		if strings.EqualFold(extra.cfg.VaultName, vault) {
+			return extra, true
+		}
+	}
+	return nil, false
+}
+
+// Config returns a copy of the configuration this index was built for.
+func (i *Index) Config() Config {
+	return i.cfg
 }
 
 // attachedIndexes snapshots the attached list under the lock, so a query never

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -453,20 +454,21 @@ func loadDocument(
 		return loadAttachedWriteDocument(ctx, w, deps, id, vault)
 	}
 	item, found, invalid := deps.index.GetTask(id)
-	if !found {
-		if invalid != "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-				"error":  "invalid_frontmatter",
-				"reason": invalid,
-				"path":   id,
-			})
-			return document{}, false
-		}
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+	if found {
+		return readDocument(
+			ctx, w, deps.store, deps.vaultPath, deps.tasksDir, deps.vault, deps.writer, item,
+		)
+	}
+	if invalid != "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":  "invalid_frontmatter",
+			"reason": invalid,
+			"path":   id,
+		})
 		return document{}, false
 	}
-	return readDocument(
-		ctx, w, deps.store, deps.vaultPath, deps.tasksDir, deps.vault, deps.writer, item,
+	return archivedDocument(
+		ctx, w, deps, id, deps.index, deps.vaultPath, deps.vault, deps.writer,
 	)
 }
 
@@ -488,32 +490,58 @@ func loadAttachedWriteDocument(
 	id string,
 	vault string,
 ) (document, bool) {
-	item, cfg, invalid, found := deps.index.GetAttachedTaskInVault(vault, id)
-	if !found {
-		if invalid != "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-				"error":  "invalid_frontmatter",
-				"reason": invalid,
-				"path":   id,
-			})
-			return document{}, false
-		}
+	target, served := deps.index.VaultIndex(vault)
+	if !served {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return document{}, false
 	}
-	writer, ok := deps.writerFor(vault)
-	if !ok {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"error":  "vault_write_unavailable",
-			"reason": "this instance has no writer for the named vault",
-			"vault":  vault,
-			"path":   item.Path,
+	cfg := target.Config()
+	item, found, invalid := target.GetTask(id)
+	if found {
+		writer, ok := deps.writerFor(vault)
+		if !ok {
+			writeVaultWriteUnavailable(w, vault, item.Path)
+			return document{}, false
+		}
+		return readDocument(
+			ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, writer, item,
+		)
+	}
+	if invalid != "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":  "invalid_frontmatter",
+			"reason": invalid,
+			"path":   id,
 		})
 		return document{}, false
 	}
-	return readDocument(
-		ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, writer, item,
+	entry, archived := target.GetArchivedTask(id)
+	if !archived {
+		writeArchiveMiss(w, target.ArchiveState())
+		return document{}, false
+	}
+	if entry.Unreadable {
+		return loadArchivedDocument(ctx, w, deps, target, entry, cfg.VaultPath, cfg.VaultName, nil)
+	}
+	writer, ok := deps.writerFor(vault)
+	if !ok {
+		writeVaultWriteUnavailable(w, vault, entry.Path)
+		return document{}, false
+	}
+	return loadArchivedDocument(
+		ctx, w, deps, target, entry, cfg.VaultPath, cfg.VaultName, writer,
 	)
+}
+
+// writeVaultWriteUnavailable answers a write naming an attached vault this
+// instance has no writer for.
+func writeVaultWriteUnavailable(w http.ResponseWriter, vault, path string) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error":  "vault_write_unavailable",
+		"reason": "this instance has no writer for the named vault",
+		"vault":  vault,
+		"path":   path,
+	})
 }
 
 // loadReadDocument resolves a single-task read inside the vault the caller named.
@@ -532,21 +560,28 @@ func loadReadDocument(
 	if deps.isPrimaryVault(vault) {
 		return loadDocument(ctx, w, deps, id, "")
 	}
-	item, cfg, invalid, found := deps.index.GetAttachedTaskInVault(vault, id)
-	if !found {
-		if invalid != "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-				"error":  "invalid_frontmatter",
-				"reason": invalid,
-				"path":   id,
-			})
-			return document{}, false
-		}
+	target, served := deps.index.VaultIndex(vault)
+	if !served {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return document{}, false
 	}
-	return readDocument(
-		ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, nil, item,
+	cfg := target.Config()
+	item, found, invalid := target.GetTask(id)
+	if found {
+		return readDocument(
+			ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, nil, item,
+		)
+	}
+	if invalid != "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":  "invalid_frontmatter",
+			"reason": invalid,
+			"path":   id,
+		})
+		return document{}, false
+	}
+	return archivedDocument(
+		ctx, w, deps, id, target, cfg.VaultPath, cfg.VaultName, nil,
 	)
 }
 
@@ -570,14 +605,168 @@ func loadAttachedDocument(
 	if _, found, invalid := deps.index.GetTask(id); found || invalid != "" {
 		return document{}, false, false
 	}
-	item, cfg, found := deps.index.GetAttachedTask(id)
-	if !found {
+	extras := deps.index.AttachedIndexes()
+	for _, extra := range extras {
+		cfg := extra.Config()
+		item, found, invalid := extra.GetTask(id)
+		if found {
+			doc, ok = readDocument(
+				ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, nil, item,
+			)
+			return doc, true, ok
+		}
+		if invalid != "" {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error":  "invalid_frontmatter",
+				"reason": invalid,
+				"path":   id,
+			})
+			return document{}, true, false
+		}
+	}
+	if _, found := deps.index.GetArchivedTask(id); found {
+		// The primary vault's archive holds the id; let loadDocument serve it.
 		return document{}, false, false
 	}
-	doc, ok = readDocument(
-		ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, nil, item,
-	)
-	return doc, true, ok
+	for _, extra := range extras {
+		entry, found := extra.GetArchivedTask(id)
+		if !found {
+			continue
+		}
+		cfg := extra.Config()
+		doc, ok = loadArchivedDocument(
+			ctx, w, deps, extra, entry, cfg.VaultPath, cfg.VaultName, nil,
+		)
+		return doc, true, ok
+	}
+	for _, extra := range extras {
+		if extra.ArchiveState() != vaultapi.ArchiveReady {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error": "archive_index_unavailable",
+			})
+			return document{}, true, false
+		}
+	}
+	return document{}, false, false
+}
+
+// archivedDocument resolves id against one index's archive table after the live
+// lookup missed. A miss answers 404 when the archive is ready and 503 while it is
+// not, so a finished task is never silently reported as not found.
+func archivedDocument(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	id string,
+	target *vaultapi.Index,
+	vaultPath string,
+	vault string,
+	writer gitrest.Client,
+) (document, bool) {
+	entry, found := target.GetArchivedTask(id)
+	if !found {
+		writeArchiveMiss(w, target.ArchiveState())
+		return document{}, false
+	}
+	return loadArchivedDocument(ctx, w, deps, target, entry, vaultPath, vault, writer)
+}
+
+// writeArchiveMiss answers a lookup that missed the live rows and the archive
+// table: 404 when the archive scan has succeeded, 503 while it has not, so an
+// unscanned archive can never turn a finished task into a false not-found.
+func writeArchiveMiss(w http.ResponseWriter, state vaultapi.ArchiveState) {
+	if state == vaultapi.ArchiveReady {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": "archive_index_unavailable",
+	})
+}
+
+// loadArchivedDocument reads one archived page through the page storage and
+// builds the same document shape a live page returns, answering its own errors.
+func loadArchivedDocument(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	index *vaultapi.Index,
+	entry vaultapi.ArchiveEntry,
+	vaultPath string,
+	vault string,
+	writer gitrest.Client,
+) (document, bool) {
+	absPath := workingTreeDocumentAbsPath(vaultPath, entry.Path)
+	absStat := statDocumentPage(absPath)
+	page, item, ok := resolveArchivedTaskItem(ctx, w, deps, index, entry, vaultPath)
+	if !ok {
+		return document{}, false
+	}
+	return document{
+		item:        item,
+		raw:         []byte(page.Content),
+		frontmatter: maps.Clone(page.RawMap()),
+		changed:     map[string]any{},
+		vault:       vault,
+		writer:      writer,
+		absPath:     absPath,
+		absStat:     absStat,
+	}, true
+}
+
+// resolveArchivedTaskItem reads one archived page from the vault-relative archive
+// date directory and projects it through the index's ArchivedTaskItem. An
+// unreadable entry answers 422 naming the archived path; a read or parse failure
+// answers 500 read_failed naming the archived path, never 404.
+func resolveArchivedTaskItem(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	index *vaultapi.Index,
+	entry vaultapi.ArchiveEntry,
+	vaultPath string,
+) (*domain.Page, vaultapi.TaskItem, bool) {
+	if entry.Unreadable {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":  "invalid_frontmatter",
+			"reason": "unreadable frontmatter",
+			"path":   entry.Path,
+		})
+		return nil, vaultapi.TaskItem{}, false
+	}
+	page, err := deps.store.ReadPage(ctx, vaultPath, path.Dir(entry.Path), entry.Title)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  "read_failed",
+			"reason": err.Error(),
+			"path":   entry.Path,
+		})
+		return nil, vaultapi.TaskItem{}, false
+	}
+	item, reason, ok := index.ArchivedTaskItem(page)
+	if !ok {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  "read_failed",
+			"reason": reason,
+			"path":   entry.Path,
+		})
+		return nil, vaultapi.TaskItem{}, false
+	}
+	applyArchivedEntryFields(&item, entry)
+	return page, item, true
+}
+
+// applyArchivedEntryFields pins an archived item's identity fields to its archive
+// entry.
+func applyArchivedEntryFields(item *vaultapi.TaskItem, entry vaultapi.ArchiveEntry) {
+	item.Path = entry.Path
+	item.Title = entry.Title
+	if entry.TaskIdentifier != "" {
+		item.ID = entry.TaskIdentifier
+	} else {
+		item.ID = entry.Slug
+	}
+	item.Status = entry.Status
 }
 
 // readDocument reads one indexed task's page from the given vault tree and parses
@@ -603,7 +792,13 @@ func readDocument(
 	// cache entry is tagged with the older stat and the next read misses.
 	absPath := workingTreeDocumentAbsPath(vaultPath, item.Path)
 	absStat := statDocumentPage(absPath)
-	page, err := store.ReadPage(ctx, vaultPath, tasksDir, item.Title)
+	pagesDir := tasksDir
+	if item.Path != "" {
+		if dir := path.Dir(item.Path); dir != "." && dir != "/" {
+			pagesDir = dir
+		}
+	}
+	page, err := store.ReadPage(ctx, vaultPath, pagesDir, item.Title)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error":  "read_failed",
