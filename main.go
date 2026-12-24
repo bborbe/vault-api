@@ -219,6 +219,11 @@ type application struct {
 	// VaultPath/VaultName, the primary. Off by default, so every cluster
 	// deployment keeps serving exactly its one vault.
 	MultiVault bool `required:"false" arg:"multi-vault"             env:"MULTI_VAULT"             usage:"also serve every other vault in vault-cli's config on the list endpoints (read-only); off = single-vault, the cluster mode"                                                                                                    default:"false"`
+	// LockEnabled registers the task-file lock routes and enables lock-field
+	// projection. Off by default so the surface ships dark until git-rest and the
+	// callers enable it together.
+	LockEnabled bool             `required:"false" arg:"lock-enabled"            env:"LOCK_ENABLED"            usage:"serve the task-file lock routes (POST/GET/DELETE /api/v1/tasks/{id}/lock) and project lock fields on task rows; off by default"                                                                                                default:"false"`
+	LockTimeout libtime.Duration `required:"false" arg:"lock-timeout"            env:"LOCK_TIMEOUT"            usage:"HTTP client timeout for lock take and release (git-rest may run up to 5 fetch-and-push attempts); must be longer than 0"                                                                                                       default:"60s"`
 	// VaultCLIConfig points at a vault-cli config.yaml other than the default.
 	// It exists so a test or a probe can name a broken vault without touching the
 	// live config, which vault-cli, vault-ui and both wrappers also read.
@@ -316,6 +321,7 @@ func (a *application) attachedVaults(
 			TopicsDir:     vault.GetTopicsDir(),
 			ObjectivesDir: vault.GetObjectivesDir(),
 			DecisionsDir:  decisionsDirDefault,
+			LockEnabled:   a.LockEnabled,
 		}
 		storageConfig := storage.DefaultConfig()
 		storageConfig.TasksDir = cfg.TasksDir
@@ -957,6 +963,49 @@ func (a *application) refClient() gitrest.RefClient {
 	)
 }
 
+// validateLockConfig refuses a non-positive lock timeout at startup: a zero or
+// negative client timeout would either fail every take immediately or disable
+// the bound entirely.
+func (a *application) validateLockConfig(ctx context.Context) error {
+	if a.LockTimeout.Duration() <= 0 {
+		return errors.Wrapf(
+			ctx,
+			errors.Errorf(ctx, "lock timeout must be > 0, got %s", a.LockTimeout.Duration()),
+			"validate lock config",
+		)
+	}
+	return nil
+}
+
+// lockClient returns the git-rest lock client. It is deliberately built without
+// the write-stall tracker options: a take or release may legitimately last up
+// to the lock timeout, so it must never count as a stalled round-trip or flip
+// /readiness's write_stall.
+func (a *application) lockClient() gitrest.LockClient {
+	return gitrest.NewLockClient(
+		a.GitRestURL,
+		a.gitRestSecret(),
+		gitRestHTTPClient(),
+		a.LockTimeout.Duration(),
+	)
+}
+
+// newIndex builds the primary vault index from the application's config.
+func (a *application) newIndex(metrics vaultapi.Metrics) *vaultapi.Index {
+	return vaultapi.NewIndex(vaultapi.Config{
+		VaultPath:     a.VaultPath,
+		VaultName:     a.VaultName,
+		TasksDir:      a.TasksDir,
+		GoalsDir:      a.GoalsDir,
+		TopicsDir:     a.TopicsDir,
+		ObjectivesDir: a.ObjectivesDir,
+		DecisionsDir:  a.DecisionsDir,
+		DailyDir:      a.DailyDir,
+		StaleAfter:    a.StaleAfter.Duration(),
+		LockEnabled:   a.LockEnabled,
+	}, metrics)
+}
+
 // installWriteHealth builds the shared git-rest round-trip tracker and installs
 // it on the index, so both clients and /readiness report one signal: a claim or
 // write that hangs or times out on a saturated git-rest turns the readiness
@@ -990,6 +1039,9 @@ func (a *application) Run(ctx context.Context, _ libsentry.Client) error {
 // boot builds the indexes, opens the gate onto the real handler, and runs the
 // background loops until ctx ends.
 func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
+	if err := a.validateLockConfig(ctx); err != nil {
+		return err
+	}
 	metrics := vaultapi.NewMetrics(a.InstanceStage, a.VaultName)
 
 	storageConfig := storage.DefaultConfig()
@@ -998,17 +1050,7 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	storageConfig.TopicsDir = a.TopicsDir
 	store := vaultapi.NewCountingPageStorage(storage.NewPageStorage(storageConfig), metrics)
 
-	index := vaultapi.NewIndex(vaultapi.Config{
-		VaultPath:     a.VaultPath,
-		VaultName:     a.VaultName,
-		TasksDir:      a.TasksDir,
-		GoalsDir:      a.GoalsDir,
-		TopicsDir:     a.TopicsDir,
-		ObjectivesDir: a.ObjectivesDir,
-		DecisionsDir:  a.DecisionsDir,
-		DailyDir:      a.DailyDir,
-		StaleAfter:    a.StaleAfter.Duration(),
-	}, metrics)
+	index := a.newIndex(metrics)
 	changes := newChangeHub(index)
 	build, snapshots := a.warmIndex(ctx, index, store)
 	// The vault list GET /api/v1/vaults serves. It is read here, in Go, from the
@@ -1079,15 +1121,17 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	// It is separate from the writer because a claim write has a third outcome —
 	// it lost the compare-and-swap — that a file write cannot report.
 	refs := a.refClient()
+	lockClient := a.lockClient()
 
 	// The per-vault writers live on the index, beside the attached vaults they
 	// belong to: it is the same registry that resolves an attached id, so a write
 	// that resolves there finds its writer there too.
 	index.SetAttachedWriters(a.attachedWriters(attached))
 
-	gate.Open(handler.NewHandler(
-		ctx, index, store, a.inboundSecret(), a.VaultPath, a.TasksDir, a.eventVaultName(), writer,
-		libtime.NewCurrentDateTime(), taskPublisher, refs, links, changes,
+	gate.Open(handler.NewHandlerWithLocks(
+		ctx, index, store, a.inboundSecret(), a.VaultPath, a.TasksDir, a.eventVaultName(),
+		writer, libtime.NewCurrentDateTime(), taskPublisher, refs, links,
+		handler.LockDeps{Client: lockClient, Enabled: a.LockEnabled}, changes,
 	))
 	glog.V(1).Infof("boot gate opened: first index published")
 

@@ -17,10 +17,16 @@ Typed read API over an Obsidian vault working tree. It serves typed tasks and go
 | `GET/POST/DELETE /api/v1/tasks/{id}/claim` | Read, acquire or release a task claim |
 | `GET/POST/DELETE /api/v1/repos/{owner}/{repo}/claim` | Read, acquire or release a repository claim |
 | `GET/POST/DELETE /api/v1/repos/{owner}/{repo}/pulls/{number}/claim` | Read, acquire or release a per-pull-request claim |
+| `POST /api/v1/tasks/{id}/lock` | Take the lock inside a task file through git-rest; body `lock_cluster`, `lock_job`, `lock_id`, `lock_valid_until`, `lock_keys`; 200 answers `task_id`, `path`, `lock_id`, `lock_valid_until`, `status`, `phase`, `head_sha`; off by default (`--lock-enabled`), 404 when off |
+| `GET /api/v1/tasks/{id}/lock` | Read the lock fresh from the remote (git-rest's real fetch); 200 answers `task_id`, `path`, `lock_id`, `lock_valid_until`, `lock_job`, `status`, `phase`, `head_sha`; empty `lock_id`/`lock_valid_until`/`lock_job` when unlocked, empty `status`/`phase` when the page lacks them; no derived boolean |
+| `DELETE /api/v1/tasks/{id}/lock?lock_id=<id>` | Release the holder's lock through git-rest |
+| `GET /api/v1/locks` | Every live lock from the primary index with its task, holder, expiry and keys (requires `--lock-enabled=true`; answers 404 when disabled) |
 | `GET /readiness` | 200 with `vault`, `index_age_seconds`, `tree_age_seconds`, `head`, `warnings` (plus `write_stall` / `write_stall_reason` when the git-rest write path is stalled, which does **not** change the status); 503 until the first index build, and again whenever either freshness signal leaves `--stale-after`. `?vault=<name>` scopes the answer to one named vault (the primary or an attached vault) |
 | `GET /healthz`, `/metrics`, `/setloglevel/{level}`, `/gc` | Fleet admin endpoints |
 
 `GET /metrics` exposes `vault_api_build_info{version="<resolved>"} 1`, where the version is the link-time version, otherwise `BUILD_GIT_VERSION`, otherwise `dev`.
+
+The task-file lock routes, their flags, reply shapes and error codes are described in [Task file lock](#task-file-lock).
 
 List responses carry `items`, `total`, `warnings`, `index_age_seconds` and `vaults`. A file whose frontmatter does not parse, or whose `status`/`phase` is present but not a known value, is excluded from list results and counted in `warnings` — never coerced.
 
@@ -31,6 +37,16 @@ Task projections also carry the sweep gate's three fields: `progress_hash` — t
 `vaults` names every vault this instance serves — the primary first, then each attached vault. It exists because a list query cannot express **coverage**: a vault this instance does not index and a vault it does index but which has no matching rows both answer with `items: []`. A consumer joining its own configured set against `vaults` is the only way to tell "no source for that vault" from "nothing in that vault". It is the *configured* set, not a liveness claim — an attached vault whose last build failed still appears, so read `/readiness`'s `unavailable_vaults` for the freshness half.
 
 `GET /api/v1/claims` is the one list that reads live rather than from the index, so its envelope is `items`, `total` and `skipped` instead: there is no index whose age could describe a claim, and reporting one would be a number a caller might gate on. `skipped` counts refs under the `claims/` prefix that are not addressable claims — the redrive streak keys are counters, never acquired or released. A claim carries `scope`, `id`, `holder`, `task_id`, `lease_until`, `renew_before` and `lease_token`, and never the transport key: a caller addresses a claim by `scope` and `id`, which is what the renew and release routes accept.
+
+## Task file lock
+
+The task-file lock surface is off by default: `--lock-enabled` (env `LOCK_ENABLED`, default `false`) registers `POST`/`GET`/`DELETE /api/v1/tasks/{id}/lock` and `GET /api/v1/locks`, and projects lock fields on task rows; when off the routes answer `404`, the index projects no lock fields and no git-rest lock call is made. `--lock-timeout` (env `LOCK_TIMEOUT`, default `60s`, must be > 0) is the HTTP client timeout for take and release, while the check keeps the 10 s git-rest timeout; the lock client never feeds the write-stall tracker.
+
+Take (`POST`) answers `task_id`, `path`, `lock_id`, `lock_valid_until`, `status`, `phase` and `head_sha`; check (`GET`) answers `task_id`, `path`, `lock_id`, `lock_valid_until`, `lock_job`, `status`, `phase` and `head_sha`. `status` and `phase` (and `lock_job` on the check) are relayed from git-rest's answer read at the fetched remote head — git-rest is the source — and are empty only when the task page itself lacks the field (for `lock_job`, when the file has no lock); a git-rest answer missing one of those keys answers `503 LOCK_UPSTREAM_FAILED` rather than inventing an empty value. No derived boolean is returned: the caller decides taken/free on its own clock.
+
+Every lock error body has the shape `{"error":{"code":"...","message":"..."}}`; relayed git-rest error bodies keep their fields verbatim. Relayed git-rest codes keep their vocabulary (`LOCK_HELD`, `LOCK_CONFLICT`, `LOCK_ID_MISMATCH`, `MISSING_FRONTMATTER`); vault-api's own codes are `INVALID_BODY`, `NOT_FOUND` and `LOCK_UPSTREAM_FAILED`. A failed read or upstream failure is never reported as free or taken. The endpoint contract is [git-rest's lock contract](https://github.com/bborbe/git-rest/blob/master/docs/locks.md).
+
+`GET /api/v1/locks` is served from the primary index with no git-rest call and no per-request disk read. Its envelope is `items`, `total`, `vault`, `head`, `index_age_seconds` and `as_of`; each item carries `task_id`, `title`, `path`, `lock_cluster`, `lock_job`, `lock_id`, `lock_valid_until` and `lock_keys` (always `[]`, never `null`), sorted by `path`. A row is listed when `lock_id` is non-empty and its lock is live on vault-api's injected clock with git-rest's 2-minute margin: `lock_valid_until` absent or unparseable counts as live (fail closed), `lock_valid_until + 2 minutes >= now` counts as live, anything earlier is omitted. `as_of` is the RFC3339 instant the index was last confirmed and `index_age_seconds` counts from it.
 
 ## Writes
 
