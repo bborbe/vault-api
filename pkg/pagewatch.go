@@ -124,6 +124,11 @@ func scanPageState(ctx context.Context, cfg Config, hint int) (PageState, error)
 		if err := scanPageDirState(ctx, state, cfg.VaultPath, dir); err != nil {
 			return nil, err
 		}
+		if dir == cfg.TasksDir {
+			if _, err := scanArchivePages(ctx, state, cfg.VaultPath, dir, nil); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return state, nil
 }
@@ -214,6 +219,17 @@ func ScanPageStateAndFingerprint(
 		fp.TotalSize += part.TotalSize
 		if part.MaxModTime.After(fp.MaxModTime) {
 			fp.MaxModTime = part.MaxModTime
+		}
+		if dir == cfg.TasksDir {
+			archivePart, err := scanArchivePages(ctx, state, cfg.VaultPath, dir, names)
+			if err != nil {
+				return nil, Fingerprint{}, err
+			}
+			fp.Count += archivePart.Count
+			fp.TotalSize += archivePart.TotalSize
+			if archivePart.MaxModTime.After(fp.MaxModTime) {
+				fp.MaxModTime = archivePart.MaxModTime
+			}
 		}
 	}
 	if fp.Count > 0 {
@@ -486,6 +502,14 @@ func ApplyPageChange(
 	store storage.PageStorage,
 	change PageChange,
 ) bool {
+	if index.cfg.TasksDir != "" {
+		if dateDir, name, ok := parseArchivePath(
+			index.cfg.TasksDir,
+			filepath.ToSlash(change.Path),
+		); ok {
+			return applyArchivePageChange(ctx, index, store, dateDir, name, change.Deleted)
+		}
+	}
 	dir, kind, ok := index.pageDirKind(change.Path)
 	if !ok {
 		return false
@@ -525,10 +549,43 @@ func ApplyPageChange(
 	return true
 }
 
+// applyArchivePageChange applies one archive page change to an attached vault's
+// index: a changed or new archived page upserts its archive entry, a deleted one
+// removes it. It never touches the live task rows.
+func applyArchivePageChange(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	dateDir, name string,
+	deleted bool,
+) bool {
+	if deleted {
+		index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
+		return true
+	}
+	filePath := filepath.Join(index.cfg.VaultPath, filepath.FromSlash(dateDir), name+".md")
+	entry, ok := index.readArchiveEntry(ctx, store, dateDir, name, filePath)
+	if !ok {
+		glog.Warningf("attached watch: reading archived page %q failed, rebuilding", filePath)
+		return false
+	}
+	index.upsertArchiveEntry(entry)
+	return true
+}
+
 // pageDirKind maps a vault-relative page path to the configured page directory
-// and its entity kind. A path whose directory matches none of the three is not a
-// page this index serves.
+// and its entity kind. An exact archive path is a task page whose directory is
+// the archive date directory; a path whose directory matches none of the
+// configured directories or the archive layout is not a page this index serves.
 func (i *Index) pageDirKind(path string) (dir, kind string, ok bool) {
+	if i.cfg.TasksDir != "" {
+		if dateDir, _, archiveOK := parseArchivePath(
+			i.cfg.TasksDir,
+			filepath.ToSlash(path),
+		); archiveOK {
+			return dateDir, "task", true
+		}
+	}
 	// Clean both sides: ScanPageState builds the path with filepath.Join (already
 	// clean), but a configured directory may carry a trailing slash or a leading
 	// "./", and a raw comparison would silently defeat the incremental path for

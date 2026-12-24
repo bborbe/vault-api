@@ -176,6 +176,7 @@ var _ = Describe("Index snapshot", func() {
 					IndexedHead: vaultapi.ResolveHead(emptyVault),
 					SavedAt:     time.Now(),
 				},
+				Body: vaultapi.IndexSnapshotBody{ArchiveState: vaultapi.ArchiveReady},
 			}
 			index := vaultapi.NewIndex(emptyCfg, vaultapi.NewNoopMetrics())
 			applied, err := index.WarmStart(ctx, emptyStore, snap, build)
@@ -221,6 +222,7 @@ var _ = Describe("Index snapshot", func() {
 					IndexedHead: vaultapi.ResolveHead(placeholderVault),
 					SavedAt:     time.Now(),
 				},
+				Body: vaultapi.IndexSnapshotBody{ArchiveState: vaultapi.ArchiveReady},
 			}
 			index := vaultapi.NewIndex(placeholderCfg, vaultapi.NewNoopMetrics())
 			applied, err := index.WarmStart(ctx, placeholderStore, snap, build)
@@ -242,6 +244,7 @@ var _ = Describe("Index snapshot", func() {
 					IndexedHead: vaultapi.ResolveHead(vaultPath),
 					SavedAt:     time.Now(),
 				},
+				Body: vaultapi.IndexSnapshotBody{ArchiveState: vaultapi.ArchiveReady},
 			}
 			index := newIndex()
 			_, err := index.WarmStart(ctx, store, snap, build)

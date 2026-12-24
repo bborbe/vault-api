@@ -30,11 +30,15 @@ var ErrNoIndexedHead = stderrors.New("no indexed head: a full build is required"
 var ErrPartialRefresh = stderrors.New("changed-set refresh applied only part of the set")
 
 // changedPage is one entry of a changed set: the page directory it lives in
-// (vault-relative, the configured TasksDir / GoalsDir / TopicsDir) and its file
-// name without the extension.
+// (vault-relative: a configured TasksDir / GoalsDir / TopicsDir for a live page,
+// or the exact archive date directory <tasksDir>/archive/YYYY/MM/DD for an
+// archived one) and its file name without the extension. archive marks a page
+// under the archive layout so the refresh updates the archive table instead of
+// the live task rows; dir already addresses the file on disk for either kind.
 type changedPage struct {
-	dir  string
-	name string
+	dir     string
+	name    string
+	archive bool
 }
 
 // ChangedSet returns the pages that differ between indexedHead and the live
@@ -223,12 +227,20 @@ func changedPages(scoped []string, outputs ...string) []changedPage {
 // pageFromPath maps one vault-relative path onto the page directory it belongs
 // to. A path outside the configured directories, a non-markdown file, or a page
 // one level below the directory is not a page the index reads — the vault layout
-// is flat inside each directory.
+// is flat inside each directory. The tasks directory is the first scoped
+// directory (every caller passes TasksDir first) and is the only one whose
+// archive layout <tasksDir>/archive/YYYY/MM/DD/<name>.md is accepted; goals and
+// topics stay one level deep.
 func pageFromPath(scoped []string, rel string) (changedPage, bool) {
 	if rel == "" || !strings.HasSuffix(rel, ".md") {
 		return changedPage{}, false
 	}
-	for _, dir := range scoped {
+	for idx, dir := range scoped {
+		if idx == 0 {
+			if dateDir, name, ok := parseArchivePath(dir, rel); ok {
+				return changedPage{dir: dateDir, name: name, archive: true}, true
+			}
+		}
 		prefix := dir + "/"
 		if !strings.HasPrefix(rel, prefix) {
 			continue
@@ -544,6 +556,19 @@ func (i *Index) applyChangedPage(
 	if i.pageStatUnchanged(page, info) {
 		return true
 	}
+	if page.archive {
+		entry, ok := i.readArchiveEntry(ctx, store, page.dir, page.name, path)
+		if !ok {
+			glog.Warningf(
+				"refresh: reading archived page %q failed, leaving its entry for the next tick",
+				path,
+			)
+			return false
+		}
+		batch.upsertArchive(entry)
+		i.rememberPageStat(page, info)
+		return true
+	}
 	read, err := store.ReadPage(ctx, i.cfg.VaultPath, page.dir, page.name)
 	if err != nil {
 		// A file that reads but does not parse is not a transient failure: retrying
@@ -675,6 +700,10 @@ func (i *Index) forgetPageStat(page changedPage) {
 // on a filesystem path: passing the absolute one matched nothing, so a deleted page
 // kept its row while the base advanced and no later diff re-listed it.
 func (i *Index) removeChangedPage(page changedPage, batch *refreshBatch) {
+	if page.archive {
+		batch.removeArchive(archivePath(i.cfg.TasksDir, page.dir, page.name))
+		return
+	}
 	relPath := filepath.Join(page.dir, page.name+".md")
 	switch page.dir {
 	case i.cfg.GoalsDir:

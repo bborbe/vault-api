@@ -7,6 +7,8 @@ package vaultapi
 import (
 	"context"
 	stderrors "errors"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/bborbe/vault-cli/pkg/ops"
@@ -284,6 +286,15 @@ func applyOneEvent(
 	if dir == "" {
 		return false
 	}
+	if ev.Type == "task" {
+		dateDir, name, archive, ignored := index.taskEventPath(ev)
+		if ignored {
+			return true
+		}
+		if archive {
+			return applyArchiveOneEvent(ctx, index, store, dateDir, name)
+		}
+	}
 	page, err := store.ReadPage(ctx, index.cfg.VaultPath, dir, ev.Name)
 	if err != nil {
 		glog.Warningf(
@@ -314,6 +325,16 @@ func applyOneEvent(
 func removeOneEvent(index *Index, ev ops.WatchEvent) bool {
 	switch ev.Type {
 	case "task":
+		if index.cfg.TasksDir != "" && ev.Path != "" {
+			dateDir, name, archive, ignored := index.taskEventPath(ev)
+			if ignored {
+				return true
+			}
+			if archive {
+				index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
+				return true
+			}
+		}
 		// A page the index rejected has no row to remove, so the invalid
 		// bookkeeping is cleared independently of the Remove result.
 		index.RemoveTask(ev.Path)
@@ -327,6 +348,53 @@ func removeOneEvent(index *Index, ev ops.WatchEvent) bool {
 	default:
 		return false
 	}
+	return true
+}
+
+// taskEventPath classifies a task watcher event's vault-relative path: an exact
+// archive page yields its date directory and stem (archive=true), a nested path
+// under the tasks directory that is not an exact archive page is ignored, and a
+// live top-level page or an unknown path leaves the existing handling alone.
+func (i *Index) taskEventPath(ev ops.WatchEvent) (
+	dateDir, name string,
+	archive, ignored bool,
+) {
+	if i.cfg.TasksDir == "" || ev.Path == "" {
+		return "", "", false, false
+	}
+	rel := strings.ReplaceAll(ev.Path, "\\", "/")
+	if dateDir, name, ok := parseArchivePath(i.cfg.TasksDir, rel); ok {
+		return dateDir, name, true, false
+	}
+	prefix := strings.Trim(strings.ReplaceAll(i.cfg.TasksDir, "\\", "/"), "/") + "/"
+	if !strings.HasPrefix(rel, prefix) {
+		return "", "", false, false
+	}
+	if strings.Contains(strings.TrimPrefix(rel, prefix), "/") {
+		return "", "", false, true
+	}
+	return "", "", false, false
+}
+
+// applyArchiveOneEvent upserts one archived page from a filesystem event,
+// returning false when the page cannot be read so the caller falls back to the
+// changed-set refresh.
+func applyArchiveOneEvent(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	dateDir, name string,
+) bool {
+	path := filepath.Join(index.cfg.VaultPath, filepath.FromSlash(dateDir), name+".md")
+	entry, ok := index.readArchiveEntry(ctx, store, dateDir, name, path)
+	if !ok {
+		glog.Warningf(
+			"watch: reading archived page %q for an incremental update failed, refreshing",
+			path,
+		)
+		return false
+	}
+	index.upsertArchiveEntry(entry)
 	return true
 }
 

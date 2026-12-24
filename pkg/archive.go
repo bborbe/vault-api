@@ -202,6 +202,31 @@ func archiveFiles(base, tasksDir, root string) ([]string, error) {
 	return files, nil
 }
 
+// readArchiveEntry reads one archived page through the page storage and builds
+// its ArchiveEntry the same way scanArchive does. A page whose frontmatter the
+// storage rejects still yields an unreadable entry built from its raw bytes (the
+// same rule the archive scan applies: never drop a page); only a genuine read
+// failure — the file is gone or cannot be read, or the storage failed for a
+// reason other than the content — reports false so the caller leaves the
+// previous entry in place.
+func (i *Index) readArchiveEntry(
+	ctx context.Context,
+	store storage.PageStorage,
+	dateDir, name, filePath string,
+) (ArchiveEntry, bool) {
+	read, err := store.ReadPage(ctx, i.cfg.VaultPath, dateDir, name)
+	if err == nil {
+		return buildArchiveEntry(ctx, i.cfg.TasksDir, dateDir, name, []byte(read.Content)), true
+	}
+	// #nosec G304 -- filePath is built from the configured vault path and an
+	// archive path the git diff or watcher of that same vault named.
+	content, readErr := os.ReadFile(filePath)
+	if readErr != nil || frontmatterParses(ctx, content) {
+		return ArchiveEntry{}, false
+	}
+	return buildArchiveEntry(ctx, i.cfg.TasksDir, dateDir, name, content), true
+}
+
 func buildArchiveEntry(
 	ctx context.Context,
 	tasksDir, dateDir, name string,
@@ -251,6 +276,40 @@ func archiveKeys(entry ArchiveEntry) []string {
 		keys = append(keys, key)
 	}
 	return keys
+}
+
+// removeArchiveKeysByPath removes every lookup key that points at path from the
+// archive table and reports whether anything was removed. An archived page
+// registers several keys (identifier, title, slug), so removing or replacing one
+// page must drop all of them, not only the key a lookup happened to use.
+func removeArchiveKeysByPath(byID map[string]ArchiveEntry, path string) bool {
+	removed := false
+	for key, entry := range byID {
+		if entry.Path == path {
+			delete(byID, key)
+			removed = true
+		}
+	}
+	return removed
+}
+
+// upsertArchiveEntry replaces one archived page's lookup entries and publishes
+// the archive gauges. It is the single-event counterpart of the refresh batch's
+// archive upsert, used by the filesystem watcher and the attached-vault
+// incremental path.
+func (i *Index) upsertArchiveEntry(entry ArchiveEntry) {
+	batch := i.newRefreshBatch()
+	batch.upsertArchive(entry)
+	batch.commit()
+}
+
+// removeArchivePath removes one archived page's lookup entries and publishes the
+// archive gauges. It is the single-event counterpart of the refresh batch's
+// archive removal.
+func (i *Index) removeArchivePath(path string) {
+	batch := i.newRefreshBatch()
+	batch.removeArchive(path)
+	batch.commit()
 }
 
 // uniqueArchiveEntries returns every distinct archived page held in byID, sorted

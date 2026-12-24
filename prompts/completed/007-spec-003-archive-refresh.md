@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [003-archive-task-index]
+summary: Taught changed-set refresh, watch, fingerprint/page-state scans and snapshot warm start about the exact archive layout, with tests and changelog.
+execution_id: 9ca0496e-2cff-5021-866e-a87c7071ef1c-exec-007-spec-003-archive-refresh
+dark-factory-version: dev
 created: "2026-12-23T22:30:00Z"
 queued: "2026-12-23T21:41:16Z"
+started: "2026-12-24T15:09:52Z"
+completed: "2026-12-24T15:27:34Z"
 ---
 
 # Archived pages refresh without a rebuild: changed-set, watch, fingerprint and page-state scans

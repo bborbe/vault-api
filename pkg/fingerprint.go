@@ -68,6 +68,17 @@ func PageFingerprintContext(ctx context.Context, cfg Config) (Fingerprint, error
 		if part.MaxModTime.After(fp.MaxModTime) {
 			fp.MaxModTime = part.MaxModTime
 		}
+		if dir != "" && dir == cfg.TasksDir {
+			archivePart, err := scanArchivePages(ctx, nil, cfg.VaultPath, dir, names)
+			if err != nil {
+				return Fingerprint{}, err
+			}
+			fp.Count += archivePart.Count
+			fp.TotalSize += archivePart.TotalSize
+			if archivePart.MaxModTime.After(fp.MaxModTime) {
+				fp.MaxModTime = archivePart.MaxModTime
+			}
+		}
 	}
 	if fp.Count > 0 {
 		fp.NameHash = names.Sum64()
@@ -118,6 +129,124 @@ func fingerprintDir(
 		_, _ = names.Write([]byte{0})
 	}
 	return fp, nil
+}
+
+// archivePageEntry is one archived page as the fingerprint and page-state walks
+// report it: its vault-relative date directory ("25 Tasks/archive/2026/12/01")
+// and its file name including the .md extension.
+type archivePageEntry struct {
+	DateDir string
+	Name    string
+	Size    int64
+	ModTime time.Time
+}
+
+// scanArchivePages walks the exact archive layout under <tasksDir>/archive and
+// folds each page into the optional state map (keyed by its vault-relative
+// path) and the optional name digest, returning the same count/size/mtime
+// contribution fingerprintDir returns for a live page directory. A missing or
+// non-directory archive path contributes nothing, so a vault with no archive
+// folder keeps the fingerprint and page state it had before.
+func scanArchivePages(
+	ctx context.Context,
+	state PageState,
+	vaultPath, tasksDir string,
+	names hash.Hash64,
+) (Fingerprint, error) {
+	var fp Fingerprint
+	files, err := archivePageFiles(vaultPath, tasksDir)
+	if err != nil {
+		return fp, err
+	}
+	for i, file := range files {
+		if i%fingerprintCtxCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return fp, err
+			}
+		}
+		entry, ok, err := readArchivePageEntry(vaultPath, tasksDir, file)
+		if err != nil {
+			return fp, err
+		}
+		if !ok {
+			continue
+		}
+		recordArchivePage(state, names, entry)
+		addArchiveFingerprint(&fp, entry)
+	}
+	return fp, nil
+}
+
+// archivePageFiles lists the markdown files under the archive layout. A missing
+// or non-directory archive path contributes nothing.
+func archivePageFiles(vaultPath, tasksDir string) ([]string, error) {
+	if tasksDir == "" {
+		return nil, nil
+	}
+	base := filepath.Join(vaultPath, filepath.FromSlash(tasksDir), "archive")
+	info, err := os.Stat(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+	return archiveFiles(base, tasksDir, vaultPath)
+}
+
+// readArchivePageEntry stats one archived page file and resolves its exact
+// date directory and filename. A file that vanished between listing and stat is
+// skipped rather than reported as an error.
+func readArchivePageEntry(
+	vaultPath, tasksDir, file string,
+) (archivePageEntry, bool, error) {
+	dateDir, name, ok := parseArchivePath(tasksDir, relPath(vaultPath, file))
+	if !ok {
+		return archivePageEntry{}, false, nil
+	}
+	fileInfo, err := os.Stat(file)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return archivePageEntry{}, false, nil
+		}
+		return archivePageEntry{}, false, err
+	}
+	return archivePageEntry{
+		DateDir: dateDir,
+		Name:    name + ".md",
+		Size:    fileInfo.Size(),
+		ModTime: fileInfo.ModTime(),
+	}, true, nil
+}
+
+// recordArchivePage folds one archived page into the optional state map and the
+// optional name digest.
+func recordArchivePage(state PageState, names hash.Hash64, entry archivePageEntry) {
+	if state != nil {
+		state[filepath.Join(filepath.FromSlash(entry.DateDir), entry.Name)] = PageFileState{
+			Size:    entry.Size,
+			ModTime: entry.ModTime,
+		}
+	}
+	if names != nil {
+		_, _ = names.Write([]byte(entry.DateDir))
+		_, _ = names.Write([]byte{0})
+		_, _ = names.Write([]byte(entry.Name))
+		_, _ = names.Write([]byte{0})
+	}
+}
+
+// addArchiveFingerprint folds one archived page into a fingerprint's count, size
+// and newest modification time.
+func addArchiveFingerprint(fp *Fingerprint, entry archivePageEntry) {
+	fp.Count++
+	fp.TotalSize += entry.Size
+	if entry.ModTime.After(fp.MaxModTime) {
+		fp.MaxModTime = entry.ModTime
+	}
 }
 
 // fingerprintEntry is one direct child of a page directory as the fingerprint

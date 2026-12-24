@@ -33,6 +33,8 @@ const (
 	opRemoveTopic
 	opClearInvalidTopic
 	opMarkInvalidTopic
+	opUpsertArchive
+	opRemoveArchive
 )
 
 type refreshOp struct {
@@ -40,6 +42,7 @@ type refreshOp struct {
 	task     TaskItem
 	goal     GoalItem
 	topic    TopicItem
+	archive  ArchiveEntry
 	path     string
 	id       string
 	name     string
@@ -106,6 +109,14 @@ func (b *refreshBatch) markInvalidTopic(name, reason string) {
 	b.ops = append(b.ops, refreshOp{kind: opMarkInvalidTopic, name: name, reason: reason})
 }
 
+func (b *refreshBatch) upsertArchive(entry ArchiveEntry) {
+	b.ops = append(b.ops, refreshOp{kind: opUpsertArchive, archive: entry})
+}
+
+func (b *refreshBatch) removeArchive(path string) {
+	b.ops = append(b.ops, refreshOp{kind: opRemoveArchive, path: path})
+}
+
 // commit applies every recorded op under one lock, in the order the pages were
 // applied, then publishes the row events after the lock is released.
 func (b *refreshBatch) commit() {
@@ -118,11 +129,14 @@ func (b *refreshBatch) commit() {
 		c.apply(op)
 	}
 	counts, tasksChanged := c.finishLocked()
+	archiveChanged := c.archiveChanged
 	archiveUnreadable := c.i.archiveUnreadable
 	archiveNonTerminal := c.i.archiveNonTerminal
 	c.i.mu.Unlock()
 	if tasksChanged {
 		c.i.metrics.SetOpenTasks(counts)
+	}
+	if tasksChanged || archiveChanged {
 		c.i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
 		c.i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
 	}
@@ -143,6 +157,8 @@ type batchCommit struct {
 	tasksCopied  bool
 	goalsCopied  bool
 	topicsCopied bool
+
+	archiveChanged bool
 
 	events []stream.Event
 }
@@ -175,6 +191,10 @@ func (c *batchCommit) apply(op refreshOp) {
 		c.clearInvalidTopic(op.name)
 	case opMarkInvalidTopic:
 		c.markInvalidTopic(op.name, op.reason)
+	case opUpsertArchive:
+		c.upsertArchive(op.archive)
+	case opRemoveArchive:
+		c.removeArchive(op.path)
 	}
 }
 
@@ -438,6 +458,27 @@ func (c *batchCommit) markInvalidTopic(name, reason string) {
 	c.i.generation++
 }
 
+func (c *batchCommit) upsertArchive(entry ArchiveEntry) {
+	if c.i.archiveByID == nil {
+		c.i.archiveByID = map[string]ArchiveEntry{}
+	}
+	removeArchiveKeysByPath(c.i.archiveByID, entry.Path)
+	for _, key := range archiveKeys(entry) {
+		c.i.archiveByID[key] = entry
+	}
+	c.i.archiveState = ArchiveReady
+	c.archiveChanged = true
+	c.i.generation++
+}
+
+func (c *batchCommit) removeArchive(path string) {
+	if !removeArchiveKeysByPath(c.i.archiveByID, path) {
+		return
+	}
+	c.archiveChanged = true
+	c.i.generation++
+}
+
 // finishLocked publishes the working slices, rebuilds the lookup maps once per
 // touched kind, and returns the open-task counts when the task set changed.
 func (c *batchCommit) finishLocked() (map[OpenTaskKey]int, bool) {
@@ -466,6 +507,17 @@ func (c *batchCommit) finishLocked() (map[OpenTaskKey]int, bool) {
 			registerTopicKeys(byID, topic, idx)
 		}
 		c.i.topicByID = byID
+	}
+	if c.archiveChanged {
+		entries := uniqueArchiveEntries(c.i.archiveByID)
+		unreadable := 0
+		for _, entry := range entries {
+			if entry.Unreadable {
+				unreadable++
+			}
+		}
+		c.i.archiveUnreadable = unreadable
+		c.i.archiveNonTerminal = countArchiveNonTerminal(c.i.archiveByID)
 	}
 	if !c.tasksCopied {
 		return nil, false
