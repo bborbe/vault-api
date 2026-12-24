@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.95.2
 
 - fix: **the task-list row cache keeps rows outside a filtered build's matching set, so a filtered query no longer forces the next query to re-encode the rest of the vault.** `listCache.marshalTaskPartRows` stores the union of the previous row set and the current build's matching rows (the row set is shared by every query for the same position and projection) instead of replacing it with the filtered subset; a changed row is still re-encoded by its content hash when it is matched again. The v0.95.1 live profile (10:20:40–10:23:43 CET, pid 41682, 180.93 s, load 67.94–104.97) measured `encoding/json.Marshal` under `(*listCache).appendRow` at 0.93 s = 93 samples while the row set keyed by (pos, fields) was overwritten by each query's subset. Change set: `pkg/handler/list_cache.go`, `pkg/handler/list_cache_row_cache_internal_test.go`, `CHANGELOG.md`. Task: 106e7496-187a-4753-b597-88ff17f084ec
 
