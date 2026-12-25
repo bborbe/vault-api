@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [004-archive-task-writes]
+summary: 'Verified the archive write-side implementation already present at HEAD: git-rest DeleteFile/ListFiles, widened indexing and local writers, archived create/reopen/heal and move-back with stale-index sweep, plus all required Ginkgo and top-level race/heal tests; make precommit passes with 0 lint issues and all targeted verifications pass.'
+execution_id: 0f442755-31cc-5a31-a46b-329a129c5272-exec-008-spec-004-archive-writes
+dark-factory-version: dev
 created: "2026-12-25T08:30:00Z"
 queued: "2026-12-25T08:39:06Z"
+started: "2026-12-25T08:43:06Z"
+completed: "2026-12-25T08:46:29Z"
 branch: dark-factory/archive-task-writes
 task: 0f442755-31cc-5a31-a46b-329a129c5272
 ---
