@@ -1195,7 +1195,11 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 	gate.Open(handler.NewHandlerWithLocks(
 		ctx, index, store, a.inboundSecret(), a.VaultPath, a.TasksDir, a.eventVaultName(),
 		writer, libtime.NewCurrentDateTime(), taskPublisher, refs, links,
-		handler.LockDeps{Client: lockClient, Enabled: a.LockEnabled}, changes,
+		handler.LockDeps{
+			Client:  lockClient,
+			Enabled: a.LockEnabled,
+			Timeout: a.LockTimeout,
+		}, changes,
 	))
 	glog.V(1).Infof("boot gate opened: first index published")
 

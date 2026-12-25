@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## v0.97.1
 
 - fix: **a background index rebuild that another full build overtakes on its last swap attempt is logged as discarded, no longer as a failure.** The rows were already current; only the warning was wrong
+- fix: **the lock take and release handlers extend the response write deadline to `LOCK_TIMEOUT` plus 5 s for that response only, so a slow git-rest lock push does not lose its answer to the server's 30 s `WriteTimeout`.** The default `LOCK_TIMEOUT` is 60 s, longer than the server's 30 s default, so a take or release that used its full timeout was cut before the client could read the 200 and the lock write still landed. `http.NewResponseController` sets the per-response deadline (the same mechanism `handleEvents` uses to clear it), leaving the 65 s deadline inside the executor's 70 s lock-call timeout. Task: 4d817b66-52b6-4511-86da-59f97e99a419
 
 ## v0.97.0
 
