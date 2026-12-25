@@ -779,6 +779,133 @@ var _ = Describe("Archive move-back", func() {
 		Expect(body["path"]).To(Equal("25 Tasks/Beta.md"))
 		Expect(fixture.writer.calls).To(BeEmpty())
 	})
+
+	It("reopens a live terminal task and deletes its same-identifier archived leftover", func() {
+		fixture := newArchiveDiskFixture(ctx, "archive-reopen-live-leftover")
+		defer fixture.cleanup()
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: task-alpha\nstatus: completed\n---\n\nold\n",
+		)
+		fixture.writeArchived(
+			"2026/12/01", "Alpha",
+			archivedBetaContent("task-alpha", "completed", "leftover"),
+		)
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPost, "/api/v1/tasks",
+			`{"title":"Alpha","reopen":"terminal","frontmatter":{`+
+				`"task_identifier":"task-alpha","status":"in_progress","phase":"execution"},`+
+				`"body":"reopened"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(fixture.decode(recorder)["reopened"]).To(Equal(true))
+		live, err := os.ReadFile(filepath.Join(fixture.tasksDir, "Alpha.md"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(live)).To(ContainSubstring("reopened"))
+		_, err = os.Stat(filepath.Join(
+			fixture.tasksDir, "archive", "2026", "12", "01", "Alpha.md",
+		))
+		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
+	It("deletes a same-title archived leftover when a reopen mints a new identifier", func() {
+		fixture := newArchiveDiskFixture(ctx, "archive-reopen-live-minted-id")
+		defer fixture.cleanup()
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: old-id\nstatus: completed\n---\n\nold\n",
+		)
+		fixture.writeArchived(
+			"2026/12/01", "Alpha",
+			archivedBetaContent("old-id", "completed", "leftover"),
+		)
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPost, "/api/v1/tasks",
+			`{"title":"Alpha","reopen":"terminal",`+
+				`"frontmatter":{"status":"in_progress","phase":"execution"},"body":"reopened"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		_, err := os.Stat(filepath.Join(
+			fixture.tasksDir, "archive", "2026", "12", "01", "Alpha.md",
+		))
+		Expect(os.IsNotExist(err)).To(BeTrue())
+		live, err := os.ReadFile(filepath.Join(fixture.tasksDir, "Alpha.md"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(live)).NotTo(ContainSubstring("task_identifier: old-id"))
+	})
+
+	It("deletes a same-title archived copy with a different identifier on a reopen", func() {
+		fixture := newArchiveDiskFixture(ctx, "archive-reopen-live-different-id")
+		defer fixture.cleanup()
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: live-id\nstatus: completed\n---\n\nold\n",
+		)
+		fixture.writeArchived(
+			"2026/12/01", "Alpha",
+			archivedBetaContent("other-id", "completed", "leftover"),
+		)
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPost, "/api/v1/tasks",
+			`{"title":"Alpha","reopen":"terminal",`+
+				`"frontmatter":{"status":"in_progress","phase":"execution"},"body":"reopened"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		_, err := os.Stat(filepath.Join(
+			fixture.tasksDir, "archive", "2026", "12", "01", "Alpha.md",
+		))
+		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
+	It("deletes a stale-index archived copy found only through ListFiles on a reopen", func() {
+		fixture := newArchiveFixture(ctx, "archive-reopen-stale-list", fakeMetrics{})
+		defer fixture.cleanup()
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: task-alpha\nstatus: completed\n---\n\nold\n",
+		)
+		fixture.writer.files = []string{"25 Tasks/archive/2026/12/01/Alpha.md"}
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPost, "/api/v1/tasks",
+			`{"title":"Alpha","reopen":"terminal",`+
+				`"frontmatter":{"status":"in_progress","phase":"execution"},"body":"reopened"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(fixture.writer.deletes).To(Equal([]string{"25 Tasks/archive/2026/12/01/Alpha.md"}))
+	})
+
+	It("refuses a reopen whose supplied identifier shadows another archived page by title", func() {
+		fixture := newArchiveDiskFixture(ctx, "archive-reopen-shadow-title")
+		defer fixture.cleanup()
+		fixture.writeArchived(
+			"2026/12/01", "Beta",
+			archivedBetaContent("task-beta", "completed", "Beta"),
+		)
+		fixture.writeArchived(
+			"2026/12/01", "Gamma",
+			archivedBetaContent("task-gamma", "completed", "Gamma"),
+		)
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPost, "/api/v1/tasks",
+			`{"title":"Beta","reopen":"terminal","frontmatter":{`+
+				`"task_identifier":"Gamma","status":"in_progress","phase":"execution"},`+
+				`"body":"reopened"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		body := fixture.decode(recorder)
+		Expect(body["error"]).To(Equal("task_exists"))
+		Expect(body["path"]).To(Equal("25 Tasks/archive/2026/12/01/Gamma.md"))
+	})
 })
 
 func assertMovedBack(fixture *archiveFixture, name string, status int) {

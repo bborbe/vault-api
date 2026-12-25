@@ -92,9 +92,14 @@ func indexWrittenTask(
 }
 
 // sweepArchiveAfterWrite deletes leftover archived copies of a live page that
-// the index may still describe. force skips the index gate for a reopen or a
-// move-back, where an archive copy is known or possible even when the index is
-// stale. A ListFiles failure is logged and the write still succeeds.
+// the index may still describe. force skips the index gate and the identifier
+// match for a reopen or a move-back, where an archive copy is known or possible
+// even when the index and the local working tree are stale: on force every
+// canonical same-title copy returned by ListFiles is deleted without reading its
+// content (git-rest's tree may hold a copy the local tree has not fetched yet).
+// A plain write keeps the identifier match so another task's same-title archived
+// page is never deleted. A ListFiles failure is logged and the write still
+// succeeds.
 func sweepArchiveAfterWrite(
 	ctx context.Context,
 	index *vaultapi.Index,
@@ -129,17 +134,9 @@ func sweepArchiveAfterWrite(
 		if !ok || name != title {
 			continue
 		}
-		archivedIdentifier := archivedTaskIdentifier(ctx, index, archivedPath, name)
-		if archivedIdentifier == "" || taskIdentifier == "" {
-			ArchiveSweepLog(
-				"archive sweep for %s: %s has no task_identifier on one side; leaving it",
-				livePath,
-				archivedPath,
-			)
-			continue
-		}
-		if !archiveSweepIdentifierMatches(
-			archivedIdentifier, taskIdentifier, previousIdentifier,
+		if !archiveSweepCopyQualifies(
+			ctx, index, livePath, archivedPath, name,
+			taskIdentifier, previousIdentifier, force,
 		) {
 			continue
 		}
@@ -154,6 +151,33 @@ func sweepArchiveAfterWrite(
 		}
 		index.RemoveArchivePath(archivedPath)
 	}
+}
+
+// archiveSweepCopyQualifies reports whether one canonical same-title archived
+// copy may be deleted: always on the force path (a reopen or move-back, where
+// the copy is not read from the possibly stale working tree), and otherwise only
+// when both sides carry the same non-empty task_identifier (or the identifier
+// the live page carried before an identity-changing write).
+func archiveSweepCopyQualifies(
+	ctx context.Context,
+	index *vaultapi.Index,
+	livePath, archivedPath, name string,
+	taskIdentifier, previousIdentifier string,
+	force bool,
+) bool {
+	if force {
+		return true
+	}
+	archivedIdentifier := archivedTaskIdentifier(ctx, index, archivedPath, name)
+	if archivedIdentifier == "" || taskIdentifier == "" {
+		ArchiveSweepLog(
+			"archive sweep for %s: %s has no task_identifier on one side; leaving it",
+			livePath,
+			archivedPath,
+		)
+		return false
+	}
+	return archiveSweepIdentifierMatches(archivedIdentifier, taskIdentifier, previousIdentifier)
 }
 
 // archiveSweepIdentifierMatches reports whether the archived copy's identifier
@@ -305,9 +329,11 @@ func moveArchivedPageWithIdentity(
 // archiveLiveOccupantFree reports whether livePath is free or holds this same
 // task's own page (matching task_identifier). A live page with another identity
 // is refused with 409 task_exists naming the page that is there, so a move-back
-// never overwrites another task. The file itself is checked, not only the index.
-// The path is read from the target vault's root: an attached vault's page lives
-// in the attached tree, not under the primary vault path.
+// never overwrites another task. The index row at the path is checked first (a
+// write-through row can be fresher than the local working tree in git-rest
+// mode), then the file itself. The path is read from the target vault's root: an
+// attached vault's page lives in the attached tree, not under the primary vault
+// path.
 func archiveLiveOccupantFree(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -315,6 +341,17 @@ func archiveLiveOccupantFree(
 	index *vaultapi.Index,
 	livePath, archivedIdentifier string,
 ) bool {
+	if item, found := liveTaskAtPath(index, livePath); found {
+		if archivedIdentifier != "" && item.ID == archivedIdentifier {
+			return true
+		}
+		writeTaskExists(
+			w, livePath,
+			vaultapi.TaskItem{ID: item.ID, Status: item.Status, Path: livePath},
+			true,
+		)
+		return false
+	}
 	root := deps.vaultPath
 	if index != nil {
 		if vaultPath := index.Config().VaultPath; vaultPath != "" {
@@ -357,6 +394,22 @@ func archiveLiveOccupantFree(
 		true,
 	)
 	return false
+}
+
+// liveTaskAtPath returns the index's live row for livePath, or false when the
+// index holds no row at that exact path. It resolves the title key and then
+// requires the row's path to match, so a row whose identifier shadows the title
+// key at another path is ignored.
+func liveTaskAtPath(index *vaultapi.Index, livePath string) (vaultapi.TaskItem, bool) {
+	if index == nil {
+		return vaultapi.TaskItem{}, false
+	}
+	title := strings.TrimSuffix(path.Base(livePath), ".md")
+	item, found, _ := index.GetTask(title)
+	if !found || filepath.ToSlash(item.Path) != livePath {
+		return vaultapi.TaskItem{}, false
+	}
+	return item, true
 }
 
 // writeLivePage writes content to livePath, upserts it into the index, and

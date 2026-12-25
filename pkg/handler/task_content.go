@@ -889,7 +889,7 @@ func answerOccupiedPath(
 		return
 	}
 	if vaultapi.IsTerminalStatus(occupant.Status) {
-		reopenTerminalTask(ctx, w, deps, request, path)
+		reopenTerminalTask(ctx, w, deps, request, path, occupant)
 		return
 	}
 	// A live occupant holds the path. Reopening one would let two attempts share an
@@ -905,7 +905,7 @@ func answerOccupiedPath(
 	// refused with `title … occupied`). isProbeReopen holds the exception to the
 	// identifier test.
 	if isProbeReopen(request, occupant) {
-		reopenTerminalTask(ctx, w, deps, request, path)
+		reopenTerminalTask(ctx, w, deps, request, path, occupant)
 		return
 	}
 	writeTaskExists(w, path, occupant, true)
@@ -1065,8 +1065,12 @@ func reopenTerminalTask(
 	deps writeDeps,
 	request createRequest,
 	path string,
+	occupant vaultapi.TaskItem,
 ) {
-	frontmatter, ok := prepareCreateFrontmatter(w, deps, request.Frontmatter, path, "")
+	title := strings.TrimSpace(request.Title)
+	frontmatter, ok := prepareCreateFrontmatter(
+		w, deps, request.Frontmatter, path, archivedLeftoverPathForTitle(deps.index, title),
+	)
 	if !ok {
 		return
 	}
@@ -1085,17 +1089,33 @@ func reopenTerminalTask(
 	evictDocumentPath(deps, deps.vaultPath, path)
 	indexCreatedTask(ctx, deps, path, frontmatter, rendered)
 	sweepArchiveAfterWrite(
-		ctx, deps.index, deps.writer, path, taskIdentifierFromMap(frontmatter), "", true,
+		ctx, deps.index, deps.writer, path,
+		taskIdentifierFromMap(frontmatter), occupant.ID, true,
 	)
 	writeJSON(w, http.StatusOK, TaskDocument{
 		ID:              fmt.Sprint(frontmatter["task_identifier"]),
-		Title:           strings.TrimSpace(request.Title),
+		Title:           title,
 		Path:            path,
 		Frontmatter:     frontmatter,
 		Body:            request.Body,
 		Reopened:        true,
 		WikilinkTargets: frontmatterWikilinkTargets(frontmatter),
 	})
+}
+
+// archivedLeftoverPathForTitle returns the archived path of a same-title
+// leftover copy of the page being reopened, or "" when the index holds none.
+// The reopened live page replaces that leftover, so the collision guard exempts
+// it while any other archived page holding the identifier still collides.
+func archivedLeftoverPathForTitle(index *vaultapi.Index, title string) string {
+	if index == nil || title == "" {
+		return ""
+	}
+	entry, _, archived := index.LookupArchivedTaskAny(title, vaultapi.Slugify(title))
+	if !archived || entry.Title != title {
+		return ""
+	}
+	return entry.Path
 }
 
 // archiveReadyForIdentifierWrite reports whether a write that creates a page or
@@ -1214,33 +1234,22 @@ func prepareCreateFrontmatter(
 
 // archiveIdentifierFree answers the request when a caller-supplied identifier
 // belongs to an archived page other than the one this request reopens or heals.
-// It resolves the archive state and every matching entry under one read lock.
+// The identifier is resolved across every archive key (task_identifier, title,
+// slug and path) under one read lock, so an identifier that shadows another
+// archived page by title or slug is refused just like an identifier collision;
+// only the exempt archived page (the same-title leftover being replaced) is
+// allowed to hold it.
 func archiveIdentifierFree(
 	w http.ResponseWriter,
 	deps writeDeps,
 	identifier, exemptArchivePath string,
 ) bool {
-	if exemptArchivePath == "" {
-		entry, state, archived := deps.index.LookupArchivedTask(identifier)
-		if state != vaultapi.ArchiveReady {
-			writeArchiveMiss(w, state)
-			return false
-		}
-		if archived {
-			writeArchivedIdentifierConflict(w, identifier, entry.Path)
-			return false
-		}
-		return true
-	}
-	matches, state := deps.index.ArchivedEntriesForIdentifier(identifier)
+	entry, state, archived := deps.index.LookupArchivedTask(identifier)
 	if state != vaultapi.ArchiveReady {
 		writeArchiveMiss(w, state)
 		return false
 	}
-	for _, entry := range matches {
-		if entry.Path == exemptArchivePath {
-			continue
-		}
+	if archived && entry.Path != exemptArchivePath {
 		writeArchivedIdentifierConflict(w, identifier, entry.Path)
 		return false
 	}

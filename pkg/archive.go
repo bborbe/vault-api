@@ -580,33 +580,6 @@ func (i *Index) GetArchivedTask(id string) (ArchiveEntry, bool) {
 	return entry, ok
 }
 
-// ArchivedEntriesForIdentifier returns every archived page whose task_identifier
-// equals id — readable entries by TaskIdentifier, unreadable entries by an exact
-// task_identifier line in their frontmatter region — together with the archive
-// state, under one read lock. Entries are returned in path order, so a caller
-// checking that a reopened entry is the only holder of an identifier sees every
-// collision deterministically.
-func (i *Index) ArchivedEntriesForIdentifier(id string) ([]ArchiveEntry, ArchiveState) {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	if id == "" {
-		return nil, i.archiveState
-	}
-	var matches []ArchiveEntry
-	for _, entry := range i.archiveEntries {
-		if entry.Unreadable {
-			if archiveFrontmatterHasIdentifier(entry.Raw, id) {
-				matches = append(matches, entry)
-			}
-			continue
-		}
-		if entry.TaskIdentifier == id {
-			matches = append(matches, entry)
-		}
-	}
-	return matches, i.archiveState
-}
-
 // archiveFrontmatterHasIdentifier reports whether the frontmatter region carries
 // a top-level task_identifier line whose exact value is id. A quoted value is
 // unquoted first; every other line is ignored, so a partial id or an id that
