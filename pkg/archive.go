@@ -500,6 +500,7 @@ func (i *Index) setArchiveLocked(byPath map[string]ArchiveEntry) {
 	i.archiveNonTerminalList = nonTerminal
 	i.archiveUnreadable = len(unreadable)
 	i.archiveNonTerminal = len(nonTerminal)
+	i.archiveGeneration++
 }
 
 // ArchiveState reports whether the archive table is loaded and ready.
@@ -803,11 +804,12 @@ func (i *Index) retryArchiveScan(ctx context.Context) {
 	i.mu.RLock()
 	state := i.archiveState
 	last := i.archiveScanAttempt
+	clock := i.clock
 	i.mu.RUnlock()
 	if state == ArchiveReady {
 		return
 	}
-	now := time.Now()
+	now := clock.Now().Time()
 	if !last.IsZero() && now.Sub(last) < archiveRescanInterval {
 		return
 	}

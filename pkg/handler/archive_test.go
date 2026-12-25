@@ -464,9 +464,20 @@ var _ = Describe("Archived task list caching and write guards", func() {
 		Expect(first.Body.String()).To(ContainSubstring("archived page could not be read"))
 
 		Expect(os.WriteFile(archivedPath, []byte(content), 0o600)).To(Succeed())
+		// The gap result is cached per archive generation; an archive change
+		// (here a rebuild) bumps it and the next list carries the row again.
+		fixture.build()
 		second := fixture.call(http.MethodGet, "/api/v1/tasks", "")
 		Expect(second.Code).To(Equal(http.StatusOK))
-		Expect(second.Body.String()).To(ContainSubstring("Delta"))
+		var list struct {
+			Items []struct {
+				Title string `json:"title"`
+			} `json:"items"`
+		}
+		Expect(json.Unmarshal(second.Body.Bytes(), &list)).To(Succeed())
+		Expect(list.Items).To(HaveLen(1))
+		Expect(list.Items[0].Title).To(Equal("Delta"))
+		Expect(second.Body.String()).NotTo(ContainSubstring("archived page could not be read"))
 	})
 
 	It("refuses a readdress to an identifier an archived page holds", func() {
@@ -1114,5 +1125,127 @@ var _ = Describe("Archived committed read", func() {
 		code, body = read("HEAD")
 		Expect(code).To(Equal(http.StatusOK))
 		Expect(body["body"]).To(Equal("Second\n"))
+	})
+})
+
+var _ = Describe("Attached vault archive precedence", func() {
+	It("prefers a readable archived entry over an unreadable one in another attached vault", func() {
+		ctx := context.Background()
+		primaryRoot, err := os.MkdirTemp("", "vault-api-precedence-primary")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(primaryRoot) })
+		rootA, err := os.MkdirTemp("", "vault-api-precedence-a")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(rootA) })
+		rootB, err := os.MkdirTemp("", "vault-api-precedence-b")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(rootB) })
+		for _, root := range []string{primaryRoot, rootA, rootB} {
+			Expect(os.MkdirAll(filepath.Join(root, "25 Tasks"), 0o700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
+		}
+		archiveA := filepath.Join(rootA, "25 Tasks", "archive", "2026", "12", "01")
+		archiveB := filepath.Join(rootB, "25 Tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveA, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(archiveB, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveA, "Broken.md"),
+			[]byte("---\ntask_identifier: task-shared\nbad: [unclosed\n---\n\nBroken\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveB, "Shared.md"),
+			[]byte("---\ntask_identifier: task-shared\nstatus: completed\n---\n\nValid\n"),
+			0o600,
+		)).To(Succeed())
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: primaryRoot,
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(primary.Build(ctx, newTestStore())).To(Succeed())
+		attachedA := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: rootA,
+			VaultName: "a",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(attachedA.Build(ctx, newTestStore())).To(Succeed())
+		attachedB := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: rootB,
+			VaultName: "b",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(attachedB.Build(ctx, newTestStore())).To(Succeed())
+		primary.Attach(attachedA, attachedB)
+		router := handler.NewHandler(
+			ctx, primary, newTestStore(), "test-secret", primaryRoot, "25 Tasks", "primary",
+			&fakeWriter{}, libtime.NewCurrentDateTime(), &recordingPublisher{},
+			&fakeRefClient{}, nil,
+		)
+
+		recorder := serveAttached(router, http.MethodGet, "/api/v1/tasks/task-shared", "")
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(recorder.Body.String()).To(ContainSubstring("Valid"))
+	})
+
+	It("prefers a valid live row over an invalid one in another attached vault", func() {
+		ctx := context.Background()
+		primaryRoot, err := os.MkdirTemp("", "vault-api-precedence-live-primary")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(primaryRoot) })
+		rootA, err := os.MkdirTemp("", "vault-api-precedence-live-a")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(rootA) })
+		rootB, err := os.MkdirTemp("", "vault-api-precedence-live-b")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(rootB) })
+		for _, root := range []string{primaryRoot, rootA, rootB} {
+			Expect(os.MkdirAll(filepath.Join(root, "25 Tasks"), 0o700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
+		}
+		Expect(os.WriteFile(
+			filepath.Join(rootA, "25 Tasks", "Shared.md"),
+			[]byte("---\nbad: [unclosed\n---\n\nBroken\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(rootB, "25 Tasks", "Shared.md"),
+			[]byte("---\ntask_identifier: task-shared\nstatus: in_progress\n---\n\nValid\n"),
+			0o600,
+		)).To(Succeed())
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: primaryRoot,
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(primary.Build(ctx, newTestStore())).To(Succeed())
+		attachedA := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: rootA,
+			VaultName: "a",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(attachedA.Build(ctx, newTestStore())).To(Succeed())
+		attachedB := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: rootB,
+			VaultName: "b",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(attachedB.Build(ctx, newTestStore())).To(Succeed())
+		primary.Attach(attachedA, attachedB)
+		router := handler.NewHandler(
+			ctx, primary, newTestStore(), "test-secret", primaryRoot, "25 Tasks", "primary",
+			&fakeWriter{}, libtime.NewCurrentDateTime(), &recordingPublisher{},
+			&fakeRefClient{}, nil,
+		)
+
+		recorder := serveAttached(router, http.MethodGet, "/api/v1/tasks/Shared", "")
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(recorder.Body.String()).To(ContainSubstring("Valid"))
 	})
 })

@@ -737,6 +737,37 @@ var _ = Describe("Attached archive page changes", func() {
 		Expect(items[0].Title).To(Equal("Alpha"))
 	})
 
+	It("applies a tick's archive changes in one refresh batch", func() {
+		archiveDir := filepath.Join(root, "tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Gone.md"),
+			[]byte("---\ntask_identifier: task-gone\nstatus: completed\n---\n\nGone\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		for _, name := range []string{"One", "Two"} {
+			Expect(os.WriteFile(
+				filepath.Join(archiveDir, name+".md"),
+				[]byte("---\ntask_identifier: task-"+name+"\nstatus: completed\n---\n\n"+name+"\n"),
+				0o600,
+			)).To(Succeed())
+		}
+		applied := vaultapi.ApplyPageChanges(ctx, index, store, []vaultapi.PageChange{
+			{Name: "Gone", Path: "tasks/archive/2026/12/01/Gone.md", Deleted: true},
+			{Name: "One", Path: "tasks/archive/2026/12/01/One.md"},
+			{Name: "Two", Path: "tasks/archive/2026/12/01/Two.md"},
+		})
+		Expect(applied).To(BeTrue())
+		entries := index.ArchivedEntries()
+		Expect(entries).To(HaveLen(2))
+		paths := []string{entries[0].Path, entries[1].Path}
+		Expect(paths).To(ConsistOf(
+			"tasks/archive/2026/12/01/One.md",
+			"tasks/archive/2026/12/01/Two.md",
+		))
+	})
+
 	It("drops a held archive entry when the archive path becomes a symlink", func() {
 		archiveDir := filepath.Join(root, "tasks", "archive", "2026", "12", "01")
 		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())

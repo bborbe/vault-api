@@ -596,8 +596,10 @@ var _ = Describe("listCache generation retention", func() {
 			cancelled, httptest.NewRecorder(), index, cache, filter, nil, query,
 		)
 
-		key := url.QueryEscape(taskListCacheKey(query, filter)) + "\x00" + "0"
-		version := vaultapi.NewListVersion(index.TaskPartVersions()[0].Generation)
+		partVersion := index.TaskPartVersions()[0]
+		key := url.QueryEscape(taskListCacheKey(query, filter)) +
+			"\x00g" + strconv.FormatUint(partVersion.GapVersion, 10) + "\x000"
+		version := vaultapi.NewListVersion(partVersion.Generation)
 		Eventually(func() bool {
 			body, _, ok := cache.get(key, version)
 			return ok && strings.Contains(string(body), "Delta")

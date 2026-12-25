@@ -518,20 +518,21 @@ func writeCachedTaskList(
 	// reaches the cache: the key then carries no raw request text, and the
 	// cached fragment is a response built by json.Marshal, never echoed input.
 	key := url.QueryEscape(taskListCacheKey(query, filter))
-	excluded := index.ListExcluded(ctx, filter, vaultValues(query))
+	// The build may run on a shared flight goroutine or fill the generation-keyed
+	// cache, so it must not inherit the leader request's cancellation: a
+	// cancelled leader would otherwise drop archived rows from a body that is
+	// then cached for every later request, or clear the recorded archive-gap
+	// signature and bump the generation.
+	buildCtx := context.WithoutCancel(ctx)
+	excluded := index.ListExcluded(buildCtx, filter, vaultValues(query))
 	versions := index.TaskPartVersions()
 	cache.retain(versions)
 	fragments := make([][]byte, 0, len(versions))
 	total := 0
 	var age int64
-	// The build may run on a shared flight goroutine or fill the generation-keyed
-	// cache, so it must not inherit the leader request's cancellation: a
-	// cancelled leader would otherwise drop archived rows from a body that is
-	// then cached for every later request.
-	buildCtx := context.WithoutCancel(ctx)
 	for pos, version := range versions {
 		age = max(age, version.AgeSeconds)
-		partKey := taskPartCacheKey(key, pos)
+		partKey := taskPartCacheKey(key, pos, version.GapVersion)
 		body, count, partAge, ok := cache.getOrBuild(
 			ctx,
 			partKey,
@@ -579,8 +580,8 @@ func writeCachedTaskList(
 // taskPartCacheKey is the cache key of one index's part of a query. The key
 // carries the part's position because two indexes may share a VaultName and
 // the position is the only stable identity.
-func taskPartCacheKey(key string, pos int) string {
-	return key + "\x00" + strconv.Itoa(pos)
+func taskPartCacheKey(key string, pos int, gapVersion uint64) string {
+	return key + "\x00g" + strconv.FormatUint(gapVersion, 10) + "\x00" + strconv.Itoa(pos)
 }
 
 // taskRowCacheKey names the row cache for one index position and projection.

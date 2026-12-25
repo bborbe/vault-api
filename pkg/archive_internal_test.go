@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 
+	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/ops"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
@@ -821,5 +823,191 @@ var _ = Describe("Archive recovery on an ordinary refresh", func() {
 		entry, found := index.GetArchivedTask("task-beta")
 		Expect(found).To(BeTrue())
 		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+	})
+})
+
+var _ = Describe("Archive gap state", func() {
+	newIndexWithGap := func() (*Index, string) {
+		vaultPath, err := os.MkdirTemp("", "vault-api-archive-gap")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		tasksDir := filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		delta := filepath.Join(archiveDir, "Delta.md")
+		Expect(os.WriteFile(
+			delta,
+			[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
+			0o600,
+		)).To(Succeed())
+		index := NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		Expect(index.Build(context.Background(), storageForArchiveTest())).To(Succeed())
+		return index, delta
+	}
+
+	It("leaves a recorded gap unchanged when the probe is cancelled", func() {
+		ctx := context.Background()
+		index, delta := newIndexWithGap()
+		Expect(os.Remove(delta)).To(Succeed())
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		// A cancelled first probe records nothing and clears nothing.
+		Expect(index.archiveGaps(cancelled, TaskFilter{})).To(BeEmpty())
+		index.mu.RLock()
+		Expect(index.archiveGapReady).To(BeFalse())
+		Expect(index.archiveGapVersion).To(Equal(uint64(0)))
+		index.mu.RUnlock()
+
+		gaps := index.archiveGaps(ctx, TaskFilter{})
+		Expect(gaps).To(HaveLen(1))
+		index.mu.RLock()
+		version := index.archiveGapVersion
+		key := index.archiveGapKey
+		recorded := len(index.archiveGapExcluded)
+		index.mu.RUnlock()
+		Expect(version).To(Equal(uint64(1)))
+
+		// A cancelled probe after a recorded gap serves the recorded gap and
+		// leaves its signature and version unchanged.
+		Expect(index.archiveGaps(cancelled, TaskFilter{})).To(HaveLen(1))
+		index.mu.RLock()
+		Expect(index.archiveGapVersion).To(Equal(version))
+		Expect(index.archiveGapKey).To(Equal(key))
+		Expect(index.archiveGapExcluded).To(HaveLen(recorded))
+		index.mu.RUnlock()
+	})
+
+	It("bumps only the gap version, never the build generation, and caches the probe per archive generation", func() {
+		ctx := context.Background()
+		index, delta := newIndexWithGap()
+		Expect(os.Remove(delta)).To(Succeed())
+		genBefore := index.currentGeneration()
+		Expect(index.archiveGaps(ctx, TaskFilter{})).To(HaveLen(1))
+		Expect(index.currentGeneration()).To(Equal(genBefore))
+		index.mu.RLock()
+		Expect(index.archiveGapVersion).To(Equal(uint64(1)))
+		archiveGen := index.archiveGeneration
+		byPath := index.archiveByPath
+		index.mu.RUnlock()
+
+		// Restoring the file without an archive change keeps the cached probe.
+		Expect(os.WriteFile(
+			delta,
+			[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(index.archiveGaps(ctx, TaskFilter{})).To(HaveLen(1))
+		index.mu.RLock()
+		Expect(index.archiveGeneration).To(Equal(archiveGen))
+		index.mu.RUnlock()
+
+		// An archive change bumps archiveGeneration; the next probe sees the file
+		// is readable and clears the gap without touching the build generation.
+		index.mu.Lock()
+		index.setArchiveLocked(byPath)
+		index.mu.Unlock()
+		Expect(index.archiveGaps(ctx, TaskFilter{})).To(BeEmpty())
+		Expect(index.currentGeneration()).To(Equal(genBefore))
+		index.mu.RLock()
+		Expect(index.archiveGapVersion).To(Equal(uint64(2)))
+		index.mu.RUnlock()
+	})
+
+	It("throttles the archive rescan with the injected clock", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-archive-rescan-clock")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		tasksDir := filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(tasksDir, "archive"), []byte("x"), 0o600,
+		)).To(Succeed())
+		clock := libtime.NewCurrentDateTime()
+		start := libtime.NewDateTime(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		clock.SetNow(start)
+		index := NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		index.SetClock(clock)
+		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
+		Expect(index.ArchiveState()).To(Equal(ArchiveUnavailable))
+
+		Expect(os.Remove(filepath.Join(tasksDir, "archive"))).To(Succeed())
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Beta.md"),
+			[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"),
+			0o600,
+		)).To(Succeed())
+		index.mu.Lock()
+		index.archiveScanAttempt = start.Time()
+		index.mu.Unlock()
+
+		index.retryArchiveScan(ctx)
+		Expect(index.ArchiveState()).To(Equal(ArchiveUnavailable))
+		clock.SetNow(libtime.NewDateTime(2026, 12, 1, 12, 1, 1, 0, time.UTC))
+		index.retryArchiveScan(ctx)
+		Expect(index.ArchiveState()).To(Equal(ArchiveReady))
+		_, found := index.GetArchivedTask("task-beta")
+		Expect(found).To(BeTrue())
+	})
+})
+
+var _ = Describe("Archive page change batching", func() {
+	It("rebuilds the derived archive table once per tick, not once per page", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-archive-batch")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		tasksDir := filepath.Join(vaultPath, "25 Tasks")
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Gone.md"),
+			[]byte("---\ntask_identifier: task-gone\nstatus: completed\n---\n\nGone\n"),
+			0o600,
+		)).To(Succeed())
+		index := NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
+		for _, name := range []string{"One", "Two"} {
+			Expect(os.WriteFile(
+				filepath.Join(archiveDir, name+".md"),
+				[]byte("---\ntask_identifier: task-"+name+"\nstatus: completed\n---\n\n"+name+"\n"),
+				0o600,
+			)).To(Succeed())
+		}
+		index.mu.RLock()
+		archiveGen := index.archiveGeneration
+		index.mu.RUnlock()
+
+		Expect(ApplyPageChanges(ctx, index, storageForArchiveTest(), []PageChange{
+			{Name: "Gone", Path: "25 Tasks/archive/2026/12/01/Gone.md", Deleted: true},
+			{Name: "One", Path: "25 Tasks/archive/2026/12/01/One.md"},
+			{Name: "Two", Path: "25 Tasks/archive/2026/12/01/Two.md"},
+		})).To(BeTrue())
+		index.mu.RLock()
+		Expect(index.archiveGeneration).To(Equal(archiveGen + 1))
+		index.mu.RUnlock()
+		Expect(index.ArchivedEntries()).To(HaveLen(2))
 	})
 })

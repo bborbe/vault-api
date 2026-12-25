@@ -18,7 +18,6 @@ import (
 
 	"github.com/bborbe/errors"
 	"github.com/bborbe/vault-cli/pkg/storage"
-	"github.com/golang/glog"
 )
 
 // PageState is a per-file change signal for one vault's page directories: each
@@ -504,79 +503,86 @@ func ApplyPageChange(
 	store storage.PageStorage,
 	change PageChange,
 ) bool {
-	if index.cfg.TasksDir != "" {
-		if dateDir, name, ok := parseArchivePath(
-			index.cfg.TasksDir,
-			filepath.ToSlash(change.Path),
-		); ok {
-			return applyArchivePageChange(ctx, index, dateDir, name, change.Deleted)
+	return ApplyPageChanges(ctx, index, store, []PageChange{change})
+}
+
+// ApplyPageChanges applies one tick's page changes to an attached vault's index
+// through ONE refresh batch, as applyChangedWork does for the changed-set
+// refresh: every archive change of the tick is committed together, so a bulk
+// archive move of N pages rebuilds the derived archive table once instead of N
+// times (1,000 moved pages on 40,000 archived entries: one 40k-entry rebuild,
+// not 1,000). It returns false when any change could not be applied; the caller
+// then falls back to a full rebuild.
+func ApplyPageChanges(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	changes []PageChange,
+) bool {
+	batch := index.newRefreshBatch()
+	ok := true
+	for _, change := range changes {
+		if !applyOnePageChange(ctx, index, store, change, batch) {
+			ok = false
 		}
 	}
-	dir, kind, ok := index.pageDirKind(change.Path)
-	if !ok {
+	batch.commit()
+	return ok
+}
+
+// applyOnePageChange records one page change in the tick's batch and reports
+// whether it could be applied: an archive path is removed directly or read and
+// upserted, a live page goes through the same applyChangedPage the changed-set
+// refresh uses.
+func applyOnePageChange(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	change PageChange,
+	batch *refreshBatch,
+) bool {
+	rel := filepath.ToSlash(change.Path)
+	if index.cfg.TasksDir != "" {
+		if dateDir, name, matched := parseArchivePath(index.cfg.TasksDir, rel); matched {
+			if change.Deleted {
+				batch.removeArchive(archivePath(index.cfg.TasksDir, dateDir, name))
+				return true
+			}
+			page := changedPage{dir: dateDir, name: name, archive: true}
+			return index.applyChangedPage(ctx, store, page, batch)
+		}
+	}
+	page, matched := changedPageFor(index, change)
+	if !matched {
 		return false
 	}
 	if change.Deleted {
-		switch kind {
-		case "task":
-			// A page the index rejected has no row to remove, so the invalid
-			// bookkeeping is cleared independently of the Remove result.
-			index.RemoveTask(change.Path)
-			index.ClearInvalidTask(change.Name)
-		case "goal":
-			index.RemoveGoal(change.Path)
-			index.ClearInvalidGoal(change.Name)
-		case "topic":
-			index.RemoveTopic(change.Path)
-			index.ClearInvalidTopic(change.Name)
-		}
+		index.forgetPageStat(page)
+		index.removeChangedPage(page, batch)
 		return true
 	}
-	page, err := store.ReadPage(ctx, index.cfg.VaultPath, dir, change.Name)
-	if err != nil {
-		glog.Warningf("attached watch: reading %q failed, rebuilding: %v", change.Name, err)
-		return false
-	}
-	switch kind {
-	case "goal":
-		index.UpsertGoal(ctx, page)
-	case "topic":
-		index.UpsertTopic(ctx, page)
-	default:
-		// A rename's create can arrive before its delete; drop the moved-from row
-		// first so a consumer keyed by identifier sees the delete first.
-		index.RemoveTaskMovedFrom(page)
-		index.UpsertTask(ctx, page)
-	}
-	return true
+	return index.applyChangedPage(ctx, store, page, batch)
 }
 
-// applyArchivePageChange applies one archive page change to an attached vault's
-// index: a changed or new archived page upserts its archive entry, a deleted one
-// removes it. It never touches the live task rows.
-func applyArchivePageChange(
-	ctx context.Context,
-	index *Index,
-	dateDir, name string,
-	deleted bool,
-) bool {
-	if deleted {
-		index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
-		return true
+// changedPageFor maps one PageChange onto the changedPage the refresh path
+// applies: an exact archive path carries its date directory and archive flag, a
+// live page its configured directory.
+func changedPageFor(index *Index, change PageChange) (changedPage, bool) {
+	rel := filepath.ToSlash(change.Path)
+	if index.cfg.TasksDir != "" {
+		if dateDir, name, ok := parseArchivePath(index.cfg.TasksDir, rel); ok {
+			return changedPage{dir: dateDir, name: name, archive: true}, true
+		}
 	}
-	filePath := filepath.Join(index.cfg.VaultPath, filepath.FromSlash(dateDir), name+".md")
-	entry, outcome := index.readArchiveEntry(ctx, dateDir, name, filePath)
-	switch outcome {
-	case archiveReadOK:
-		index.upsertArchiveEntry(entry)
-		return true
-	case archiveReadNotRegular:
-		index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
-		return true
-	default:
-		glog.Warningf("attached watch: reading archived page %q failed, rebuilding", filePath)
-		return false
+	dir, _, ok := index.pageDirKind(rel)
+	if !ok {
+		return changedPage{}, false
 	}
+	name := change.Name
+	if name == "" {
+		name = strings.TrimSuffix(filepath.Base(rel), ".md")
+	}
+	return changedPage{dir: dir, name: name}, true
 }
 
 // pageDirKind maps a vault-relative page path to the configured page directory

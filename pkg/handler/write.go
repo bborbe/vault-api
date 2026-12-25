@@ -610,6 +610,10 @@ func loadAttachedDocument(
 		return document{}, false, false
 	}
 	extras := deps.index.AttachedIndexes()
+	// Same precedence as attachedLiveTask/attachedArchivedTask: a found row in
+	// any attached vault wins over another vault's invalid or unreadable verdict,
+	// so one broken copy never hides a valid task that shares its identifier.
+	liveInvalid := ""
 	for _, extra := range extras {
 		cfg := extra.Config()
 		item, found, invalid := extra.GetTask(id)
@@ -619,22 +623,35 @@ func loadAttachedDocument(
 			)
 			return doc, true, ok
 		}
-		if invalid != "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-				"error":  "invalid_frontmatter",
-				"reason": invalid,
-				"path":   id,
-			})
-			return document{}, true, false
+		if invalid != "" && liveInvalid == "" {
+			liveInvalid = invalid
 		}
+	}
+	if liveInvalid != "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":  "invalid_frontmatter",
+			"reason": liveInvalid,
+			"path":   id,
+		})
+		return document{}, true, false
 	}
 	if _, found := deps.index.GetArchivedTask(id); found {
 		// The primary vault's archive holds the id; let loadDocument serve it.
 		return document{}, false, false
 	}
+	archiveUnreadable := false
+	notReady := false
 	for _, extra := range extras {
+		if extra.ArchiveState() != vaultapi.ArchiveReady {
+			notReady = true
+			continue
+		}
 		entry, found := extra.GetArchivedTask(id)
 		if !found {
+			continue
+		}
+		if entry.Unreadable {
+			archiveUnreadable = true
 			continue
 		}
 		cfg := extra.Config()
@@ -643,13 +660,19 @@ func loadAttachedDocument(
 		)
 		return doc, true, ok
 	}
-	for _, extra := range extras {
-		if extra.ArchiveState() != vaultapi.ArchiveReady {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-				"error": "archive_index_unavailable",
-			})
-			return document{}, true, false
-		}
+	if archiveUnreadable {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":  "invalid_frontmatter",
+			"reason": "unreadable frontmatter",
+			"path":   id,
+		})
+		return document{}, true, false
+	}
+	if notReady {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "archive_index_unavailable",
+		})
+		return document{}, true, false
 	}
 	return document{}, false, false
 }

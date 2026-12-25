@@ -839,12 +839,7 @@ func (a *application) attachedTick(
 		return next
 	}
 	changes := vaultapi.DiffPageState(state, next)
-	applied := true
-	for _, change := range changes {
-		if !vaultapi.ApplyPageChange(ctx, extra.index, extra.store, change) {
-			applied = false
-		}
-	}
+	applied := vaultapi.ApplyPageChanges(ctx, extra.index, extra.store, changes)
 	if !applied || time.Since(cursor.lastFull) >= attachedFullRebuildInterval {
 		a.backstopAttached(ctx, extra, unavailable, cursor)
 		return next

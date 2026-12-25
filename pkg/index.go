@@ -168,10 +168,21 @@ type Index struct {
 	// scan while the archive was not ready, so a permanently broken archive does
 	// not cost a scan on every tick. Guarded by mu.
 	archiveScanAttempt time.Time
-	// archiveGapKey is the signature of the archive gaps the last list answer
-	// reported. A change bumps the generation so a cached list part built with
-	// or without the gap is rebuilt. Guarded by mu.
-	archiveGapKey string
+	// Archive gap state is derived, never authoritative: archiveGaps probes the
+	// archived non-terminal pages once per archiveGeneration (bumped by
+	// setArchiveLocked) and caches the failed paths, their signature
+	// (archiveGapKey) and the gap rows (archiveGapExcluded). Only a completed
+	// probe may update the cache — a cancelled pass leaves the recorded gap
+	// unchanged — and a signature change bumps archiveGapVersion, a list-cache
+	// version separate from generation, so a read can never abort an in-flight
+	// build. The list cache keys each part on generation plus gap version, so a
+	// cached part is rebuilt when a gap appears or clears. Guarded by mu.
+	archiveGeneration       uint64
+	archiveGapVersion       uint64
+	archiveGapKey           string
+	archiveGapForGeneration uint64
+	archiveGapReady         bool
+	archiveGapExcluded      []ExcludedPage
 	// built records whether the index is confirmed current: set by a successful
 	// Build or a changed-set refresh, cleared by a failed one. A failed rebuild
 	// leaves the previous data in place and clears this, so the read path keeps
@@ -2686,6 +2697,7 @@ func (i *Index) queryOwnTasksWithGeneration(
 type TaskPartVersion struct {
 	Vault      string
 	Generation uint64
+	GapVersion uint64
 	AgeSeconds int64
 }
 
@@ -2709,6 +2721,7 @@ func (i *Index) ownPartVersion() TaskPartVersion {
 	return TaskPartVersion{
 		Vault:      i.cfg.VaultName,
 		Generation: i.generation,
+		GapVersion: i.archiveGapVersion,
 		AgeSeconds: ageSeconds(i.verifiedAt),
 	}
 }
@@ -2933,67 +2946,80 @@ func (i *Index) queryOwnTasksChecked(
 // because of the archive (spec 003 Desired Behavior 4 limits the closed answer
 // to an id that is not among the live rows and to create/reopen; the
 // constraints keep the live task path untouched), so a gap is reported in
-// warnings/excluded instead of being silent.
+// warnings/excluded instead of being silent. The probe runs once per
+// archiveGeneration; later requests read the cached gap rows without touching
+// the archived pages, and a cancelled pass leaves the recorded gap unchanged.
 func (i *Index) archiveGaps(ctx context.Context, filter TaskFilter) []ExcludedPage {
 	i.mu.RLock()
 	state := i.archiveState
+	gen := i.archiveGeneration
+	if i.archiveGapReady && i.archiveGapForGeneration == gen {
+		gaps := append([]ExcludedPage(nil), i.archiveGapExcluded...)
+		i.mu.RUnlock()
+		return gaps
+	}
 	entries := i.nonTerminalArchiveEntriesLocked()
 	vault := i.cfg.VaultName
 	tasksDir := i.cfg.TasksDir
 	i.mu.RUnlock()
-	if state != ArchiveReady {
+
+	var gaps []ExcludedPage
+	complete := true
+	switch {
+	case state != ArchiveReady:
 		reason := "archive index unavailable"
 		if state == ArchiveNotLoaded {
 			reason = "archive not scanned yet"
 		}
-		gaps := []ExcludedPage{{
+		gaps = []ExcludedPage{{
 			Vault:  vault,
 			Name:   filepath.ToSlash(filepath.Join(tasksDir, "archive")),
 			Reason: reason,
 		}}
-		i.noteArchiveGaps(gaps)
-		return gaps
+	case len(entries) > 0:
+		_, failed, _ := i.archiveListItems(ctx, entries, filter)
+		// archiveListItems reports complete=false for a failed entry as well as
+		// for cancellation; only cancellation makes the failed list untrustworthy.
+		complete = ctx.Err() == nil
+		for _, entry := range failed {
+			gaps = append(gaps, ExcludedPage{
+				Vault:  vault,
+				Name:   entry.Path,
+				Reason: "archived page could not be read",
+			})
+		}
 	}
-	if len(entries) == 0 {
-		i.noteArchiveGaps(nil)
+	if !complete {
+		// The pass did not finish: never clear or replace a recorded gap.
 		return nil
 	}
-	_, failed, _ := i.archiveListItems(ctx, entries, filter)
-	if len(failed) == 0 {
-		i.noteArchiveGaps(nil)
-		return nil
+	key := archiveGapKey(gaps)
+	i.mu.Lock()
+	if i.archiveGeneration == gen {
+		if !i.archiveGapReady || i.archiveGapKey != key {
+			i.archiveGapKey = key
+			i.archiveGapExcluded = gaps
+			i.archiveGapReady = true
+			i.archiveGapVersion++
+		}
+		i.archiveGapForGeneration = gen
+		cached := append([]ExcludedPage(nil), i.archiveGapExcluded...)
+		i.mu.Unlock()
+		return cached
 	}
-	gaps := make([]ExcludedPage, 0, len(failed))
-	for _, entry := range failed {
-		gaps = append(gaps, ExcludedPage{
-			Vault:  vault,
-			Name:   entry.Path,
-			Reason: "archived page could not be read",
-		})
-	}
-	i.noteArchiveGaps(gaps)
+	i.mu.Unlock()
 	return gaps
 }
 
-// noteArchiveGaps records the gap signature of a list answer and bumps the
-// generation when it changes, so a cached list part built while a gap existed
-// is rebuilt once the gap clears (or appears) without waiting for another
-// change.
-func (i *Index) noteArchiveGaps(gaps []ExcludedPage) {
+// archiveGapKey is the stable signature of one gap row set: a change in vault,
+// path or reason changes the signature and invalidates the cached list parts.
+func archiveGapKey(gaps []ExcludedPage) string {
 	parts := make([]string, 0, len(gaps))
 	for _, gap := range gaps {
 		parts = append(parts, gap.Vault+"\x00"+gap.Name+"\x00"+gap.Reason)
 	}
 	sort.Strings(parts)
-	key := strings.Join(parts, "\x01")
-	i.mu.Lock()
-	if i.archiveGapKey != key {
-		i.archiveGapKey = key
-		if i.generation > 0 {
-			i.generation++
-		}
-	}
-	i.mu.Unlock()
+	return strings.Join(parts, "\x01")
 }
 
 // ListExcluded names every row a list answer leaves out: the index's excluded
