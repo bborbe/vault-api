@@ -847,7 +847,7 @@ func createLiveTask(
 	indexCreatedTask(ctx, deps, path, frontmatter, rendered)
 	sweepArchiveAfterWrite(
 		ctx, deps.index, deps.writer, path,
-		taskIdentifierFromMap(frontmatter), request.Reopen == reopenTerminal,
+		taskIdentifierFromMap(frontmatter), "", request.Reopen == reopenTerminal,
 	)
 	writeJSON(w, http.StatusCreated, TaskDocument{
 		ID:              fmt.Sprint(frontmatter["task_identifier"]),
@@ -1085,7 +1085,7 @@ func reopenTerminalTask(
 	evictDocumentPath(deps, deps.vaultPath, path)
 	indexCreatedTask(ctx, deps, path, frontmatter, rendered)
 	sweepArchiveAfterWrite(
-		ctx, deps.index, deps.writer, path, taskIdentifierFromMap(frontmatter), true,
+		ctx, deps.index, deps.writer, path, taskIdentifierFromMap(frontmatter), "", true,
 	)
 	writeJSON(w, http.StatusOK, TaskDocument{
 		ID:              fmt.Sprint(frontmatter["task_identifier"]),

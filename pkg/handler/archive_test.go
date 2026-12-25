@@ -388,7 +388,7 @@ var _ = Describe("Archived unreadable pages", func() {
 })
 
 var _ = Describe("Archived task writes move the page back to the live folder", func() {
-	It("moves an archived task back on a PATCH and a PUT content", func() {
+	It("moves an archived task back on a PATCH, then a PUT writes the live page", func() {
 		ctx := context.Background()
 		metrics, vaultName := sharedArchiveMetrics()
 		fixture := newArchiveFixture(ctx, vaultName, metrics)
@@ -810,7 +810,7 @@ var _ = Describe("Attached vault archive readiness", func() {
 })
 
 var _ = Describe("Attached vault archive lookups", func() {
-	It("serves an archived attached page and refuses an archived write", func() {
+	It("serves an archived attached page and moves an archived write back to live", func() {
 		ctx := context.Background()
 		metrics, _ := sharedArchiveMetrics()
 		router, writer, roots := newAttachedArchiveRouter(
@@ -906,8 +906,8 @@ var _ = Describe("Attached vault archive lookups", func() {
 	})
 })
 
-var _ = Describe("Archived write refusals and incomplete list answers", func() {
-	It("moves an archived task back on a PATCH answers write", func() {
+var _ = Describe("Archived move-back writes and incomplete list answers", func() {
+	It("moves an archived task back when answers are patched", func() {
 		ctx := context.Background()
 		fixture := newArchiveFixture(ctx, "archive-answers-archived", fakeMetrics{})
 		defer fixture.cleanup()

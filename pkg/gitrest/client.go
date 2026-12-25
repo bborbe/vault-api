@@ -17,9 +17,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/bborbe/errors"
+	libtime "github.com/bborbe/time"
 	"github.com/golang/glog"
 )
 
@@ -89,6 +89,7 @@ func NewClient(
 	baseURL string,
 	gatewaySecret string,
 	httpClient *http.Client,
+	currentDateTime libtime.CurrentDateTimeGetter,
 	options ...Option,
 ) Client {
 	if httpClient == nil {
@@ -99,29 +100,20 @@ func NewClient(
 		option(&opts)
 	}
 	return &client{
-		baseURL:       strings.TrimSuffix(baseURL, "/"),
-		gatewaySecret: gatewaySecret,
-		httpClient:    httpClient,
-		health:        opts.health,
-		now:           time.Now,
+		baseURL:         strings.TrimSuffix(baseURL, "/"),
+		gatewaySecret:   gatewaySecret,
+		httpClient:      httpClient,
+		health:          opts.health,
+		currentDateTime: currentDateTime,
 	}
 }
 
 type client struct {
-	baseURL       string
-	gatewaySecret string
-	httpClient    *http.Client
-	health        *Health
-	now           func() time.Time
-}
-
-// nowTime returns the client clock; tests constructing client directly fall
-// back to time.Now.
-func (c *client) nowTime() time.Time {
-	if c.now != nil {
-		return c.now()
-	}
-	return time.Now()
+	baseURL         string
+	gatewaySecret   string
+	httpClient      *http.Client
+	health          *Health
+	currentDateTime libtime.CurrentDateTimeGetter
 }
 
 // send performs one git-rest HTTP call and logs one audit line per call
@@ -132,7 +124,7 @@ func (c *client) send(
 	request *http.Request,
 	message string,
 ) (*http.Response, error) {
-	started := c.nowTime()
+	started := c.currentDateTime.Now().Time()
 	response, err := c.httpClient.Do(request)
 	status := 0
 	if response != nil {
@@ -144,7 +136,7 @@ func (c *client) send(
 		request.Method,
 		request.URL.Path,
 		status,
-		c.nowTime().Sub(started),
+		c.currentDateTime.Now().Time().Sub(started),
 		err,
 	)
 	if err != nil {

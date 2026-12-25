@@ -371,6 +371,121 @@ var _ = Describe("Archive move-back", func() {
 		assertMovedBack(fixture, "Beta", third.Code)
 	})
 
+	It("refuses a move-back when a live page with another identifier holds the path", func() {
+		fixture := newArchiveDiskFixture(ctx, "archive-moveback-live-occupant")
+		defer fixture.cleanup()
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: live-id\nstatus: in_progress\n---\n\nLive body\n",
+		)
+		fixture.writeArchived(
+			"2026/12/01", "Alpha",
+			"---\ntask_identifier: other-id\nstatus: completed\n---\n\nArchived body\n",
+		)
+		fixture.build()
+		livePath := filepath.Join(fixture.tasksDir, "Alpha.md")
+
+		patch := fixture.call(
+			http.MethodPatch, "/api/v1/tasks/other-id", `{"assignee":"operator"}`,
+		)
+		Expect(patch.Code).To(Equal(http.StatusConflict))
+		patchBody := fixture.decode(patch)
+		Expect(patchBody["error"]).To(Equal("task_exists"))
+		Expect(patchBody["path"]).To(Equal("25 Tasks/Alpha.md"))
+		Expect(patchBody["task_identifier"]).To(Equal("live-id"))
+		live, err := os.ReadFile(livePath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(live)).To(ContainSubstring("Live body"))
+		Expect(string(live)).NotTo(ContainSubstring("Archived body"))
+		_, err = os.Stat(filepath.Join(
+			fixture.tasksDir, "archive", "2026", "12", "01", "Alpha.md",
+		))
+		Expect(err).NotTo(HaveOccurred())
+
+		readdress := fixture.call(
+			http.MethodPost, "/api/v1/tasks/other-id/readdress",
+			`{"task_identifier":"new-id"}`,
+		)
+		Expect(readdress.Code).To(Equal(http.StatusConflict))
+		readdressBody := fixture.decode(readdress)
+		Expect(readdressBody["error"]).To(Equal("task_exists"))
+		Expect(readdressBody["path"]).To(Equal("25 Tasks/Alpha.md"))
+		live, err = os.ReadFile(livePath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(live)).To(ContainSubstring("Live body"))
+		Expect(string(live)).NotTo(ContainSubstring("Archived body"))
+	})
+
+	It("sweeps the old identifier on a direct readdress after a failed delete", func() {
+		fixture := newArchiveDiskFixture(ctx, "archive-moveback-readdress-retry")
+		defer fixture.cleanup()
+		fixture.writeArchived(
+			"2026/12/01", "Beta", archivedBetaContent(moveBackBetaID, "completed", "Beta"),
+		)
+		fixture.build()
+		fixture.writer.deleteErr = &gitrest.StatusError{
+			StatusCode: http.StatusInternalServerError,
+			Body:       "boom",
+		}
+		first := fixture.call(
+			http.MethodPost, "/api/v1/tasks/"+moveBackBetaID+"/readdress",
+			`{"task_identifier":"task-beta-new"}`,
+		)
+		Expect(first.Code).To(Equal(http.StatusInternalServerError))
+
+		fixture.writer.deleteErr = nil
+		second := fixture.call(
+			http.MethodPost, "/api/v1/tasks/"+moveBackBetaID+"/readdress",
+			`{"task_identifier":"task-beta-new"}`,
+		)
+		Expect(second.Code).To(Equal(http.StatusOK))
+		Expect(fixture.decode(second)["id"]).To(Equal("task-beta-new"))
+		assertMovedBack(fixture, "Beta", second.Code)
+		live, err := os.ReadFile(filepath.Join(fixture.tasksDir, "Beta.md"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(live)).To(ContainSubstring("task_identifier: task-beta-new"))
+		Expect(string(live)).NotTo(ContainSubstring(moveBackBetaID))
+	})
+
+	It("answers 502 and keeps the old identifier when the second identity write fails", func() {
+		fixture := newArchiveDiskFixture(ctx, "archive-moveback-readdress-second-write")
+		defer fixture.cleanup()
+		fixture.writeArchived(
+			"2026/12/01", "Beta", archivedBetaContent(moveBackBetaID, "completed", "Beta"),
+		)
+		fixture.build()
+		fixture.writer.writeHook = func(_ string, content []byte) error {
+			if strings.Contains(string(content), "task-beta-new") {
+				return errors.New("second write failed")
+			}
+			return nil
+		}
+		first := fixture.call(
+			http.MethodPost, "/api/v1/tasks/"+moveBackBetaID+"/readdress",
+			`{"task_identifier":"task-beta-new"}`,
+		)
+		Expect(first.Code).To(Equal(http.StatusBadGateway))
+		Expect(fixture.decode(first)["error"]).To(Equal("git_rest_failed"))
+		livePath := filepath.Join(fixture.tasksDir, "Beta.md")
+		live, err := os.ReadFile(livePath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(live)).To(ContainSubstring("task_identifier: " + moveBackBetaID))
+		Expect(string(live)).NotTo(ContainSubstring("task-beta-new"))
+		_, err = os.Stat(filepath.Join(
+			fixture.tasksDir, "archive", "2026", "12", "01", "Beta.md",
+		))
+		Expect(os.IsNotExist(err)).To(BeTrue())
+
+		fixture.writer.writeHook = nil
+		retry := fixture.call(
+			http.MethodPost, "/api/v1/tasks/"+moveBackBetaID+"/readdress",
+			`{"task_identifier":"task-beta-new"}`,
+		)
+		Expect(retry.Code).To(Equal(http.StatusOK))
+		Expect(fixture.decode(retry)["id"]).To(Equal("task-beta-new"))
+		assertMovedBack(fixture, "Beta", retry.Code)
+	})
+
 	It("moves an archived task back on a field delete", func() {
 		fixture := newArchiveDiskFixture(ctx, "archive-moveback-delete-field")
 		defer fixture.cleanup()

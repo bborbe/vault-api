@@ -998,6 +998,7 @@ func (a *application) fileWriter() vaultapi.FileClient {
 		a.GitRestURL,
 		a.gitRestSecret(),
 		gitRestHTTPClient(),
+		libtime.NewCurrentDateTime(),
 		a.gitRestOptions()...,
 	)
 }
@@ -1018,6 +1019,7 @@ func (a *application) refClient() gitrest.RefClient {
 		a.GitRestURL,
 		a.gitRestSecret(),
 		gitRestHTTPClient(),
+		libtime.NewCurrentDateTime(),
 		a.gitRestOptions()...,
 	)
 }

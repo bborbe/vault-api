@@ -140,4 +140,14 @@ var _ = Describe("LocalFileWriter", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(top).To(Equal([]string{"25 Tasks/Alpha.md"}))
 	})
+
+	It("skips the .git directory when listing files", func() {
+		gitFile := filepath.Join(root, ".git", "objects", "ignored.md")
+		Expect(os.MkdirAll(filepath.Dir(gitFile), 0o755)).To(Succeed())
+		Expect(os.WriteFile(gitFile, []byte("x"), 0o644)).To(Succeed())
+
+		files, err := writer.ListFiles(ctx, "*/*/*.md")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(files).To(BeEmpty())
+	})
 })

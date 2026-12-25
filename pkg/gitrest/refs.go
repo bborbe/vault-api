@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/bborbe/errors"
+	libtime "github.com/bborbe/time"
 )
 
 // ErrClaimConflict is returned when git-rest's compare-and-swap rejects a claim
@@ -74,6 +75,7 @@ func NewRefClient(
 	baseURL string,
 	gatewaySecret string,
 	httpClient *http.Client,
+	currentDateTime libtime.CurrentDateTimeGetter,
 	options ...Option,
 ) RefClient {
 	if httpClient == nil {
@@ -84,10 +86,11 @@ func NewRefClient(
 		option(&opts)
 	}
 	return &client{
-		baseURL:       strings.TrimSuffix(baseURL, "/"),
-		gatewaySecret: gatewaySecret,
-		httpClient:    httpClient,
-		health:        opts.health,
+		baseURL:         strings.TrimSuffix(baseURL, "/"),
+		gatewaySecret:   gatewaySecret,
+		httpClient:      httpClient,
+		health:          opts.health,
+		currentDateTime: currentDateTime,
 	}
 }
 

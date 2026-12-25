@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -100,6 +101,7 @@ func sweepArchiveAfterWrite(
 	writer gitrest.Client,
 	livePath string,
 	taskIdentifier string,
+	previousIdentifier string,
 	force bool,
 ) {
 	if index == nil || writer == nil {
@@ -136,7 +138,9 @@ func sweepArchiveAfterWrite(
 			)
 			continue
 		}
-		if archivedIdentifier != taskIdentifier {
+		if !archiveSweepIdentifierMatches(
+			archivedIdentifier, taskIdentifier, previousIdentifier,
+		) {
 			continue
 		}
 		if err := deleteArchivedCopy(ctx, writer, archivedPath); err != nil {
@@ -150,6 +154,16 @@ func sweepArchiveAfterWrite(
 		}
 		index.RemoveArchivePath(archivedPath)
 	}
+}
+
+// archiveSweepIdentifierMatches reports whether the archived copy's identifier
+// matches the live page's current identifier or the identifier it carried before
+// an identity-changing write (readdress), so a failed-delete leftover is swept.
+func archiveSweepIdentifierMatches(archivedIdentifier, taskIdentifier, previousIdentifier string) bool {
+	if archivedIdentifier == taskIdentifier {
+		return true
+	}
+	return previousIdentifier != "" && archivedIdentifier == previousIdentifier
 }
 
 // archivedTaskIdentifier resolves the task_identifier of one archived page from
@@ -195,13 +209,14 @@ func (d *document) writeDocumentPage(
 		targetPath = d.livePath
 	}
 	index := deps.indexFor(d.vault)
+	oldIdentifier := archiveContentIdentifier(ctx, d.raw)
+	newIdentifier := taskIdentifierFromMap(d.frontmatter)
 	if moving {
-		identityChanged := archiveIdentityChanged(
-			ctx, d.raw, d.frontmatter, d.archivedPath, targetPath,
-		)
+		identityChanged := oldIdentifier != newIdentifier ||
+			path.Base(d.archivedPath) != path.Base(targetPath)
 		if !moveArchivedPageWithIdentity(
 			ctx, w, deps, index, d.writer, d.archivedPath, targetPath,
-			d.raw, rendered, identityChanged,
+			oldIdentifier, d.raw, rendered, identityChanged,
 		) {
 			return false
 		}
@@ -219,26 +234,21 @@ func (d *document) writeDocumentPage(
 		index,
 		d.writer,
 		targetPath,
-		taskIdentifierFromMap(d.frontmatter),
+		newIdentifier,
+		oldIdentifier,
 		moving,
 	)
 	return true
 }
 
-// archiveIdentityChanged reports whether a write changes the page's
-// task_identifier or title relative to the archived copy it is moving back.
-func archiveIdentityChanged(
-	ctx context.Context,
-	oldContent []byte,
-	newFrontmatter map[string]any,
-	archivedPath, livePath string,
-) bool {
-	oldIdentifier := ""
-	if oldFM, err := storage.ParseFrontmatterMap(ctx, oldContent); err == nil {
-		oldIdentifier = taskIdentifierFromMap(oldFM)
+// archiveContentIdentifier returns the task_identifier carried by a page's
+// content, or "" when it has none or cannot be parsed.
+func archiveContentIdentifier(ctx context.Context, content []byte) string {
+	fm, err := storage.ParseFrontmatterMap(ctx, content)
+	if err != nil {
+		return ""
 	}
-	return oldIdentifier != taskIdentifierFromMap(newFrontmatter) ||
-		path.Base(archivedPath) != path.Base(livePath)
+	return taskIdentifierFromMap(fm)
 }
 
 // moveArchivedPageWithIdentity writes an archived page to livePath and removes
@@ -253,9 +263,13 @@ func moveArchivedPageWithIdentity(
 	index *vaultapi.Index,
 	writer gitrest.Client,
 	archivedPath, livePath string,
+	archivedIdentifier string,
 	oldContent, rendered []byte,
 	identityChanged bool,
 ) bool {
+	if !archiveLiveOccupantFree(ctx, w, deps, livePath, archivedIdentifier) {
+		return false
+	}
 	if identityChanged {
 		if !writeLivePage(ctx, w, deps, index, writer, livePath, oldContent) {
 			return false
@@ -286,6 +300,44 @@ func moveArchivedPageWithIdentity(
 		index.RemoveArchivePath(archivedPath)
 	}
 	return true
+}
+
+// archiveLiveOccupantFree reports whether livePath is free or holds this same
+// task's own page (matching task_identifier). A live page with another identity
+// is refused with 409 task_exists naming the page that is there, so a move-back
+// never overwrites another task. The file itself is checked, not only the index.
+func archiveLiveOccupantFree(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	livePath, archivedIdentifier string,
+) bool {
+	absPath := filepath.Join(deps.vaultPath, filepath.FromSlash(livePath))
+	content, err := os.ReadFile(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true
+		}
+		writeTaskExists(w, livePath, vaultapi.TaskItem{}, false)
+		return false
+	}
+	occupantID := ""
+	status := ""
+	if fm, parseErr := storage.ParseFrontmatterMap(ctx, content); parseErr == nil {
+		occupantID = taskIdentifierFromMap(fm)
+		if raw, ok := fm["status"]; ok {
+			status = fmt.Sprint(raw)
+		}
+	}
+	if archivedIdentifier != "" && occupantID == archivedIdentifier {
+		return true
+	}
+	writeTaskExists(
+		w, livePath,
+		vaultapi.TaskItem{ID: occupantID, Status: status, Path: livePath},
+		true,
+	)
+	return false
 }
 
 // writeLivePage writes content to livePath, upserts it into the index, and
@@ -342,7 +394,7 @@ func moveArchivedPageToLive(
 ) bool {
 	if !moveArchivedPageWithIdentity(
 		ctx, w, deps, index, writer, entry.Path, livePath,
-		oldContent, rendered, identityChanged,
+		entry.TaskIdentifier, oldContent, rendered, identityChanged,
 	) {
 		return false
 	}
@@ -352,6 +404,7 @@ func moveArchivedPageToLive(
 		writer,
 		livePath,
 		taskIdentifierFromMap(frontmatter),
+		entry.TaskIdentifier,
 		true,
 	)
 	return true

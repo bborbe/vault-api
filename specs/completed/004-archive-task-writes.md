@@ -12,7 +12,7 @@ task: 0f442755-31cc-5a31-a46b-329a129c5272
 ## Summary
 
 - Part 2 of the archive work (part 1 is `specs/completed/003-archive-task-index.md`): the write side, the memory bound and the docs.
-- A create or reopen that would duplicate an archived page is refused, and a reopen moves the page back into the live folder before rewriting it, leaving exactly one file.
+- A create that would duplicate an archived page is refused; a reopen moves the page back into the live folder before rewriting it, leaving exactly one file.
 - Any write that reaches an archived task moves the page back to the live folder first; a non-terminal archived page is healed by its first write.
 - An archive move and a reopen racing each other end with exactly one copy.
 - 40,000 archived finished pages stay within a bounded, small amount of memory and inside the existing build-peak bar.
@@ -24,7 +24,7 @@ After part 1 an archived page resolves on reads and fails closed until scanned, 
 
 ## Goal
 
-- a create or reopen that would duplicate an archived page is refused, and a reopen moves the page back into the live folder before rewriting it, leaving exactly one file;
+- a create that would duplicate an archived page is refused; a reopen moves the page back into the live folder before rewriting it, leaving exactly one file;
 - a write that reaches an archived task moves the page back first, and an archived page that is not finished is healed back to the live folder;
 - an archive move and a reopen racing each other end with exactly one copy;
 - 40,000 archived finished pages cost a bounded, small amount of memory, and the live list response is unchanged;

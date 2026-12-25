@@ -28,8 +28,8 @@ var ErrWritePathInvalid = stderrors.New("invalid write path")
 // its own mode.
 const defaultFileMode os.FileMode = 0o644
 
-// NewLocalFileWriter returns a FileWriter that writes vault-relative paths
-// straight into the working tree at vaultPath.
+// NewLocalFileWriter returns a FileClient that writes, deletes and lists
+// vault-relative paths straight in the working tree at vaultPath.
 //
 // It is the local-mode writer. On a laptop the vault is a checkout that
 // git-ai-sync commits and pushes on its own schedule, so routing a board write
@@ -131,6 +131,9 @@ func (w *localFileWriter) ListFiles(ctx context.Context, glob string) ([]string,
 			return err
 		}
 		if entry.IsDir() {
+			if entry.Name() == ".git" {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		rel, err := filepath.Rel(w.root, p)

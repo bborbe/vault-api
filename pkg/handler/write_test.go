@@ -65,11 +65,18 @@ type fakeWriter struct {
 	listGlobs []string
 	listErr   error
 	diskRoot  string
+	// writeHook, when set, runs before a write and can fail it per call.
+	writeHook func(path string, content []byte) error
 }
 
 func (f *fakeWriter) WriteFile(_ context.Context, path string, content []byte) error {
 	if f.err != nil {
 		return f.err
+	}
+	if f.writeHook != nil {
+		if err := f.writeHook(path, content); err != nil {
+			return err
+		}
 	}
 	if f.diskRoot != "" {
 		full := filepath.Join(f.diskRoot, filepath.FromSlash(path))

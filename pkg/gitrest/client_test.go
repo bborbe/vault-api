@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 
+	libtime "github.com/bborbe/time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -55,7 +57,7 @@ var _ = Describe("Client", func() {
 	})
 
 	It("posts the whole file to the escaped path with the gateway secret", func() {
-		client := gitrest.NewClient(server.URL+"/", "shared-secret", server.Client())
+		client := gitrest.NewClient(server.URL+"/", "shared-secret", server.Client(), libtime.NewCurrentDateTime())
 		Expect(client.WriteFile(
 			ctx, "25 Tasks/Alpha Task.md", []byte("---\nphase: planning\n---\n"),
 		)).To(Succeed())
@@ -69,14 +71,14 @@ var _ = Describe("Client", func() {
 	})
 
 	It("sends no secret header when none is configured", func() {
-		client := gitrest.NewClient(server.URL, "", server.Client())
+		client := gitrest.NewClient(server.URL, "", server.Client(), libtime.NewCurrentDateTime())
 		Expect(client.WriteFile(ctx, "Alpha.md", []byte("x"))).To(Succeed())
 		Expect(secretSeen).To(BeEmpty())
 	})
 
 	It("reports a non-2xx answer as a StatusError", func() {
 		status = http.StatusConflict
-		client := gitrest.NewClient(server.URL, "", server.Client())
+		client := gitrest.NewClient(server.URL, "", server.Client(), libtime.NewCurrentDateTime())
 		err := client.WriteFile(ctx, "Alpha.md", []byte("x"))
 
 		Expect(err).NotTo(BeNil())
@@ -87,7 +89,7 @@ var _ = Describe("Client", func() {
 
 	Describe("Archive file routes", func() {
 		It("deletes an archived page at the escaped path with the gateway headers", func() {
-			client := gitrest.NewClient(server.URL+"/", "shared-secret", server.Client())
+			client := gitrest.NewClient(server.URL+"/", "shared-secret", server.Client(), libtime.NewCurrentDateTime())
 			Expect(client.DeleteFile(
 				ctx, "25 Tasks/archive/2026/12/01/Beta.md",
 			)).To(Succeed())
@@ -102,7 +104,7 @@ var _ = Describe("Client", func() {
 
 		It("reports a non-2xx delete as a StatusError, never a claim conflict", func() {
 			status = http.StatusConflict
-			client := gitrest.NewClient(server.URL, "", server.Client())
+			client := gitrest.NewClient(server.URL, "", server.Client(), libtime.NewCurrentDateTime())
 			err := client.DeleteFile(ctx, "25 Tasks/archive/2026/12/01/Beta.md")
 
 			Expect(err).NotTo(BeNil())
@@ -114,7 +116,7 @@ var _ = Describe("Client", func() {
 
 		It("lists files with the glob query escaped and decodes the array", func() {
 			responseBody = `["25 Tasks/archive/2026/12/01/Beta.md"]`
-			client := gitrest.NewClient(server.URL+"/", "shared-secret", server.Client())
+			client := gitrest.NewClient(server.URL+"/", "shared-secret", server.Client(), libtime.NewCurrentDateTime())
 			files, err := client.ListFiles(ctx, "25 Tasks/archive/*/*/*/Beta.md")
 			Expect(err).NotTo(HaveOccurred())
 
@@ -130,7 +132,7 @@ var _ = Describe("Client", func() {
 
 		It("reports a non-2xx list as a StatusError, never a claim conflict", func() {
 			status = http.StatusConflict
-			client := gitrest.NewClient(server.URL, "", server.Client())
+			client := gitrest.NewClient(server.URL, "", server.Client(), libtime.NewCurrentDateTime())
 			_, err := client.ListFiles(ctx, "25 Tasks/archive/*/*/*/Beta.md")
 
 			Expect(err).NotTo(BeNil())
