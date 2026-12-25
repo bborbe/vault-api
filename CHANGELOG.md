@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.98.1
 
 - perf: **the task-list row cache charges each cached row its map slot overhead (128 bytes, measured ~121 B/row of Go map structure) instead of 64, so the 256 MiB row budget bounds the memory the cache really holds.** On v0.98.0 (pid 50314, 2026-12-25 10:47) the row-set maps alone held 103.94 MB (`make(map[string]cachedRow, len(indexes)+len(previous))`, heap profile `/tmp/va-20261225-1052-heap.pb.gz`) while the 64-byte charge left ~58 MB of it uncounted — the row cache's real memory was 365 MB (bodies 261 MB + maps 104 MB) against its 256 MiB budget, keeping the live heap at ~876–905 MB under the 1 GiB `GOMEMLIMIT` (GC goal pinned to the live heap, `gcBgMarkWorker` 36 % of one core at 17 min uptime). A 200k-entry `map[string]cachedRow` measures ~195 B/entry including a 37-byte key; with the path string shared with the index, ~121 B/row of map structure remains. Change set: `pkg/handler/list_cache.go`, `pkg/handler/list_cache_row_cache_internal_test.go`, `CHANGELOG.md`. Task: 26E9A995-AD52-4221-9079-2B75A2F35D98
 
