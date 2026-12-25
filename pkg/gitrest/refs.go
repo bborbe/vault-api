@@ -183,9 +183,9 @@ func (c *client) do(
 		finish := c.health.Start(message)
 		defer func() { finish(err) }()
 	}
-	response, err := c.httpClient.Do(request)
+	response, err := c.send(ctx, request, message)
 	if err != nil {
-		return errors.Wrap(ctx, err, message)
+		return err
 	}
 	defer response.Body.Close()
 

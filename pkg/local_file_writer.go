@@ -140,7 +140,7 @@ func (w *localFileWriter) ListFiles(ctx context.Context, glob string) ([]string,
 		rel = filepath.ToSlash(rel)
 		matched, err := filepath.Match(glob, rel)
 		if err != nil {
-			return errors.Wrapf(ctx, err, "match glob %q", glob)
+			return err
 		}
 		if matched {
 			files = append(files, rel)

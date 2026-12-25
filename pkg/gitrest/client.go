@@ -17,8 +17,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/bborbe/errors"
+	"github.com/golang/glog"
 )
 
 // HeaderGatewaySecret is the header git-rest reads the shared secret from.
@@ -101,6 +103,7 @@ func NewClient(
 		gatewaySecret: gatewaySecret,
 		httpClient:    httpClient,
 		health:        opts.health,
+		now:           time.Now,
 	}
 }
 
@@ -109,6 +112,45 @@ type client struct {
 	gatewaySecret string
 	httpClient    *http.Client
 	health        *Health
+	now           func() time.Time
+}
+
+// nowTime returns the client clock; tests constructing client directly fall
+// back to time.Now.
+func (c *client) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// send performs one git-rest HTTP call and logs one audit line per call
+// (operation, method, path, status, duration, error). Every file and ref route
+// goes through it.
+func (c *client) send(
+	ctx context.Context,
+	request *http.Request,
+	message string,
+) (*http.Response, error) {
+	started := c.nowTime()
+	response, err := c.httpClient.Do(request)
+	status := 0
+	if response != nil {
+		status = response.StatusCode
+	}
+	glog.Infof(
+		"git-rest %s: %s %s status=%d duration=%s err=%v",
+		message,
+		request.Method,
+		request.URL.Path,
+		status,
+		c.nowTime().Sub(started),
+		err,
+	)
+	if err != nil {
+		return nil, errors.Wrap(ctx, err, message)
+	}
+	return response, nil
 }
 
 // WriteFile posts the complete file to git-rest.
@@ -134,9 +176,9 @@ func (c *client) WriteFile(ctx context.Context, path string, content []byte) (er
 		request.Header.Set(HeaderGatewaySecret, c.gatewaySecret)
 	}
 
-	response, err := c.httpClient.Do(request)
+	response, err := c.send(ctx, request, "write file")
 	if err != nil {
-		return errors.Wrap(ctx, err, "write file through git-rest")
+		return err
 	}
 	defer response.Body.Close()
 
@@ -190,9 +232,9 @@ func (c *client) doFile(
 		finish := c.health.Start(message)
 		defer func() { finish(err) }()
 	}
-	response, err := c.httpClient.Do(request)
+	response, err := c.send(ctx, request, message)
 	if err != nil {
-		return errors.Wrap(ctx, err, message)
+		return err
 	}
 	defer response.Body.Close()
 

@@ -177,8 +177,12 @@ func archivedTaskIdentifier(
 }
 
 // writeDocumentPage writes rendered to the document's page, moving an archived
-// page back to the live folder first (write live, then delete archive). It
-// answers failures itself and returns whether the caller should answer success.
+// page back to the live folder first (write live, then delete archive). When
+// the write changes the page's identity (task_identifier or title), the move
+// back completes with the OLD identity first and only then writes the new one,
+// so a failed delete leaves both copies carrying the same identifier and the
+// next sweep can remove the leftover. It answers failures itself and returns
+// whether the caller should answer success.
 func (d *document) writeDocumentPage(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -190,28 +194,25 @@ func (d *document) writeDocumentPage(
 	if moving {
 		targetPath = d.livePath
 	}
-	if err := d.writer.WriteFile(ctx, targetPath, rendered); err != nil {
+	index := deps.indexFor(d.vault)
+	if moving {
+		identityChanged := archiveIdentityChanged(
+			ctx, d.raw, d.frontmatter, d.archivedPath, targetPath,
+		)
+		if !moveArchivedPageWithIdentity(
+			ctx, w, deps, index, d.writer, d.archivedPath, targetPath,
+			d.raw, rendered, identityChanged,
+		) {
+			return false
+		}
+		d.markMovedLive(index, targetPath)
+	} else if err := d.writer.WriteFile(ctx, targetPath, rendered); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{
 			"error":  "git_rest_failed",
 			"reason": err.Error(),
 			"path":   targetPath,
 		})
 		return false
-	}
-	index := deps.indexFor(d.vault)
-	if moving {
-		indexWrittenTask(context.WithoutCancel(ctx), index, deps.clock, targetPath, rendered)
-		if err := deleteArchivedCopy(ctx, d.writer, d.archivedPath); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{
-				"error":         "archive_move_failed",
-				"archived_path": d.archivedPath,
-			})
-			return false
-		}
-		if index != nil {
-			index.RemoveArchivePath(d.archivedPath)
-		}
-		d.markMovedLive(index, targetPath)
 	}
 	sweepArchiveAfterWrite(
 		ctx,
@@ -221,6 +222,92 @@ func (d *document) writeDocumentPage(
 		taskIdentifierFromMap(d.frontmatter),
 		moving,
 	)
+	return true
+}
+
+// archiveIdentityChanged reports whether a write changes the page's
+// task_identifier or title relative to the archived copy it is moving back.
+func archiveIdentityChanged(
+	ctx context.Context,
+	oldContent []byte,
+	newFrontmatter map[string]any,
+	archivedPath, livePath string,
+) bool {
+	oldIdentifier := ""
+	if oldFM, err := storage.ParseFrontmatterMap(ctx, oldContent); err == nil {
+		oldIdentifier = taskIdentifierFromMap(oldFM)
+	}
+	return oldIdentifier != taskIdentifierFromMap(newFrontmatter) ||
+		path.Base(archivedPath) != path.Base(livePath)
+}
+
+// moveArchivedPageWithIdentity writes an archived page to livePath and removes
+// the archived copy. When identityChanged, it writes oldContent first (old
+// identifier/title), deletes the archived copy, and only after the delete
+// succeeds writes rendered (new identity). A failed delete therefore leaves
+// both copies with the old identifier and answers 500 archive_move_failed.
+func moveArchivedPageWithIdentity(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	index *vaultapi.Index,
+	writer gitrest.Client,
+	archivedPath, livePath string,
+	oldContent, rendered []byte,
+	identityChanged bool,
+) bool {
+	if identityChanged {
+		if !writeLivePage(ctx, w, deps, index, writer, livePath, oldContent) {
+			return false
+		}
+		if err := deleteArchivedCopy(ctx, writer, archivedPath); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"error":         "archive_move_failed",
+				"archived_path": archivedPath,
+			})
+			return false
+		}
+		if index != nil {
+			index.RemoveArchivePath(archivedPath)
+		}
+		return writeLivePage(ctx, w, deps, index, writer, livePath, rendered)
+	}
+	if !writeLivePage(ctx, w, deps, index, writer, livePath, rendered) {
+		return false
+	}
+	if err := deleteArchivedCopy(ctx, writer, archivedPath); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":         "archive_move_failed",
+			"archived_path": archivedPath,
+		})
+		return false
+	}
+	if index != nil {
+		index.RemoveArchivePath(archivedPath)
+	}
+	return true
+}
+
+// writeLivePage writes content to livePath, upserts it into the index, and
+// answers 502 git_rest_failed when the write fails.
+func writeLivePage(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	index *vaultapi.Index,
+	writer gitrest.Client,
+	livePath string,
+	content []byte,
+) bool {
+	if err := writer.WriteFile(ctx, livePath, content); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"error":  "git_rest_failed",
+			"reason": err.Error(),
+			"path":   livePath,
+		})
+		return false
+	}
+	indexWrittenTask(context.WithoutCancel(ctx), index, deps.clock, livePath, content)
 	return true
 }
 
@@ -250,25 +337,14 @@ func moveArchivedPageToLive(
 	livePath string,
 	rendered []byte,
 	frontmatter map[string]any,
+	oldContent []byte,
+	identityChanged bool,
 ) bool {
-	if err := writer.WriteFile(ctx, livePath, rendered); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"error":  "git_rest_failed",
-			"reason": err.Error(),
-			"path":   livePath,
-		})
+	if !moveArchivedPageWithIdentity(
+		ctx, w, deps, index, writer, entry.Path, livePath,
+		oldContent, rendered, identityChanged,
+	) {
 		return false
-	}
-	indexWrittenTask(context.WithoutCancel(ctx), index, deps.clock, livePath, rendered)
-	if err := deleteArchivedCopy(ctx, writer, entry.Path); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{
-			"error":         "archive_move_failed",
-			"archived_path": entry.Path,
-		})
-		return false
-	}
-	if index != nil {
-		index.RemoveArchivePath(entry.Path)
 	}
 	sweepArchiveAfterWrite(
 		ctx,
@@ -347,7 +423,7 @@ func healArchivedTask(
 	frontmatter := maps.Clone(page.RawMap())
 	if !moveArchivedPageToLive(
 		ctx, w, deps, deps.index, deps.writer, entry, livePath,
-		[]byte(page.Content), frontmatter,
+		[]byte(page.Content), frontmatter, nil, false,
 	) {
 		return
 	}
@@ -381,9 +457,19 @@ func reopenArchivedTask(
 	if !ok {
 		return
 	}
+	identityChanged := taskIdentifierFromMap(frontmatter) != entry.TaskIdentifier ||
+		path.Base(entry.Path) != path.Base(livePath)
+	var oldContent []byte
+	if identityChanged {
+		page, _, ok := resolveArchivedTaskItem(ctx, w, deps.index, entry)
+		if !ok {
+			return
+		}
+		oldContent = []byte(page.Content)
+	}
 	if !moveArchivedPageToLive(
 		ctx, w, deps, deps.index, deps.writer, entry, livePath,
-		[]byte(rendered), frontmatter,
+		[]byte(rendered), frontmatter, oldContent, identityChanged,
 	) {
 		return
 	}
