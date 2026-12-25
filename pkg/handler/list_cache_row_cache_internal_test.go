@@ -64,6 +64,26 @@ var _ = Describe("listCache row reuse", func() {
 		Expect(cache.maxRowSets).To(Equal(256))
 	})
 
+	It("charges each cached row its map overhead so the row budget bounds the real memory", func() {
+		// Measured on v0.98.0: the row-set maps held 103.94 MB while the
+		// 64-byte charge left ~58 MB uncounted; a 200k-entry
+		// map[string]cachedRow measures ~195 B/entry including a 37-byte key.
+		Expect(rowCacheEntryOverhead).To(BeNumerically(">=", 128))
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		set, found := cache.rowSets["0\x00*"]
+		Expect(found).To(BeTrue())
+		charged := 0
+		for key, row := range set.rows {
+			charged += len(row.body) + len(key) + rowCacheEntryOverhead
+		}
+		Expect(set.size).To(Equal(charged))
+		Expect(cache.rowTotalBytes).To(Equal(charged))
+	})
+
 	It(
 		"reuses unchanged rows and re-encodes only the changed row when the vault generation bumps",
 		func() {
