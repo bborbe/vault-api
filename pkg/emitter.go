@@ -67,10 +67,12 @@ func (e *emitter) Emit(ctx context.Context, oldHead string, newHead string) erro
 	// no event for a finished task moved as it was: the task is already terminal,
 	// so it is never spawned, an upsert for the archive path would re-add a dead
 	// view entry, and a tombstone per moved page would flood the task topic
-	// (36,341 moves in the agent vault). Collect the tasks added under archive/
-	// in this diff so the matching live-path tombstone is suppressed; the archive
-	// add itself is skipped as a non-task path.
-	archivedAdded := map[lib.TaskIdentifier]lib.Task{}
+	// (36,341 moves in the agent vault). Collect the identifier, path and
+	// terminal flag of the pages added under archive/ in this diff so the
+	// matching live-path tombstone is suppressed; the archive add itself is
+	// skipped as a non-task path. Only that small record is kept — a bulk move
+	// adds tens of thousands of pages and their bodies must not stay in memory.
+	archivedAdded := map[lib.TaskIdentifier]archivedAdd{}
 	if e.hasDeletedLiveTask(changes) {
 		var err error
 		archivedAdded, err = e.archivedAddedTasks(ctx, changes, newHead)
@@ -132,18 +134,26 @@ func (e *emitter) hasDeletedLiveTask(changes []Change) bool {
 	return false
 }
 
-// archivedAddedTasks returns the tasks added under <tasksDir>/archive/ in this
+// archivedAdd is the small record kept for one page added under
+// <tasksDir>/archive/ in a diff: where to re-read it and whether its status is
+// terminal. The page body is not retained.
+type archivedAdd struct {
+	path     string
+	terminal bool
+}
+
+// archivedAddedTasks returns the pages added under <tasksDir>/archive/ in this
 // diff, keyed by identifier and read from newHead. A move into the archive keeps
 // the page's identifier, so a deleted live path whose identifier appears here is
-// a move, not a deletion. An unparseable archive page yields no task and leaves
-// the matching live-path tombstone in place; those are counted and reported in
-// one line after the loop, never per page.
+// a move, not a deletion. An unparseable archive page yields no record and
+// leaves the matching live-path tombstone in place; those are counted and
+// reported in one line after the loop, never per page.
 func (e *emitter) archivedAddedTasks(
 	ctx context.Context,
 	changes []Change,
 	newHead string,
-) (map[lib.TaskIdentifier]lib.Task, error) {
-	tasks := make(map[lib.TaskIdentifier]lib.Task)
+) (map[lib.TaskIdentifier]archivedAdd, error) {
+	added := make(map[lib.TaskIdentifier]archivedAdd)
 	skipped := 0
 	for _, change := range changes {
 		if err := ctx.Err(); err != nil {
@@ -161,7 +171,10 @@ func (e *emitter) archivedAddedTasks(
 			skipped++
 			continue
 		}
-		tasks[task.TaskIdentifier] = task
+		added[task.TaskIdentifier] = archivedAdd{
+			path:     change.Path,
+			terminal: taskIsTerminal(task),
+		}
 	}
 	if skipped > 0 {
 		glog.Warningf(
@@ -170,7 +183,7 @@ func (e *emitter) archivedAddedTasks(
 			newHead,
 		)
 	}
-	return tasks, nil
+	return added, nil
 }
 
 // taskIsTerminal reports whether a task's own frontmatter carries a terminal
@@ -197,7 +210,7 @@ func (e *emitter) emitTombstone(
 	change Change,
 	oldHead string,
 	newHead string,
-	archivedAdded map[lib.TaskIdentifier]lib.Task,
+	archivedAdded map[lib.TaskIdentifier]archivedAdd,
 ) error {
 	if change.Status != ChangeDeleted && change.Status != ChangeModified {
 		return nil
@@ -210,19 +223,29 @@ func (e *emitter) emitTombstone(
 		return e.tombstoneOldKey(ctx, change, oldHead, task.TaskIdentifier)
 	}
 	if archived, moved := archivedAdded[task.TaskIdentifier]; moved {
-		if taskIsTerminal(task) {
+		if taskIsTerminal(task) || !archived.terminal {
 			return nil
 		}
-		if taskIsTerminal(archived) {
-			// Moved and finished in the same commit: publish the final state once,
-			// so the compacted view replaces its non-terminal entry instead of
-			// keeping a ghost entry the archived page (read-only) could never clear.
-			if err := e.publisher.PublishChanged(ctx, archived); err != nil {
-				return errors.Wrapf(
-					ctx, err, "publish final state of moved task %s failed", change.Path,
-				)
-			}
-			return nil
+		// Moved and finished in the same commit: re-read the archived page and
+		// publish its final state once, so the compacted view replaces its
+		// non-terminal entry instead of keeping a ghost entry the archived page
+		// (read-only) could never clear.
+		content, err := e.differ.ReadAt(ctx, newHead, archived.path)
+		if err != nil {
+			return errors.Wrapf(
+				ctx, err, "read added archive page %s failed", archived.path,
+			)
+		}
+		finalTask, err := e.taskFromContent(ctx, archived.path, content)
+		if err != nil {
+			return errors.Wrapf(
+				ctx, err, "parse added archive page %s failed", archived.path,
+			)
+		}
+		if err := e.publisher.PublishChanged(ctx, finalTask); err != nil {
+			return errors.Wrapf(
+				ctx, err, "publish final state of moved task %s failed", change.Path,
+			)
 		}
 		return nil
 	}

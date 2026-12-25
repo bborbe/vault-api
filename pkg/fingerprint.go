@@ -41,8 +41,9 @@ type Fingerprint struct {
 const fingerprintCtxCheckInterval = 256
 
 // PageFingerprint computes the Fingerprint of the directories the index reads.
-// It lists each directory once and stats each entry, with no recursion and no
-// file reads, mirroring what Build lists. A directory that cannot be read
+// It lists each page directory once and stats each entry, walking the tasks
+// directory's archive layout recursively (Lstat per archived page) with no file
+// reads, mirroring what Build lists. A directory that cannot be read
 // contributes nothing: Build reports that failure itself. An interrupted walk
 // returns a partial fingerprint; callers that need the error use
 // PageFingerprintContext.
@@ -186,7 +187,8 @@ func archivePageFiles(ctx context.Context, vaultPath, tasksDir string) ([]string
 	}
 	base := filepath.Join(vaultPath, filepath.FromSlash(tasksDir), "archive")
 	// Lstat matches the archive scan: a symlinked archive root is not a real
-	// archive directory and contributes no pages.
+	// archive directory and contributes no pages here, while the archive scan
+	// fails closed (ArchiveUnavailable) on the same path.
 	info, err := os.Lstat(base)
 	if err != nil {
 		if os.IsNotExist(err) {

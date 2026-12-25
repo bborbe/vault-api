@@ -160,6 +160,10 @@ type Index struct {
 	// finds the HEAD unmoved. It is the index's staleness clock, so a loop that
 	// stopped running shows up as a growing age rather than a frozen one.
 	verifiedAt time.Time
+	// builtAt is when the published rows were built (set by a build and by a
+	// snapshot restore, never advanced by Verify). Git-exported archived pages
+	// stamp updated_at from it so the value does not drift on every verify tick.
+	builtAt time.Time
 	// built records whether the index is confirmed current: set by a successful
 	// Build or a changed-set refresh, cleared by a failed one. A failed rebuild
 	// leaves the previous data in place and clears this, so the read path keeps
@@ -925,6 +929,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.archiveUnreadable = len(i.archiveUnreadableList)
 	i.archiveNonTerminal = len(i.archiveNonTerminalList)
 	i.verifiedAt = time.Now()
+	i.builtAt = i.verifiedAt
 	i.head = snap.head
 	i.indexedHead = snap.head
 	i.built = true
@@ -2556,10 +2561,22 @@ func (i *Index) QueryTasks(ctx context.Context, filter TaskFilter) ([]TaskItem, 
 	return items, warnings, age
 }
 
-// queryTasksChecked is QueryTasks plus whether every archived non-terminal row
+// QueryTasksChecked is QueryTasks plus whether every archived non-terminal row
 // could be built across the served indexes. ok is false when the context is
 // done or an archived page could not be read; the returned items then omit the
-// archived rows that failed.
+// archived rows that failed, so a caller that must never serve an incomplete
+// list reads ok and fails closed.
+func (i *Index) QueryTasksChecked(
+	ctx context.Context,
+	filter TaskFilter,
+) ([]TaskItem, int, int64, bool) {
+	return i.queryTasksChecked(ctx, filter)
+}
+
+// queryTasksChecked is the checked task query behind QueryTasks and
+// QueryTasksChecked. ok is false when the context is done or an archived page
+// could not be read; the returned items then omit the archived rows that
+// failed.
 func (i *Index) queryTasksChecked(
 	ctx context.Context,
 	filter TaskFilter,
@@ -2710,7 +2727,13 @@ func (i *Index) TaskPartRows(
 	entries := target.nonTerminalArchiveEntriesLocked()
 	age := ageSeconds(target.verifiedAt)
 	gen := target.generation
+	archiveReady := target.archiveState == ArchiveReady
 	target.mu.RUnlock()
+	if !archiveReady {
+		// A list part built while the archive is not ready would silently omit
+		// its non-terminal pages; report the part as incomplete.
+		return nil, nil, 0, 0, false
+	}
 	if len(entries) == 0 {
 		return liveTasks, indexes, age, gen, true
 	}
@@ -2852,7 +2875,13 @@ func (i *Index) queryOwnTasksChecked(
 	warnings := i.taskWarnings + i.archiveUnreadable
 	age := ageSeconds(i.verifiedAt)
 	entries := i.nonTerminalArchiveEntriesLocked()
+	archiveReady := i.archiveState == ArchiveReady
 	i.mu.RUnlock()
+	if !archiveReady {
+		// An unscanned or failed archive can hold non-terminal pages this query
+		// cannot see; omitting them silently is not an answer.
+		return items, warnings, age, false
+	}
 	if len(entries) > 0 {
 		archived, ok := i.archiveListItems(ctx, entries, filter)
 		if !ok {

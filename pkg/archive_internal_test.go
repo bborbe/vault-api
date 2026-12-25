@@ -240,6 +240,32 @@ var _ = Describe("Archive scan", func() {
 		_, found = index.GetArchivedTask("ghost")
 		Expect(found).To(BeFalse())
 	})
+
+	It("keeps a block scalar and a wrapped scalar inside the unreadable region", func() {
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Block.md"),
+			[]byte("---\ndescription: |\n  first line\n  second line\ntask_identifier: task-block\nbad: [unclosed\n---\nBody\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Wrapped.md"),
+			[]byte("---\ndescription: a long scalar\n  wrapped continuation\ntask_identifier: task-wrap\nstatus: sideways\n---\nBody\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
+
+		entry, found := index.GetArchivedTask("task-block")
+		Expect(found).To(BeTrue())
+		Expect(entry.Unreadable).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Block.md"))
+
+		entry, found = index.GetArchivedTask("task-wrap")
+		Expect(found).To(BeTrue())
+		Expect(entry.Unreadable).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Wrapped.md"))
+	})
 })
 
 var _ = Describe("Archive table determinism", func() {
@@ -517,7 +543,6 @@ var _ = Describe("Archive tasks dir normalisation", func() {
 		Expect(dateDir).To(Equal("25 Tasks/archive/2026/12/01"))
 		Expect(name).To(Equal("Gamma"))
 	})
-
 })
 
 var _ = Describe("Archive task type filter", func() {

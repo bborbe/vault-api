@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bborbe/errors"
 	"github.com/bborbe/vault-cli/pkg/domain"
@@ -186,7 +187,7 @@ func (i *Index) scanArchive(
 		if !ok {
 			continue
 		}
-		content, regular, readErr := readArchivePageFile(file)
+		content, _, regular, readErr := readArchivePageFile(file)
 		if readErr != nil {
 			return nil, 0, errors.Wrapf(ctx, readErr, "read archived page %q", rel)
 		}
@@ -262,33 +263,35 @@ func archivePageFileStats(path string) (os.FileInfo, bool, error) {
 // swapped for a symlink between the two is refused rather than followed. It
 // reports regular=false, with no error, for a path that is not a real archived
 // page, so every caller skips it exactly as the full scan does.
-func readArchivePageFile(path string) (content []byte, regular bool, err error) {
+func readArchivePageFile(path string) (
+	content []byte, modified time.Time, regular bool, err error,
+) {
 	info, regular, err := archivePageFileStats(path)
 	if err != nil || !regular {
-		return nil, false, err
+		return nil, time.Time{}, false, err
 	}
 	// #nosec G304 -- path is built from the configured vault path and an archive
 	// path the git diff, watcher or snapshot of that same vault named.
 	file, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, false, nil
+			return nil, time.Time{}, false, nil
 		}
-		return nil, false, err
+		return nil, time.Time{}, false, err
 	}
 	defer func() { _ = file.Close() }()
 	opened, err := file.Stat()
 	if err != nil {
-		return nil, false, err
+		return nil, time.Time{}, false, err
 	}
 	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return nil, false, nil
+		return nil, time.Time{}, false, nil
 	}
 	content, err = io.ReadAll(file)
 	if err != nil {
-		return nil, false, err
+		return nil, time.Time{}, false, err
 	}
-	return content, true, nil
+	return content, opened.ModTime(), true, nil
 }
 
 // archiveReadOutcome is what reading one archived page from disk found: a real
@@ -313,7 +316,7 @@ func (i *Index) readArchiveEntry(
 	ctx context.Context,
 	dateDir, name, filePath string,
 ) (ArchiveEntry, archiveReadOutcome) {
-	content, regular, err := readArchivePageFile(filePath)
+	content, _, regular, err := readArchivePageFile(filePath)
 	if err != nil {
 		return ArchiveEntry{}, archiveReadFailed
 	}
@@ -604,19 +607,24 @@ func archiveFrontmatterRegion(content []byte) []byte {
 }
 
 // archiveFrontmatterLine reports whether a line can be part of a YAML
-// frontmatter block: blank, a comment, a list item, an indented continuation, or
-// a key/value line whose key has YAML key shape (letters, digits, `_`, `-`). A
-// prose line with a colon — "Note: something" or "see: below" — has a space in
-// its key and is body text, so after an unclosed fence the region stops there.
+// frontmatter block: blank, a comment, a list item, an indented continuation
+// (block scalar or wrapped scalar), or a key/value line whose key has YAML key
+// shape (letters, digits, `_`, `-`). A prose line whose key contains a space —
+// "This line: body" — is body text, so after an unclosed fence the region stops
+// there; a single-word key such as `Note:` is indistinguishable from YAML and
+// stays in the region.
 func archiveFrontmatterLine(line []byte) bool {
-	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r"))
+	raw := strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+	// Indentation is read before trimming: a block scalar's body or a wrapped
+	// scalar's continuation is indented and carries no key of its own.
+	if raw != "" && (raw[0] == ' ' || raw[0] == '\t') {
+		return true
+	}
+	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 		return true
 	}
 	if trimmed == "-" || strings.HasPrefix(trimmed, "- ") {
-		return true
-	}
-	if strings.HasPrefix(trimmed, " ") || strings.HasPrefix(trimmed, "\t") {
 		return true
 	}
 	colon := strings.IndexByte(trimmed, ':')
@@ -739,10 +747,12 @@ func (i *Index) ArchivedPage(ctx context.Context, entry ArchiveEntry) (*domain.P
 				ctx, err, "read archived page %s at %s", entry.Path, entry.SourceHead,
 			)
 		}
-		return i.archivePageFromContent(ctx, entry, []byte(content))
+		return i.archivePageFromContent(
+			ctx, entry, []byte(content), i.archiveGitModified(),
+		)
 	}
 	filePath := filepath.Join(i.cfg.VaultPath, filepath.FromSlash(entry.Path))
-	content, regular, err := readArchivePageFile(filePath)
+	content, modified, regular, err := readArchivePageFile(filePath)
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "read archived page %s", entry.Path)
 	}
@@ -751,24 +761,37 @@ func (i *Index) ArchivedPage(ctx context.Context, entry ArchiveEntry) (*domain.P
 			ctx, "archived page %s is not a regular file", entry.Path,
 		)
 	}
-	return i.archivePageFromContent(ctx, entry, content)
+	return i.archivePageFromContent(ctx, entry, content, modified)
 }
 
-// archivePageFromContent builds the page a git-exported archived entry is read
-// as. The modification time is the index's build time, the same shared stamp
-// the export build gives its live rows.
+// archiveGitModified is the stamp a git-exported archived page carries: the
+// build that published its rows, the same shared stamp the export build gives
+// its live rows. verifiedAt is not used because Verify advances it without a
+// page change, which would make updated_since match on every tick.
+func (i *Index) archiveGitModified() time.Time {
+	i.mu.RLock()
+	stamp := i.builtAt
+	verified := i.verifiedAt
+	i.mu.RUnlock()
+	if stamp.IsZero() {
+		return verified
+	}
+	return stamp
+}
+
+// archivePageFromContent builds the page an archived entry is read as.
+// modified is the working-tree file's mtime, or the build stamp for a
+// git-exported entry.
 func (i *Index) archivePageFromContent(
 	ctx context.Context,
 	entry ArchiveEntry,
 	content []byte,
+	modified time.Time,
 ) (*domain.Page, error) {
 	frontmatter, err := storage.ParseFrontmatterMap(ctx, content)
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "parse archived page %s", entry.Path)
 	}
-	i.mu.RLock()
-	modified := i.verifiedAt
-	i.mu.RUnlock()
 	return domain.NewPage(
 		frontmatter,
 		domain.FileMetadata{

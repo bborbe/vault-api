@@ -292,7 +292,7 @@ func applyOneEvent(
 			return true
 		}
 		if archive {
-			return applyArchiveOneEvent(ctx, index, store, dateDir, name)
+			return applyArchiveOneEvent(ctx, index, dateDir, name)
 		}
 	}
 	page, err := store.ReadPage(ctx, index.cfg.VaultPath, dir, ev.Name)
@@ -383,7 +383,6 @@ func (i *Index) taskEventPath(ev ops.WatchEvent) (
 func applyArchiveOneEvent(
 	ctx context.Context,
 	index *Index,
-	store storage.PageStorage,
 	dateDir, name string,
 ) bool {
 	path := filepath.Join(index.cfg.VaultPath, filepath.FromSlash(dateDir), name+".md")

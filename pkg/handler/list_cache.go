@@ -528,7 +528,15 @@ func writeCachedTaskList(
 			if ctx.Err() != nil {
 				return
 			}
-			items, _, queryAge := index.QueryTasks(buildCtx, filter)
+			items, _, queryAge, complete := index.QueryTasksChecked(buildCtx, filter)
+			if !complete {
+				// A list that omits archived rows it could not build is not an
+				// answer: fail closed instead of serving a partial row set.
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+					"error": "archive_index_unavailable",
+				})
+				return
+			}
 			writeTaskList(w, index, items, excluded, queryAge, fields)
 			return
 		}

@@ -485,6 +485,7 @@ func (i *Index) installSnapshot(snap *IndexSnapshot, build string) {
 	i.archiveState = body.ArchiveState
 	i.refreshSeen = seen
 	i.refreshStat = map[changedPage]PageFileState{}
+	i.builtAt = time.Now()
 	i.indexedHead = snap.Header.IndexedHead
 	i.head = snap.Header.IndexedHead
 	i.staleBuild = ""

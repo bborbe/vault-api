@@ -193,6 +193,7 @@ func (i *Index) adopt(replacement *Index, generation uint64) bool {
 	i.appliedFingerprintAt = time.Time{}
 	i.appliedFingerprintSet = false
 	i.verifiedAt = replacement.verifiedAt
+	i.builtAt = replacement.builtAt
 	i.head = replacement.head
 	i.indexedHead = replacement.indexedHead
 	i.setArchiveLocked(replacement.archiveByPath)

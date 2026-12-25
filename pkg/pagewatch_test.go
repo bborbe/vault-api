@@ -640,3 +640,116 @@ var _ = Describe("ScanPageStateAndFingerprint", func() {
 		Expect(fp.Count).To(Equal(1))
 	})
 })
+
+var _ = Describe("Attached archive page changes", func() {
+	var (
+		ctx   context.Context
+		root  string
+		cfg   vaultapi.Config
+		index *vaultapi.Index
+		store storage.PageStorage
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		root, err = os.MkdirTemp("", "vault-api-pagewatch-archive")
+		Expect(err).NotTo(HaveOccurred())
+		for _, dir := range []string{"tasks", "goals", "topics"} {
+			Expect(os.MkdirAll(filepath.Join(root, dir), 0o700)).To(Succeed())
+		}
+		cfg = vaultapi.Config{
+			VaultPath: root, VaultName: "attached",
+			TasksDir: "tasks", GoalsDir: "goals", TopicsDir: "topics",
+		}
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir, storageConfig.GoalsDir, storageConfig.TopicsDir = "tasks", "goals", "topics"
+		store = storage.NewPageStorage(storageConfig)
+		index = vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+	})
+
+	AfterEach(func() { _ = os.RemoveAll(root) })
+
+	applyChanges := func(state *vaultapi.PageState) int {
+		next, err := vaultapi.ScanPageState(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+		changes := vaultapi.DiffPageState(*state, next)
+		*state = next
+		for _, change := range changes {
+			Expect(vaultapi.ApplyPageChange(ctx, index, store, change)).To(BeTrue())
+		}
+		return len(changes)
+	}
+
+	It("moves a page into the archive and back out through ApplyPageChange", func() {
+		writeFile(filepath.Join(root, "tasks"), "Alpha", taskFrontmatter(
+			"task_identifier: task-alpha",
+			"status: completed",
+		))
+		Expect(index.Build(ctx, store)).To(Succeed())
+		state, err := vaultapi.ScanPageState(ctx, cfg)
+		Expect(err).NotTo(HaveOccurred())
+
+		archiveDir := filepath.Join(root, "tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		archiveFile := filepath.Join(archiveDir, "Alpha.md")
+		Expect(os.Rename(filepath.Join(root, "tasks", "Alpha.md"), archiveFile)).To(Succeed())
+		Expect(applyChanges(&state)).To(Equal(2))
+		Expect(index.ArchivedEntries()).To(HaveLen(1))
+		Expect(index.ArchivedEntries()[0].Path).To(Equal("tasks/archive/2026/12/01/Alpha.md"))
+		items, _, _ := index.QueryTasks(ctx, vaultapi.TaskFilter{})
+		Expect(items).To(BeEmpty())
+
+		Expect(os.Rename(archiveFile, filepath.Join(root, "tasks", "Alpha.md"))).To(Succeed())
+		Expect(applyChanges(&state)).To(Equal(2))
+		Expect(index.ArchivedEntries()).To(BeEmpty())
+		items, _, _ = index.QueryTasks(ctx, vaultapi.TaskFilter{})
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Title).To(Equal("Alpha"))
+	})
+
+	It("drops a held archive entry when the archive path becomes a symlink", func() {
+		archiveDir := filepath.Join(root, "tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		archiveFile := filepath.Join(archiveDir, "Beta.md")
+		Expect(os.WriteFile(
+			archiveFile,
+			[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.ArchivedEntries()).To(HaveLen(1))
+
+		target := filepath.Join(root, "target.md")
+		Expect(os.WriteFile(
+			target, []byte("---\nstatus: completed\n---\nBody\n"), 0o600,
+		)).To(Succeed())
+		Expect(os.Remove(archiveFile)).To(Succeed())
+		Expect(os.Symlink(target, archiveFile)).To(Succeed())
+
+		Expect(vaultapi.ApplyPageChange(ctx, index, store, vaultapi.PageChange{
+			Name: "Beta",
+			Path: "tasks/archive/2026/12/01/Beta.md",
+		})).To(BeTrue())
+		Expect(index.ArchivedEntries()).To(BeEmpty())
+	})
+
+	It("returns false when an archived page cannot be read", func() {
+		archiveDir := filepath.Join(root, "tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		archiveFile := filepath.Join(archiveDir, "Beta.md")
+		Expect(os.WriteFile(
+			archiveFile,
+			[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.Chmod(archiveFile, 0o000)).To(Succeed())
+		DeferCleanup(func() { _ = os.Chmod(archiveFile, 0o600) })
+
+		Expect(vaultapi.ApplyPageChange(ctx, index, store, vaultapi.PageChange{
+			Name: "Beta",
+			Path: "tasks/archive/2026/12/01/Beta.md",
+		})).To(BeFalse())
+	})
+})

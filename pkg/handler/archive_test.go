@@ -437,7 +437,7 @@ var _ = Describe("Archived task list caching and write guards", func() {
 		Expect(list.Body.String()).To(ContainSubstring("Delta"))
 	})
 
-	It("does not cache a list built with a failed archived row read", func() {
+	It("fails closed instead of caching a list built with a failed archived row read", func() {
 		ctx := context.Background()
 		metrics, vaultName := sharedArchiveMetrics()
 		fixture := newArchiveFixture(ctx, vaultName, metrics)
@@ -452,8 +452,8 @@ var _ = Describe("Archived task list caching and write guards", func() {
 		Expect(os.Remove(archivedPath)).To(Succeed())
 
 		first := fixture.call(http.MethodGet, "/api/v1/tasks", "")
-		Expect(first.Code).To(Equal(http.StatusOK))
-		Expect(first.Body.String()).NotTo(ContainSubstring("Delta"))
+		Expect(first.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(first)["error"]).To(Equal("archive_index_unavailable"))
 
 		Expect(os.WriteFile(archivedPath, []byte(content), 0o600)).To(Succeed())
 		second := fixture.call(http.MethodGet, "/api/v1/tasks", "")
@@ -831,5 +831,130 @@ var _ = Describe("Attached vault archive lookups", func() {
 		var body map[string]any
 		Expect(json.Unmarshal(missing.Body.Bytes(), &body)).To(Succeed())
 		Expect(body["error"]).To(Equal("archive_index_unavailable"))
+	})
+})
+
+var _ = Describe("Archived write refusals and incomplete list answers", func() {
+	It("refuses PATCH answers on an archived task with 409 and writes nothing", func() {
+		ctx := context.Background()
+		fixture := newArchiveFixture(ctx, "archive-answers-archived", fakeMetrics{})
+		defer fixture.cleanup()
+		fixture.writeArchived(
+			"2026/12/01",
+			"Delta",
+			"---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n\n"+
+				"## Open Questions\n\n- [ ] Which region?\n",
+		)
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPatch,
+			"/api/v1/tasks/task-delta/answers",
+			`{"answers":[{"index":1,"answer":"eu-west-1"}]}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(fixture.decode(recorder)["error"]).To(Equal("archive_task_read_only"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+	})
+
+	It("answers 503 before the archived title lookup while the archive is unavailable", func() {
+		ctx := context.Background()
+		fixture := newArchiveFixture(ctx, "archive-title-unavailable", fakeMetrics{})
+		defer fixture.cleanup()
+		Expect(os.WriteFile(
+			filepath.Join(fixture.tasksDir, "archive"), []byte("x"), 0o600,
+		)).To(Succeed())
+		fixture.build()
+		Expect(os.Remove(filepath.Join(fixture.tasksDir, "archive"))).To(Succeed())
+		fixture.writeArchived(
+			"2026/12/01",
+			"Beta",
+			"---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n",
+		)
+		// An incremental archive upsert populates the table while the failed scan
+		// keeps the archive unavailable.
+		Expect(vaultapi.ApplyPageChange(
+			ctx,
+			fixture.index,
+			newTestStore(),
+			vaultapi.PageChange{
+				Name: "Beta",
+				Path: "25 Tasks/archive/2026/12/01/Beta.md",
+			},
+		)).To(BeTrue())
+
+		recorder := fixture.call(
+			http.MethodPost,
+			"/api/v1/tasks",
+			`{"title":"Beta","frontmatter":{"status":"next"},"body":"Body\n"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(recorder)["error"]).To(Equal("archive_index_unavailable"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+	})
+
+	It("answers 503 on the list while the archive is unavailable", func() {
+		ctx := context.Background()
+		fixture := newArchiveFixture(ctx, "archive-list-unavailable", fakeMetrics{})
+		defer fixture.cleanup()
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n",
+		)
+		Expect(os.WriteFile(
+			filepath.Join(fixture.tasksDir, "archive"), []byte("x"), 0o600,
+		)).To(Succeed())
+		fixture.build()
+
+		recorder := fixture.call(http.MethodGet, "/api/v1/tasks", "")
+		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(recorder)["error"]).To(Equal("archive_index_unavailable"))
+	})
+
+	It("answers 503 instead of serving a list that omits an unreadable archived row", func() {
+		ctx := context.Background()
+		fixture := newArchiveFixture(ctx, "archive-list-incomplete", fakeMetrics{})
+		defer fixture.cleanup()
+		fixture.writeArchived(
+			"2026/12/01",
+			"Delta",
+			"---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n",
+		)
+		fixture.build()
+		Expect(os.Remove(
+			filepath.Join(fixture.tasksDir, "archive", "2026", "12", "01", "Delta.md"),
+		)).To(Succeed())
+
+		recorder := fixture.call(http.MethodGet, "/api/v1/tasks", "")
+		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(recorder)["error"]).To(Equal("archive_index_unavailable"))
+	})
+
+	It("answers 503 on a live-context fresh read whose attached archived row cannot be read", func() {
+		ctx := context.Background()
+		metrics, _ := sharedArchiveMetrics()
+		router, _, roots := newAttachedArchiveRouter(
+			ctx, metrics, func(attachedRoot string) {
+				dir := filepath.Join(attachedRoot, "25 Tasks", "archive", "2026", "12", "01")
+				Expect(os.MkdirAll(dir, 0o700)).To(Succeed())
+				Expect(os.WriteFile(
+					filepath.Join(dir, "Delta.md"),
+					[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
+					0o600,
+				)).To(Succeed())
+			},
+		)
+		DeferCleanup(func() {
+			for _, root := range roots {
+				_ = os.RemoveAll(root)
+			}
+		})
+		Expect(os.Remove(
+			filepath.Join(roots[1], "25 Tasks", "archive", "2026", "12", "01", "Delta.md"),
+		)).To(Succeed())
+
+		recorder := serveAttached(router, http.MethodGet, "/api/v1/tasks?fresh=1", "")
+		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(recorder.Body.String()).To(ContainSubstring("index_not_fresh"))
 	})
 })

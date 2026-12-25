@@ -797,6 +797,9 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 			answerOccupiedPath(ctx, w, deps, request, title, path)
 			return
 		}
+		if !archiveReadyForVault(w, deps, "") {
+			return
+		}
 		if entry, archived := deps.index.GetArchivedTaskByKey(title); archived {
 			writeTaskExists(w, entry.Path, archivedOccupant(entry), true)
 			return

@@ -53,6 +53,11 @@ type changedPage struct {
 // reports a rename as the old path (gone -> remove) plus the new one (exists ->
 // index), which is what the index needs. `ls-files --others` adds the files a
 // writer has not committed yet; ignored files stay out.
+//
+// tasksDir is the configured tasks directory, separate from dirs (the page
+// directories to scan): it names the `<tasksDir>/archive/YYYY/MM/DD/<name>.md`
+// layout an archive page path must match, so a vault whose tasks dir is empty
+// never treats another page directory as the archive root.
 func ChangedSet(
 	ctx context.Context,
 	vaultPath string,
@@ -92,7 +97,8 @@ func ChangedSet(
 // worktree diff and untracked scan ChangedSet runs, so a committed change is
 // visible on the next scan tick without paying a stat of the whole working
 // tree. It cannot see uncommitted or untracked files; the caller runs
-// ChangedSet on its own slower cadence for those.
+// ChangedSet on its own slower cadence for those. tasksDir has the same meaning
+// as in ChangedSet: the tasks directory whose archive layout is recognised.
 func ChangedSetBetween(
 	ctx context.Context,
 	vaultPath string,

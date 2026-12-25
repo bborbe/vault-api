@@ -8,6 +8,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/bborbe/vault-cli/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
@@ -543,5 +544,134 @@ var _ = Describe("Attached task lookup with archives", func() {
 		_, _, invalid, found = primary.GetAttachedTask(ctx, "task-free")
 		Expect(found).To(BeFalse())
 		Expect(invalid).To(BeEmpty())
+	})
+})
+
+var _ = Describe("Archive row updated_at", func() {
+	var (
+		ctx       context.Context
+		vaultPath string
+		tasksDir  string
+		cfg       vaultapi.Config
+		store     storage.PageStorage
+	)
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		var err error
+		vaultPath, err = os.MkdirTemp("", "vault-api-archive-updated")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		tasksDir = filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		store = storage.NewPageStorage(storageConfig)
+		cfg = vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}
+	})
+
+	writeDelta := func() string {
+		dir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(dir, 0o700)).To(Succeed())
+		file := filepath.Join(dir, "Delta.md")
+		Expect(os.WriteFile(
+			file,
+			[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
+			0o600,
+		)).To(Succeed())
+		return file
+	}
+
+	deltaUpdatedAt := func(index *vaultapi.Index) time.Time {
+		items, _, _ := index.QueryTasks(ctx, vaultapi.TaskFilter{})
+		for _, item := range items {
+			if item.Path == "25 Tasks/archive/2026/12/01/Delta.md" {
+				Expect(item.UpdatedAt).NotTo(BeNil())
+				return *item.UpdatedAt
+			}
+		}
+		Fail("archived row not found")
+		return time.Time{}
+	}
+
+	It("stamps a working-tree archived row with the file mtime, stable across Verify", func() {
+		file := writeDelta()
+		info, err := os.Stat(file)
+		Expect(err).NotTo(HaveOccurred())
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		first := deltaUpdatedAt(index)
+		Expect(first.Equal(info.ModTime())).To(BeTrue(), "got %s want %s", first, info.ModTime())
+		index.Verify()
+		Expect(deltaUpdatedAt(index).Equal(first)).To(BeTrue())
+	})
+
+	It("stamps a git-exported archived row with the build stamp, stable across Verify", func() {
+		writeDelta()
+		initGitRepo(vaultPath)
+		commitAll(vaultPath, "seed")
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+
+		first := deltaUpdatedAt(index)
+		index.Verify()
+		Expect(deltaUpdatedAt(index).Equal(first)).To(BeTrue())
+	})
+})
+
+var _ = Describe("Fresh read with a live context and an unreadable attached archived row", func() {
+	It("returns the archived-row error from RebuildFreshQuery", func() {
+		ctx := context.Background()
+		primaryRoot, err := os.MkdirTemp("", "vault-api-fresh-primary")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(primaryRoot) })
+		attachedRoot, err := os.MkdirTemp("", "vault-api-fresh-attached")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(attachedRoot) })
+		for _, root := range []string{primaryRoot, attachedRoot} {
+			Expect(os.MkdirAll(filepath.Join(root, "25 Tasks"), 0o700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
+		}
+		archiveDir := filepath.Join(attachedRoot, "25 Tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		archivedFile := filepath.Join(archiveDir, "Delta.md")
+		Expect(os.WriteFile(
+			archivedFile,
+			[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
+			0o600,
+		)).To(Succeed())
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		store := storage.NewPageStorage(storageConfig)
+
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: primaryRoot,
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(primary.Build(ctx, store)).To(Succeed())
+		attached := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: attachedRoot,
+			VaultName: "attached",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(attached.Build(ctx, store)).To(Succeed())
+		primary.Attach(attached)
+		Expect(os.Remove(archivedFile)).To(Succeed())
+
+		_, _, _, err = primary.RebuildFreshQuery(ctx, store, vaultapi.TaskFilter{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("archived non-terminal row"))
 	})
 })

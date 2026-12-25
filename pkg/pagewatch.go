@@ -509,7 +509,7 @@ func ApplyPageChange(
 			index.cfg.TasksDir,
 			filepath.ToSlash(change.Path),
 		); ok {
-			return applyArchivePageChange(ctx, index, store, dateDir, name, change.Deleted)
+			return applyArchivePageChange(ctx, index, dateDir, name, change.Deleted)
 		}
 	}
 	dir, kind, ok := index.pageDirKind(change.Path)
@@ -557,7 +557,6 @@ func ApplyPageChange(
 func applyArchivePageChange(
 	ctx context.Context,
 	index *Index,
-	store storage.PageStorage,
 	dateDir, name string,
 	deleted bool,
 ) bool {
