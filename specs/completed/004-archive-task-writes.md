@@ -1,9 +1,10 @@
 ---
-status: verifying
+status: completed
 approved: "2026-12-23T21:10:26Z"
 generating: "2026-12-25T07:56:40Z"
 prompted: "2026-12-25T08:27:17Z"
 verifying: "2026-12-25T08:46:29Z"
+completed: "2026-12-25T08:51:42Z"
 branch: dark-factory/archive-task-writes
 task: 0f442755-31cc-5a31-a46b-329a129c5272
 ---
