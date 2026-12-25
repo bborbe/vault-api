@@ -433,6 +433,7 @@ func (i *Index) refreshChanged(
 		return 0, 0, applyErr
 	}
 	i.markRefreshed(head)
+	i.retryArchiveScan(ctx)
 	if recordFingerprint {
 		i.RememberFingerprint(fingerprint)
 	}

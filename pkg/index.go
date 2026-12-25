@@ -164,6 +164,10 @@ type Index struct {
 	// snapshot restore, never advanced by Verify). Git-exported archived pages
 	// stamp updated_at from it so the value does not drift on every verify tick.
 	builtAt time.Time
+	// archiveScanAttempt is when an ordinary refresh last retried the archive
+	// scan while the archive was not ready, so a permanently broken archive does
+	// not cost a scan on every tick. Guarded by mu.
+	archiveScanAttempt time.Time
 	// built records whether the index is confirmed current: set by a successful
 	// Build or a changed-set refresh, cleared by a failed one. A failed rebuild
 	// leaves the previous data in place and clears this, so the read path keeps
@@ -2653,14 +2657,18 @@ func (i *Index) queryOwnTasksWithGeneration(
 	entries := i.nonTerminalArchiveEntriesLocked()
 	age := ageSeconds(i.verifiedAt)
 	gen := i.generation
+	archiveReady := i.archiveState == ArchiveReady
 	i.mu.RUnlock()
+	if !archiveReady {
+		return items, age, 0
+	}
 	if len(entries) > 0 {
-		archived, ok := i.archiveListItems(ctx, entries, filter)
-		if !ok {
+		archived, failed, complete := i.archiveListItems(ctx, entries, filter)
+		items = append(items, archived...)
+		if len(failed) > 0 || !complete {
 			// No generation is reported for a row set missing an archived row.
 			return items, age, 0
 		}
-		items = append(items, archived...)
 	}
 	return items, age, gen
 }
@@ -2730,15 +2738,15 @@ func (i *Index) TaskPartRows(
 	archiveReady := target.archiveState == ArchiveReady
 	target.mu.RUnlock()
 	if !archiveReady {
-		// A list part built while the archive is not ready would silently omit
-		// its non-terminal pages; report the part as incomplete.
+		// The archive gap is named by the uncached answer instead; the cached
+		// path must not keep a row set that may omit archived rows.
 		return nil, nil, 0, 0, false
 	}
 	if len(entries) == 0 {
 		return liveTasks, indexes, age, gen, true
 	}
-	archived, complete := target.archiveListItems(ctx, entries, filter)
-	if !complete {
+	archived, failed, complete := target.archiveListItems(ctx, entries, filter)
+	if len(failed) > 0 || !complete {
 		// A row set missing an archived row must not be cached or carry a
 		// generation: ok=false sends the caller to the uncached path.
 		return nil, nil, 0, 0, false
@@ -2878,22 +2886,113 @@ func (i *Index) queryOwnTasksChecked(
 	archiveReady := i.archiveState == ArchiveReady
 	i.mu.RUnlock()
 	if !archiveReady {
-		// An unscanned or failed archive can hold non-terminal pages this query
-		// cannot see; omitting them silently is not an answer.
+		// The archive gap is named by the list answer (excluded/warnings); the
+		// live rows stay served, because the list must never answer 503 because
+		// of the archive (spec 003 Desired Behavior 4).
 		return items, warnings, age, false
 	}
 	if len(entries) > 0 {
-		archived, ok := i.archiveListItems(ctx, entries, filter)
-		if !ok {
+		archived, failed, complete := i.archiveListItems(ctx, entries, filter)
+		items = append(items, archived...)
+		if len(failed) > 0 || !complete {
 			glog.Warningf(
-				"task list: reading archived non-terminal rows failed for vault %q",
+				"task list: %d archived non-terminal row(s) could not be read for vault %q",
+				len(failed),
 				i.cfg.VaultName,
 			)
-			return items, warnings, age, false
+			return items, warnings + len(failed), age, false
 		}
-		items = append(items, archived...)
 	}
 	return items, warnings, age, true
+}
+
+// archiveGaps names the archive gap a list answer carries: while the archive is
+// not ready the whole archive is unnamed, and each archived non-terminal page
+// that could not be read is named by its path. The list must never go to 503
+// because of the archive (spec 003 Desired Behavior 4 limits the closed answer
+// to an id that is not among the live rows and to create/reopen; the
+// constraints keep the live task path untouched), so a gap is reported in
+// warnings/excluded instead of being silent.
+func (i *Index) archiveGaps(ctx context.Context, filter TaskFilter) []ExcludedPage {
+	i.mu.RLock()
+	state := i.archiveState
+	entries := i.nonTerminalArchiveEntriesLocked()
+	vault := i.cfg.VaultName
+	tasksDir := i.cfg.TasksDir
+	i.mu.RUnlock()
+	if state != ArchiveReady {
+		reason := "archive index unavailable"
+		if state == ArchiveNotLoaded {
+			reason = "archive not scanned yet"
+		}
+		return []ExcludedPage{{
+			Vault:  vault,
+			Name:   filepath.ToSlash(filepath.Join(tasksDir, "archive")),
+			Reason: reason,
+		}}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	_, failed, _ := i.archiveListItems(ctx, entries, filter)
+	if len(failed) == 0 {
+		return nil
+	}
+	gaps := make([]ExcludedPage, 0, len(failed))
+	for _, entry := range failed {
+		gaps = append(gaps, ExcludedPage{
+			Vault:  vault,
+			Name:   entry.Path,
+			Reason: "archived page could not be read",
+		})
+	}
+	return gaps
+}
+
+// ListExcluded names every row a list answer leaves out: the index's excluded
+// pages plus the archive gaps (archive not ready, or an archived non-terminal
+// page that could not be read). A gap is visible in warnings/excluded instead
+// of failing the list or vanishing silently.
+func (i *Index) ListExcluded(
+	ctx context.Context,
+	filter TaskFilter,
+	vaults []string,
+) []ExcludedPage {
+	excluded := i.ExcludedTasks(vaults)
+	wanted := make(map[string]struct{}, len(vaults))
+	for _, vault := range vaults {
+		if vault != "" {
+			wanted[vault] = struct{}{}
+		}
+	}
+	for _, target := range i.allIndexes() {
+		if len(wanted) > 0 {
+			if _, ok := wanted[target.cfg.VaultName]; !ok {
+				continue
+			}
+		}
+		excluded = append(excluded, target.archiveGaps(ctx, filter)...)
+	}
+	return excluded
+}
+
+// QueryTasksForList answers the task list without failing on an archive gap:
+// live rows plus every readable archived non-terminal row, with the gap named in
+// the returned excluded rows. The task list must never answer 503 because of the
+// archive (spec 003 Desired Behavior 4 limits the closed answer to an id lookup
+// and a create/reopen, and the constraints keep the live task path untouched).
+func (i *Index) QueryTasksForList(
+	ctx context.Context,
+	filter TaskFilter,
+	vaults []string,
+) ([]TaskItem, []ExcludedPage, int64) {
+	items, _, age, _ := i.queryTasksChecked(ctx, filter)
+	return items, i.ListExcluded(ctx, filter, vaults), age
+}
+
+// allIndexes returns the primary index followed by every attached index.
+func (i *Index) allIndexes() []*Index {
+	return append([]*Index{i}, i.attachedIndexes()...)
 }
 
 // archiveExcludedPages turns one index's unreadable archived entries (the

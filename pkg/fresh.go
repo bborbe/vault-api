@@ -53,14 +53,12 @@ func (i *Index) RebuildFreshQuery(
 		return nil, 0, 0, err
 	}
 	items, warnings, age, ok := i.queryTasksChecked(ctx, filter)
-	if !ok {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, 0, 0, errors.Wrap(ctx, ctxErr, "fresh task read interrupted")
-		}
-		return nil, 0, 0, errors.Errorf(
-			ctx, "fresh task read: an archived non-terminal row could not be read",
-		)
+	if !ok && ctx.Err() != nil {
+		return nil, 0, 0, errors.Wrap(ctx, ctx.Err(), "fresh task read interrupted")
 	}
+	// An archive gap is named in the list answer's excluded rows; the live rows
+	// stay served and the list never answers 503 because of the archive (spec 003
+	// Desired Behavior 4). Only a real freshness failure returns an error here.
 	return items, warnings, age, nil
 }
 

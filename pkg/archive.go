@@ -779,6 +779,54 @@ func (i *Index) archiveGitModified() time.Time {
 	return stamp
 }
 
+// archiveRescanInterval bounds how often an ordinary refresh retries a failed or
+// not-yet-run archive scan, so an archive that becomes readable recovers without
+// a full build while a permanently broken archive does not cost a scan per tick.
+const archiveRescanInterval = time.Minute
+
+// retryArchiveScan re-runs the archive scan while the archive state is not ready,
+// at most once per archiveRescanInterval. The failure table says an unavailable
+// archive waits for the next successful scan; a refresh tick is that scan, so
+// the state does not stick until the next full build. On success the table is
+// replaced with the scan and the generation bumps so a cached list is rebuilt.
+func (i *Index) retryArchiveScan(ctx context.Context) {
+	i.mu.RLock()
+	state := i.archiveState
+	last := i.archiveScanAttempt
+	i.mu.RUnlock()
+	if state == ArchiveReady {
+		return
+	}
+	now := time.Now()
+	if !last.IsZero() && now.Sub(last) < archiveRescanInterval {
+		return
+	}
+	i.mu.Lock()
+	if i.archiveState == ArchiveReady ||
+		(!i.archiveScanAttempt.IsZero() && now.Sub(i.archiveScanAttempt) < archiveRescanInterval) {
+		i.mu.Unlock()
+		return
+	}
+	i.archiveScanAttempt = now
+	i.mu.Unlock()
+
+	entries, _, err := i.scanArchive(ctx, i.cfg.VaultPath, "")
+	if err != nil {
+		glog.Warningf("archive rescan for vault %q failed: %v", i.cfg.VaultName, err)
+		return
+	}
+	byPath := archiveByPathOf(entries)
+	i.mu.Lock()
+	i.generation++
+	i.setArchiveLocked(byPath)
+	i.archiveState = ArchiveReady
+	unreadable := i.archiveUnreadable
+	nonTerminal := i.archiveNonTerminal
+	i.mu.Unlock()
+	i.metrics.SetArchiveUnreadablePages(unreadable)
+	i.metrics.SetArchiveNonterminalPages(nonTerminal)
+}
+
 // archivePageFromContent builds the page an archived entry is read as.
 // modified is the working-tree file's mtime, or the build stamp for a
 // git-exported entry.
@@ -819,32 +867,37 @@ func ApplyArchiveEntryFields(item *TaskItem, entry ArchiveEntry) {
 }
 
 // archiveListItems builds the readable non-terminal archived rows matching
-// filter from the pages on disk, in entry order. ok is false when the context is
-// done or any archived page cannot be read, so the caller never caches or
-// reports a generation for a row set with a missing archived row.
+// filter from the pages on disk, in entry order. An archived page that cannot be
+// read is skipped and named in failed; complete is false when the context is
+// done or any entry failed, so a caller that caches rows or reports a generation
+// never treats a row set with a missing archived row as complete. The list
+// itself still answers with the readable rows: spec 003 Desired Behavior 4
+// limits the closed answer to an id lookup and a create/reopen, and the live
+// task path stays untouched.
 func (i *Index) archiveListItems(
 	ctx context.Context,
 	entries []ArchiveEntry,
 	filter TaskFilter,
-) ([]TaskItem, bool) {
+) (items []TaskItem, failed []ArchiveEntry, complete bool) {
 	if len(entries) == 0 {
-		return nil, true
+		return nil, nil, true
 	}
-	items := make([]TaskItem, 0, len(entries))
+	items = make([]TaskItem, 0, len(entries))
 	for _, entry := range entries {
 		if ctx.Err() != nil {
-			return nil, false
+			return items, failed, false
 		}
 		item, ok := i.archivedTaskItemFromEntry(ctx, entry)
 		if !ok {
-			return nil, false
+			failed = append(failed, entry)
+			continue
 		}
 		if !taskMatchesFilter(item, filter) {
 			continue
 		}
 		items = append(items, item)
 	}
-	return items, true
+	return items, failed, len(failed) == 0
 }
 
 // taskMatchesFilter applies the TaskFilter predicates to one task row, matching

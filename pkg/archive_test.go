@@ -640,6 +640,11 @@ var _ = Describe("Fresh read with a live context and an unreadable attached arch
 			Expect(os.MkdirAll(filepath.Join(root, "25 Tasks"), 0o700)).To(Succeed())
 			Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
 		}
+		Expect(os.WriteFile(
+			filepath.Join(primaryRoot, "25 Tasks", "Alpha.md"),
+			[]byte("---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n"),
+			0o600,
+		)).To(Succeed())
 		archiveDir := filepath.Join(attachedRoot, "25 Tasks", "archive", "2026", "12", "01")
 		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
 		archivedFile := filepath.Join(archiveDir, "Delta.md")
@@ -670,8 +675,17 @@ var _ = Describe("Fresh read with a live context and an unreadable attached arch
 		primary.Attach(attached)
 		Expect(os.Remove(archivedFile)).To(Succeed())
 
-		_, _, _, err = primary.RebuildFreshQuery(ctx, store, vaultapi.TaskFilter{})
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("archived non-terminal row"))
+		items, _, _, err := primary.RebuildFreshQuery(ctx, store, vaultapi.TaskFilter{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(items).To(HaveLen(1))
+		Expect(items[0].Title).To(Equal("Alpha"))
+
+		listItems, excluded, _ := primary.QueryTasksForList(ctx, vaultapi.TaskFilter{}, nil)
+		Expect(listItems).To(HaveLen(1))
+		Expect(excluded).To(ContainElement(vaultapi.ExcludedPage{
+			Vault:  "attached",
+			Name:   "25 Tasks/archive/2026/12/01/Delta.md",
+			Reason: "archived page could not be read",
+		}))
 	})
 })

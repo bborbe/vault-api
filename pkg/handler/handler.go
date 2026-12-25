@@ -332,7 +332,7 @@ func handleListTasks(
 				})
 				return
 			}
-			excluded := index.ExcludedTasks(vaultValues(query))
+			excluded := index.ListExcluded(r.Context(), filter, vaultValues(query))
 			writeTaskList(w, index, items, excluded, age, fields)
 			return
 		}

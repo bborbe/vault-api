@@ -758,3 +758,57 @@ var _ = Describe("Archive rebuild adopt", func() {
 		Expect(found).To(BeFalse())
 	})
 })
+
+var _ = Describe("Archive recovery on an ordinary refresh", func() {
+	It("rescans the archive on refresh after the read error is gone, without a full build", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-archive-recover")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		tasksDir := filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(tasksDir, "Alpha.md"),
+			[]byte("---\ntask_identifier: task-alpha\nstatus: completed\n---\n\nAlpha\n"),
+			0o600,
+		)).To(Succeed())
+		runGitTestCmd(ctx, vaultPath, "init")
+		runGitTestCmd(ctx, vaultPath, "config", "user.email", "test@example.invalid")
+		runGitTestCmd(ctx, vaultPath, "config", "user.name", "test")
+		runGitTestCmd(ctx, vaultPath, "add", ".")
+		runGitTestCmd(ctx, vaultPath, "commit", "-m", "seed")
+
+		index := NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
+		Expect(index.ArchiveState()).To(Equal(ArchiveReady))
+
+		// Model the archive scan having failed: unavailable with an empty table.
+		index.mu.Lock()
+		index.setArchiveLocked(map[string]ArchiveEntry{})
+		index.archiveState = ArchiveUnavailable
+		index.mu.Unlock()
+
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Beta.md"),
+			[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"),
+			0o600,
+		)).To(Succeed())
+		runGitTestCmd(ctx, vaultPath, "add", ".")
+		runGitTestCmd(ctx, vaultPath, "commit", "-m", "archive page")
+
+		_, _, err = index.RefreshChangedNoFingerprint(ctx, storageForArchiveTest())
+		Expect(err).To(BeNil())
+		Expect(index.ArchiveState()).To(Equal(ArchiveReady))
+		entry, found := index.GetArchivedTask("task-beta")
+		Expect(found).To(BeTrue())
+		Expect(entry.Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+	})
+})

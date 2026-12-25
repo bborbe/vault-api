@@ -528,16 +528,14 @@ func writeCachedTaskList(
 			if ctx.Err() != nil {
 				return
 			}
-			items, _, queryAge, complete := index.QueryTasksChecked(buildCtx, filter)
-			if !complete {
-				// A list that omits archived rows it could not build is not an
-				// answer: fail closed instead of serving a partial row set.
-				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
-					"error": "archive_index_unavailable",
-				})
-				return
-			}
-			writeTaskList(w, index, items, excluded, queryAge, fields)
+			// The task list never answers 503 because of the archive: spec 003
+			// Desired Behavior 4 limits the closed answer to an id lookup and a
+			// create/reopen, and the constraints keep the live task path untouched.
+			// An archive gap is named in excluded/warnings instead.
+			items, listExcluded, queryAge := index.QueryTasksForList(
+				buildCtx, filter, vaultValues(query),
+			)
+			writeTaskList(w, index, items, listExcluded, queryAge, fields)
 			return
 		}
 		age = max(age, partAge)

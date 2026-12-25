@@ -437,7 +437,7 @@ var _ = Describe("Archived task list caching and write guards", func() {
 		Expect(list.Body.String()).To(ContainSubstring("Delta"))
 	})
 
-	It("fails closed instead of caching a list built with a failed archived row read", func() {
+	It("answers 200 with the gap named instead of caching a list with a failed archived row read", func() {
 		ctx := context.Background()
 		metrics, vaultName := sharedArchiveMetrics()
 		fixture := newArchiveFixture(ctx, vaultName, metrics)
@@ -452,8 +452,8 @@ var _ = Describe("Archived task list caching and write guards", func() {
 		Expect(os.Remove(archivedPath)).To(Succeed())
 
 		first := fixture.call(http.MethodGet, "/api/v1/tasks", "")
-		Expect(first.Code).To(Equal(http.StatusServiceUnavailable))
-		Expect(fixture.decode(first)["error"]).To(Equal("archive_index_unavailable"))
+		Expect(first.Code).To(Equal(http.StatusOK))
+		Expect(first.Body.String()).To(ContainSubstring("archived page could not be read"))
 
 		Expect(os.WriteFile(archivedPath, []byte(content), 0o600)).To(Succeed())
 		second := fixture.call(http.MethodGet, "/api/v1/tasks", "")
@@ -893,7 +893,7 @@ var _ = Describe("Archived write refusals and incomplete list answers", func() {
 		Expect(fixture.writer.calls).To(BeEmpty())
 	})
 
-	It("answers 503 on the list while the archive is unavailable", func() {
+	It("answers 200 with live rows and the archive gap named while the archive is unavailable", func() {
 		ctx := context.Background()
 		fixture := newArchiveFixture(ctx, "archive-list-unavailable", fakeMetrics{})
 		defer fixture.cleanup()
@@ -907,14 +907,29 @@ var _ = Describe("Archived write refusals and incomplete list answers", func() {
 		fixture.build()
 
 		recorder := fixture.call(http.MethodGet, "/api/v1/tasks", "")
-		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
-		Expect(fixture.decode(recorder)["error"]).To(Equal("archive_index_unavailable"))
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(recorder.Body.String()).To(ContainSubstring("Alpha"))
+		Expect(recorder.Body.String()).To(ContainSubstring("archive index unavailable"))
+		body := fixture.decode(recorder)
+		Expect(body["warnings"]).To(BeNumerically(">=", 1))
+		excluded, ok := body["excluded"].([]any)
+		Expect(ok).To(BeTrue())
+		Expect(excluded).To(ContainElement(ContainElement("archive index unavailable")))
+
+		// An id that is not a live row still fails closed.
+		unknown := fixture.call(http.MethodGet, "/api/v1/tasks/unknown-id", "")
+		Expect(unknown.Code).To(Equal(http.StatusServiceUnavailable))
+		Expect(fixture.decode(unknown)["error"]).To(Equal("archive_index_unavailable"))
 	})
 
-	It("answers 503 instead of serving a list that omits an unreadable archived row", func() {
+	It("answers 200 with live rows and the gap named when an archived row cannot be read", func() {
 		ctx := context.Background()
 		fixture := newArchiveFixture(ctx, "archive-list-incomplete", fakeMetrics{})
 		defer fixture.cleanup()
+		fixture.writeLive(
+			"Alpha",
+			"---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n",
+		)
 		fixture.writeArchived(
 			"2026/12/01",
 			"Delta",
@@ -926,11 +941,59 @@ var _ = Describe("Archived write refusals and incomplete list answers", func() {
 		)).To(Succeed())
 
 		recorder := fixture.call(http.MethodGet, "/api/v1/tasks", "")
-		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
-		Expect(fixture.decode(recorder)["error"]).To(Equal("archive_index_unavailable"))
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(recorder.Body.String()).To(ContainSubstring("Alpha"))
+		Expect(recorder.Body.String()).To(ContainSubstring("Delta.md"))
+		Expect(recorder.Body.String()).To(ContainSubstring("archived page could not be read"))
+		body := fixture.decode(recorder)
+		Expect(body["warnings"]).To(BeNumerically(">=", 1))
 	})
 
-	It("answers 503 on a live-context fresh read whose attached archived row cannot be read", func() {
+	It("answers 200 with live rows and the gap named for an attached archive not scanned yet", func() {
+		ctx := context.Background()
+		primaryRoot, err := os.MkdirTemp("", "vault-api-list-notloaded-primary")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(primaryRoot) })
+		attachedRoot, err := os.MkdirTemp("", "vault-api-list-notloaded-attached")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(attachedRoot) })
+		for _, root := range []string{primaryRoot, attachedRoot} {
+			Expect(os.MkdirAll(filepath.Join(root, "25 Tasks"), 0o700)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(root, "24 Goals"), 0o700)).To(Succeed())
+		}
+		Expect(os.WriteFile(
+			filepath.Join(primaryRoot, "25 Tasks", "Alpha.md"),
+			[]byte("---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n"),
+			0o600,
+		)).To(Succeed())
+		primary := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: primaryRoot,
+			VaultName: "primary",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(primary.Build(ctx, newTestStore())).To(Succeed())
+		attached := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: attachedRoot,
+			VaultName: "attached",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		primary.Attach(attached)
+		clock := libtime.NewCurrentDateTime()
+		clock.SetNow(libtime.NewDateTime(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+		router := handler.NewHandler(
+			ctx, primary, newTestStore(), "test-secret", primaryRoot, "25 Tasks", "primary",
+			&fakeWriter{}, clock, &recordingPublisher{}, &fakeRefClient{}, nil,
+		)
+
+		recorder := serveAttached(router, http.MethodGet, "/api/v1/tasks", "")
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(recorder.Body.String()).To(ContainSubstring("Alpha"))
+		Expect(recorder.Body.String()).To(ContainSubstring("archive not scanned yet"))
+	})
+
+	It("answers 200 with the gap named on a live-context fresh read whose attached archived row cannot be read", func() {
 		ctx := context.Background()
 		metrics, _ := sharedArchiveMetrics()
 		router, _, roots := newAttachedArchiveRouter(
@@ -954,7 +1017,9 @@ var _ = Describe("Archived write refusals and incomplete list answers", func() {
 		)).To(Succeed())
 
 		recorder := serveAttached(router, http.MethodGet, "/api/v1/tasks?fresh=1", "")
-		Expect(recorder.Code).To(Equal(http.StatusServiceUnavailable))
-		Expect(recorder.Body.String()).To(ContainSubstring("index_not_fresh"))
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(recorder.Body.String()).To(ContainSubstring("Alpha"))
+		Expect(recorder.Body.String()).To(ContainSubstring("Delta.md"))
+		Expect(recorder.Body.String()).To(ContainSubstring("archived page could not be read"))
 	})
 })
