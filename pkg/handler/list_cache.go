@@ -63,12 +63,18 @@ const (
 	// part rebuilds, counting each row's key and header as well as its body. A
 	// vault generation bump rebuilds the part; rows whose content did not change
 	// reuse their encoded bytes, so only the changed rows are marshalled. 256 MiB
-	// holds the full-row and projected row sets of the current corpus (71,864
-	// rows across 10 vaults; full-row sets alone ≈ 79 MB) together, so a rebuild
-	// finds the rows its query needs instead of evicting the sets and
-	// re-encoding them; the operator raised the bound from 64 MiB on 2026-12-24
-	// (task card f83d6f47f849c353426e81f3c2a4b5c5).
-	listCacheMaxRowBytes = 256 << 20
+	// held the full-row and projected row sets of the current corpus (71,864
+	// rows across 10 vaults; full-row sets alone ≈ 79 MB) together; the operator
+	// raised the bound from 64 MiB on 2026-12-24 (task card
+	// f83d6f47f849c353426e81f3c2a4b5c5) and cut it to 128 MiB on 2026-12-25
+	// (card f22846e5f8196295ea6c5668cb905fbe) to restore GC headroom under the
+	// 1 GiB GOMEMLIMIT: with the row cache at 301 MB (214.71 MB bodies +
+	// 86.53 MB row-set maps, heap profile
+	// /Users/bborbe/Library/Application Support/vault-api-gc-evidence/va-20261225-1913-heap.pb.gz)
+	// the live heap sat at 871.82 MB and the GC ran 6.0 collections a second.
+	// 128 MiB still holds the full-row set (~79 MB bodies) and part of a
+	// projection; a set that no longer fits is re-encoded on its next rebuild.
+	listCacheMaxRowBytes = 128 << 20
 	// listCacheMaxRowSets bounds how many distinct row sets the cache keeps —
 	// one per (vault position, projection) — so a stream of tiny sets cannot
 	// grow the map without bound even when their bytes fit the budget.

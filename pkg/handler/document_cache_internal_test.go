@@ -211,13 +211,15 @@ var _ = Describe("documentCache", func() {
 		Expect(ok).To(BeTrue())
 	})
 
-	It("sizes its default budgets to the anchored-task working set", func() {
-		// attention-controller's task-index build reads GET /api/v1/tasks/{id}
-		// for every anchored task: 8,837 in private-personal on 2026-12-24, ~265
-		// MB rendered. A budget below that scan evicted what the previous scan
-		// cached, so every read re-read the page and re-parsed its frontmatter.
+	It("sizes its default budgets to the operator-approved 128 MiB document cache", func() {
+		// The 512 MiB budget that held the whole ~265 MB working set was cut to
+		// 128 MiB on 2026-12-25 (operator card f22846e5f8196295ea6c5668cb905fbe)
+		// to restore GC headroom under the 1 GiB GOMEMLIMIT: the live heap sat
+		// at 871.82 MB with the document cache the largest single retainer
+		// (242.14 MB). 16,384 entries still bound the cache, and 128 MiB holds
+		// the hot half of the 8,837-document working set.
 		Expect(documentCacheMaxEntries).To(BeNumerically(">=", 8837))
-		Expect(documentCacheMaxTotalBytes).To(BeNumerically(">=", 265<<20))
+		Expect(documentCacheMaxTotalBytes).To(Equal(128 << 20))
 	})
 
 	It("does not cache a body larger than the per-entry cap", func() {

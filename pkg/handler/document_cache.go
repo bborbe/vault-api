@@ -32,10 +32,19 @@ const (
 	documentCacheMaxEntryBytes = 8 << 20
 	// documentCacheMaxTotalBytes bounds the memory all cached documents together
 	// hold. The 8,837 anchored task documents in private-personal render to
-	// roughly 265 MB (mean ~30 KB each; their pages total 209 MB), so this
-	// budget holds the whole working set while an adversarial id set still
-	// cannot grow the cache without bound.
-	documentCacheMaxTotalBytes = 512 << 20
+	// roughly 265 MB (mean ~30 KB each; their pages total 209 MB). The 512 MiB
+	// budget that held the whole working set was cut to 128 MiB on 2026-12-25
+	// (operator card f22846e5f8196295ea6c5668cb905fbe, "Approve the next cut —
+	// lower the doc-cache and row-cache body budgets"): with the live heap at
+	// 871.82 MB against the 1 GiB GOMEMLIMIT the GC goal was pinned to the live
+	// heap (6.0 collections a second, gcBgMarkWorker 22.74 % of one core in the
+	// 180 s profile), and the document cache was the largest single retainer
+	// (242.14 MB, heap profile
+	// /Users/bborbe/Library/Application Support/vault-api-gc-evidence/va-20261225-1913-heap.pb.gz).
+	// 128 MiB keeps the hot half of the working set while restoring GC
+	// headroom; a scan that misses re-reads the page (3.52 % of one core at the
+	// pre-cache baseline).
+	documentCacheMaxTotalBytes = 128 << 20
 )
 
 // documentPageStat is the page's size and modification time, captured no later
