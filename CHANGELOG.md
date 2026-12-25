@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.97.1
 
 - fix: **a background index rebuild that another full build overtakes on its last swap attempt is logged as discarded, no longer as a failure.** The rows were already current; only the warning was wrong
 
