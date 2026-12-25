@@ -5,6 +5,8 @@
 package handler
 
 import (
+	"fmt"
+	"reflect"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -302,10 +304,11 @@ var _ = Describe("listCache row reuse", func() {
 		Expect(ok).To(BeTrue())
 		Expect(cache.rowMarshals.Load()).To(Equal(int64(3)))
 		Expect(cache.rowReuses.Load()).To(Equal(int64(1)))
-		Expect(cache.rowSets["0\x00*"].rows).To(HaveLen(3))
-		Expect(cache.rowSets["0\x00*"].rows).To(HaveKey("25 Tasks/A.md"))
-		Expect(cache.rowSets["0\x00*"].rows).To(HaveKey("25 Tasks/B.md"))
-		Expect(cache.rowSets["0\x00*"].rows).To(HaveKey("25 Tasks/C.md"))
+		set := cache.rowSets["0\x00*"]
+		Expect(set.len()).To(Equal(3))
+		Expect(set.has("25 Tasks/A.md")).To(BeTrue())
+		Expect(set.has("25 Tasks/B.md")).To(BeTrue())
+		Expect(set.has("25 Tasks/C.md")).To(BeTrue())
 
 		// The next unfiltered build reuses every row again.
 		second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
@@ -362,7 +365,7 @@ var _ = Describe("listCache row reuse", func() {
 		cold, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
 		Expect(ok).To(BeTrue())
 		fullPlan := newRowEncodePlan(nil)
-		fullCapacity := partBufferCapacity(tasks, indexes, cache.previousRows("0\x00*"), fullPlan)
+		fullCapacity := partBufferCapacity(tasks, indexes, cache.previousRowSet("0\x00*"), fullPlan)
 		Expect(fullCapacity).To(BeNumerically(">=", len(cold)))
 
 		fields := map[string]struct{}{"id": {}, "path": {}, "title": {}}
@@ -370,12 +373,91 @@ var _ = Describe("listCache row reuse", func() {
 		Expect(ok).To(BeTrue())
 		projectedPlan := newRowEncodePlan(fields)
 		projectedCapacity := partBufferCapacity(
-			tasks, indexes, cache.previousRows("0\x00id,path,title"), projectedPlan,
+			tasks, indexes, cache.previousRowSet("0\x00id,path,title"), projectedPlan,
 		)
 		Expect(projectedCapacity).To(BeNumerically(">=", len(projected)))
 		Expect(projectedCapacity).To(BeNumerically("<", fullCapacity))
 
-		oneCapacity := partBufferCapacity(tasks, []int{0}, cache.previousRows("0\x00*"), fullPlan)
+		oneCapacity := partBufferCapacity(tasks, []int{0}, cache.previousRowSet("0\x00*"), fullPlan)
 		Expect(oneCapacity).To(BeNumerically("<", fullCapacity))
 	})
+
+	It("stores nothing when every row matches its cached content", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		before := cache.rowSets["0\x00*"]
+		Expect(before.overlay).To(BeEmpty())
+		_, ok = cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowSets["0\x00*"]).To(BeIdenticalTo(before))
+	})
+
+	It("adds a changed row to the overlay without copying the row set", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		base := cache.rowSets["0\x00*"]
+		tasks[1].Title = "B changed"
+		_, ok = cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		set := cache.rowSets["0\x00*"]
+		Expect(mapPointer(set.base)).To(Equal(mapPointer(base.base)))
+		Expect(set.overlay).To(HaveLen(1))
+		Expect(set.len()).To(Equal(3))
+		Expect(cache.rowMarshals.Load()).To(Equal(int64(4)))
+		expected, ok := marshalTaskPartRows(tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		second, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(second).To(Equal(expected))
+	})
+
+	It("folds the overlay into a fresh base once it outgrows the set", func() {
+		base := make(map[string]cachedRow, 100)
+		for i := 0; i < 100; i++ {
+			base[fmt.Sprintf("row-%03d", i)] = cachedRow{hash: uint64(i), size: 10}
+		}
+		set := &rowSet{base: base, size: 1000}
+		first := set.withEncoded(map[string]cachedRow{
+			"row-001": {hash: 1001, size: 12},
+		})
+		Expect(mapPointer(first.base)).To(Equal(mapPointer(base)))
+		Expect(first.overlay).To(HaveLen(1))
+		Expect(first.size).To(Equal(1002))
+		row, ok := first.get("row-001")
+		Expect(ok).To(BeTrue())
+		Expect(row.hash).To(Equal(uint64(1001)))
+		row, ok = first.get("row-002")
+		Expect(ok).To(BeTrue())
+		Expect(row.hash).To(Equal(uint64(2)))
+
+		cur := first
+		for i := 0; i < 100; i++ {
+			cur = cur.withEncoded(map[string]cachedRow{
+				fmt.Sprintf("row-%03d", i): {hash: uint64(2000 + i), size: 12},
+			})
+		}
+		// The overlay folded into a fresh base once it passed its share, and the
+		// changes after the fold sit in a new overlay.
+		Expect(mapPointer(cur.base)).NotTo(Equal(mapPointer(base)))
+		Expect(cur.base).To(HaveLen(100))
+		Expect(len(cur.overlay)).To(BeNumerically("<=", 76))
+		row, ok = cur.get("row-000")
+		Expect(ok).To(BeTrue())
+		Expect(row.hash).To(Equal(uint64(2000)))
+		row, ok = cur.get("row-099")
+		Expect(ok).To(BeTrue())
+		Expect(row.hash).To(Equal(uint64(2099)))
+	})
 })
+
+// mapPointer returns the identity of a map so a test can assert that two row
+// sets share the same immutable base map.
+func mapPointer(m map[string]cachedRow) uintptr {
+	return reflect.ValueOf(m).Pointer()
+}

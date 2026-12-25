@@ -174,9 +174,86 @@ type cachedRow struct {
 // the row's path (or its id when the path is empty). It keeps the rows of
 // every query for that position and projection: a filtered build adds its
 // matching rows and leaves the others in place, so the next query reuses them.
+//
+// A set is an immutable base map plus an overlay of the rows encoded since the
+// base was built: a rebuild that re-encodes a few rows adds only those to the
+// overlay instead of copying the whole set into a fresh map, and a build whose
+// rows all match stores nothing at all. The overlay is folded into a fresh base
+// once it outgrows its share of the set, so the copy is amortized across many
+// changes. Both maps are immutable once stored: a reader never sees a write.
 type rowSet struct {
-	rows map[string]cachedRow
-	size int
+	base    map[string]cachedRow
+	overlay map[string]cachedRow
+	size    int
+}
+
+// get returns the cached row for rowKey, preferring the overlay: an encoded
+// row replaces its base entry.
+func (s *rowSet) get(rowKey string) (cachedRow, bool) {
+	if old, ok := s.overlay[rowKey]; ok {
+		return old, true
+	}
+	old, ok := s.base[rowKey]
+	return old, ok
+}
+
+// has reports whether the set holds a cached row for rowKey.
+func (s *rowSet) has(rowKey string) bool {
+	_, ok := s.get(rowKey)
+	return ok
+}
+
+// len returns how many rows the set holds.
+func (s *rowSet) len() int {
+	n := len(s.base)
+	for rowKey := range s.overlay {
+		if _, ok := s.base[rowKey]; !ok {
+			n++
+		}
+	}
+	return n
+}
+
+// overlayCompactionDivisor is the share of the base map's size the overlay may
+// reach before the next change folds it into a fresh base: a set of 40,000
+// rows copies itself once every ~5,000 changed rows instead of on every change.
+const overlayCompactionDivisor = 8
+
+// withEncoded returns the set that holds the encoded rows in addition to this
+// set's rows. The rows are added to an overlay copy (the base map is shared,
+// never mutated) and folded into a fresh base when the overlay has outgrown
+// its share of the set. A nil receiver starts from the encoded rows as its base.
+func (s *rowSet) withEncoded(encoded map[string]cachedRow) *rowSet {
+	if s == nil {
+		size := 0
+		for _, cached := range encoded {
+			size += cached.size
+		}
+		return &rowSet{base: encoded, size: size}
+	}
+	overlay := make(map[string]cachedRow, len(s.overlay)+len(encoded))
+	for rowKey, old := range s.overlay {
+		overlay[rowKey] = old
+	}
+	size := s.size
+	for rowKey, cached := range encoded {
+		if old, ok := s.get(rowKey); ok {
+			size -= old.size
+		}
+		overlay[rowKey] = cached
+		size += cached.size
+	}
+	if len(overlay) > len(s.base)/overlayCompactionDivisor+64 {
+		merged := make(map[string]cachedRow, len(s.base)+len(overlay))
+		for rowKey, old := range s.base {
+			merged[rowKey] = old
+		}
+		for rowKey, old := range overlay {
+			merged[rowKey] = old
+		}
+		return &rowSet{base: merged, size: size}
+	}
+	return &rowSet{base: s.base, overlay: overlay, size: size}
 }
 
 func newListCache() *listCache {
@@ -610,15 +687,15 @@ func taskRowCacheKey(pos int, fields map[string]struct{}) string {
 func partBufferCapacity(
 	tasks []vaultapi.TaskItem,
 	indexes []int,
-	previous map[string]cachedRow,
+	previous *rowSet,
 	plan rowEncodePlan,
 ) int {
 	capacity := len(indexes)*16 + 2
 	missing := 0
 	for _, idx := range indexes {
 		rowKey := rowCacheKey(&tasks[idx])
-		if rowKey != "" {
-			if old, ok := previous[rowKey]; ok {
+		if rowKey != "" && previous != nil {
+			if old, ok := previous.get(rowKey); ok {
 				capacity += len(old.body) + 1
 				continue
 			}
@@ -656,43 +733,49 @@ func (c *listCache) marshalTaskPartRows(
 		return []byte("[]"), true
 	}
 	rowPlan := newRowEncodePlan(fields)
-	previous := c.previousRows(key)
-	rows := make(map[string]cachedRow, len(indexes)+len(previous))
-	size := 0
+	previous := c.previousRowSet(key)
 	values := reflect.ValueOf(tasks)
 	hasher := c.newRowHasher()
 	buf := make([]byte, 0, partBufferCapacity(tasks, indexes, previous, rowPlan))
 	buf = append(buf, '[')
+	var encoded map[string]cachedRow
 	for n, idx := range indexes {
 		if n > 0 {
 			buf = append(buf, ',')
 		}
-		var rowKey string
-		var cached *cachedRow
+		var result rowAppend
 		var ok bool
-		buf, rowKey, cached, ok = c.appendRow(
+		buf, result, ok = c.appendRow(
 			buf, rowPlan, previous, &hasher, values.Index(idx), &tasks[idx],
 		)
 		if !ok {
 			return nil, false
 		}
-		if cached != nil {
-			rows[rowKey] = *cached
-			size += cached.size
+		if result.encoded {
+			if encoded == nil {
+				encoded = make(map[string]cachedRow)
+			}
+			encoded[result.rowKey] = result.cached
 		}
 	}
 	buf = append(buf, ']')
-	for rowKey, old := range previous {
-		if _, ok := rows[rowKey]; ok {
-			continue
-		}
-		rows[rowKey] = old
-		size += old.size
+	if encoded == nil {
+		// Every row matched its cached content: the stored set already holds
+		// exactly these rows, so the rebuild stores nothing and allocates no
+		// map.
+		return buf, true
 	}
-	if len(rows) > 0 {
-		c.storeRowSet(key, &rowSet{rows: rows, size: size})
-	}
+	c.storeRowSet(key, previous.withEncoded(encoded))
 	return buf, true
+}
+
+// rowAppend is one appendRow result: the row's cache key, the entry the row
+// was encoded into (when encoded is true) and whether the row was encoded
+// again rather than reused.
+type rowAppend struct {
+	rowKey  string
+	cached  cachedRow
+	encoded bool
 }
 
 // rowEncodePlan is the resolved projection one row build uses: the fields to
@@ -725,22 +808,22 @@ func newRowEncodePlan(fields map[string]struct{}) rowEncodePlan {
 
 // appendRow appends one row's JSON bytes to buf, reusing the cached bytes when
 // the row's content hash matches the previous build. It returns the row's cache
-// key and the cache entry to store for it (nil for a row without a path or id).
+// key and, when the row was encoded again, the entry to store for it.
 func (c *listCache) appendRow(
 	buf []byte,
 	plan rowEncodePlan,
-	previous map[string]cachedRow,
+	previous *rowSet,
 	hasher *maphash.Hash,
 	value reflect.Value,
 	item *vaultapi.TaskItem,
-) ([]byte, string, *cachedRow, bool) {
+) ([]byte, rowAppend, bool) {
 	rowKey := rowCacheKey(item)
 	hash := rowContentHash(hasher, value, plan.hashFields)
-	if rowKey != "" {
-		if old, ok := previous[rowKey]; ok && old.hash == hash {
+	if rowKey != "" && previous != nil {
+		if old, ok := previous.get(rowKey); ok && old.hash == hash {
 			if reused, ok := appendReusedRow(buf, old, item, plan.projectionHasUpdatedAt); ok {
 				c.rowReuses.Add(1)
-				return reused, rowKey, &old, true
+				return reused, rowAppend{rowKey: rowKey}, true
 			}
 		}
 	}
@@ -757,15 +840,18 @@ func (c *listCache) appendRow(
 	}
 	if !ok {
 		glog.Warningf("task list cache encode failed for row %q", rowKey)
-		return buf, rowKey, nil, false
+		return buf, rowAppend{rowKey: rowKey}, false
 	}
 	c.rowMarshals.Add(1)
 	buf = append(buf, body...)
 	if rowKey == "" {
-		return buf, rowKey, nil, true
+		return buf, rowAppend{rowKey: rowKey}, true
 	}
-	cached := newCachedRow(hash, rowKey, body)
-	return buf, rowKey, &cached, true
+	return buf, rowAppend{
+		rowKey:  rowKey,
+		cached:  newCachedRow(hash, rowKey, body),
+		encoded: true,
+	}, true
 }
 
 // rowCacheKey is the row's identity inside its row set: the page path, or the
@@ -845,15 +931,12 @@ func hasProjectedField(fields map[string]struct{}, name string) bool {
 	return ok
 }
 
-// previousRows returns the cached row set for key, or nil when there is none.
-// The returned map is immutable: a rebuild always stores a new map.
-func (c *listCache) previousRows(key string) map[string]cachedRow {
+// previousRowSet returns the cached row set for key, or nil when there is none.
+// The returned set is immutable: a rebuild always stores a new set.
+func (c *listCache) previousRowSet(key string) *rowSet {
 	c.rowsMu.Lock()
 	defer c.rowsMu.Unlock()
-	if set, ok := c.rowSets[key]; ok {
-		return set.rows
-	}
-	return nil
+	return c.rowSets[key]
 }
 
 // newRowHasher returns a seeded hash reused across the rows of one build.
