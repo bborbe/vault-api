@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- fix: **a background index rebuild that another full build overtakes on its last swap attempt is logged as discarded, no longer as a failure.** The rows were already current; only the warning was wrong
+
 ## v0.97.0
 
 - feat: **an upgrade serves the saved index at once and rebuilds it in the background, instead of leaving every vault unserved until its full build finishes.** A snapshot another build wrote is loaded and caught up from git like the build's own; `RebuildStale` then builds a separate index and swaps it in, so refreshes and `?fresh` reads do not wait behind the rebuild and a write during it is not lost. Rows from an older build are never saved under the new build's stamp
