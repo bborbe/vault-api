@@ -32,18 +32,17 @@ const (
 	documentCacheMaxEntryBytes = 8 << 20
 	// documentCacheMaxTotalBytes bounds the memory all cached documents together
 	// hold. The 8,837 anchored task documents in private-personal render to
-	// roughly 265 MB (mean ~30 KB each; their pages total 209 MB). The 512 MiB
-	// budget that held the whole working set was cut to 128 MiB on 2026-12-25
-	// (operator card f22846e5f8196295ea6c5668cb905fbe, "Approve the next cut —
-	// lower the doc-cache and row-cache body budgets"): with the live heap at
-	// 871.82 MB against the 1 GiB GOMEMLIMIT the GC goal was pinned to the live
-	// heap (6.0 collections a second, gcBgMarkWorker 22.74 % of one core in the
-	// 180 s profile), and the document cache was the largest single retainer
-	// (242.14 MB, heap profile
-	// /Users/bborbe/Library/Application Support/vault-api-gc-evidence/va-20261225-1913-heap.pb.gz).
-	// 128 MiB keeps the hot half of the working set while restoring GC
-	// headroom; a scan that misses re-reads the page (3.52 % of one core at the
-	// pre-cache baseline).
+	// roughly 265 MB (mean ~30 KB each; their pages total 209 MB). The budget
+	// was 512 MiB until 2026-12-25, when the operator cut it to 128 MiB (card
+	// f22846e5f8196295ea6c5668cb905fbe, "Approve the next cut — lower the
+	// doc-cache and row-cache body budgets"): with the live heap at 871.82 MB
+	// against the 1 GiB GOMEMLIMIT the GC goal was pinned to the live heap
+	// (6.0 collections a second, gcBgMarkWorker 22.74 % of one core in a 180 s
+	// profile) and the document cache was the largest single retainer
+	// (242.14 MB). 128 MiB restores GC headroom at the cost of re-reading the
+	// documents a scan evicts — eviction is FIFO, so a full sequential scan
+	// larger than the budget misses rather than keeping a hot subset (3.52 %
+	// of one core at the pre-cache baseline).
 	documentCacheMaxTotalBytes = 128 << 20
 )
 
