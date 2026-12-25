@@ -3842,13 +3842,13 @@ func attachedArchivedTask(
 ) (TaskItem, Config, string, bool) {
 	miss := ""
 	for _, extra := range extras {
-		if extra.ArchiveState() != ArchiveReady {
+		entry, state, found := extra.LookupArchivedTask(id)
+		if state != ArchiveReady {
 			if miss == "" {
 				miss = "archive_index_unavailable"
 			}
 			continue
 		}
-		entry, found := extra.GetArchivedTask(id)
 		if !found {
 			continue
 		}
@@ -3899,10 +3899,11 @@ func (i *Index) GetAttachedTaskInVault(ctx context.Context, vault, id string) (
 		} else if invalidFrontmatter != "" {
 			return TaskItem{}, Config{}, invalidFrontmatter, false
 		}
-		if extra.ArchiveState() != ArchiveReady {
+		entry, state, archived := extra.LookupArchivedTask(id)
+		if state != ArchiveReady {
 			return TaskItem{}, extra.cfg, "archive_index_unavailable", false
 		}
-		if entry, archived := extra.GetArchivedTask(id); archived {
+		if archived {
 			if entry.Unreadable {
 				return TaskItem{}, extra.cfg, "unreadable frontmatter", false
 			}

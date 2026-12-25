@@ -142,3 +142,76 @@ var _ = Describe("Archive Snapshot warm start", func() {
 		}
 	})
 })
+
+var _ = Describe("Archive snapshot empty-body guard", func() {
+	const build = "v1.2.3+archive-guard"
+
+	newVault := func(live bool) (string, vaultapi.Config, storage.PageStorage) {
+		vaultPath, err := os.MkdirTemp("", "vault-api-archive-guard")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		tasksDir := filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Beta.md"),
+			[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"),
+			0o600,
+		)).To(Succeed())
+		if live {
+			Expect(os.WriteFile(
+				filepath.Join(tasksDir, "Alpha.md"),
+				[]byte("---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n"),
+				0o600,
+			)).To(Succeed())
+		}
+		initGitRepo(vaultPath)
+		commitAll(vaultPath, "seed")
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		cfg := vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}
+		return vaultPath, cfg, storage.NewPageStorage(storageConfig)
+	}
+
+	It("rejects an archive-only snapshot for a vault that has live pages", func() {
+		_, cfg, store := newVault(true)
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(context.Background(), store)).To(Succeed())
+		snap, _, ok := index.ExportSnapshot(build, time.Now())
+		Expect(ok).To(BeTrue())
+		Expect(snap.Body.Archive).NotTo(BeEmpty())
+		snap.Body.Tasks = nil
+		snap.Body.Goals = nil
+		snap.Body.Topics = nil
+
+		warm := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		_, err := warm.WarmStart(context.Background(), store, snap, build)
+		Expect(err).To(HaveOccurred())
+		Expect(vaultapi.IsSnapshotRejected(err)).To(BeTrue())
+	})
+
+	It("accepts an archive-only snapshot for an all-archived vault", func() {
+		_, cfg, store := newVault(false)
+		index := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		Expect(index.Build(context.Background(), store)).To(Succeed())
+		snap, _, ok := index.ExportSnapshot(build, time.Now())
+		Expect(ok).To(BeTrue())
+		Expect(snap.Body.Tasks).To(BeEmpty())
+		Expect(snap.Body.Archive).NotTo(BeEmpty())
+
+		warm := vaultapi.NewIndex(cfg, vaultapi.NewNoopMetrics())
+		_, err := warm.WarmStart(context.Background(), store, snap, build)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(warm.ArchiveState()).To(Equal(vaultapi.ArchiveReady))
+		_, found := warm.GetArchivedTask("task-beta")
+		Expect(found).To(BeTrue())
+	})
+})

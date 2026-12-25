@@ -271,7 +271,7 @@ var _ = Describe("Archive index state", func() {
 		Expect(items[0].Assignee).To(Equal("head-assignee"))
 	})
 
-	It("serves live rows with the gap named and reports no generation when an archived row cannot be read", func() {
+	It("serves readable rows with the gap named and keeps the real generation when an archived row cannot be read", func() {
 		writeArchived(
 			"2026/12/01",
 			"Delta",

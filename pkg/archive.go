@@ -519,6 +519,28 @@ func (i *Index) GetArchivedTaskByKey(id string) (ArchiveEntry, bool) {
 	return i.archivedEntryByKeyLocked(id)
 }
 
+// LookupArchivedTask resolves id and reports the archive state under ONE read
+// lock, so a build that publishes an unavailable or empty archive between a
+// separate state read and entry lookup can never turn into a silent miss (or a
+// write taking an archived identifier as free). Every fail-closed caller uses
+// this pair instead of ArchiveState() + GetArchivedTask().
+func (i *Index) LookupArchivedTask(id string) (ArchiveEntry, ArchiveState, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if entry, ok := i.archivedEntryByKeyLocked(id); ok {
+		return entry, i.archiveState, true
+	}
+	if id == "" || i.archiveUnreadable == 0 {
+		return ArchiveEntry{}, i.archiveState, false
+	}
+	for _, entry := range i.archiveUnreadableList {
+		if archiveFrontmatterHasIdentifier(entry.Raw, id) {
+			return entry, i.archiveState, true
+		}
+	}
+	return ArchiveEntry{}, i.archiveState, false
+}
+
 // archivedEntryByKeyLocked resolves one key against the derived key map, which
 // stores a position into the immutable sorted entries slice rather than copying
 // the entry for every key (four keys per archived page). The caller holds mu.
@@ -537,20 +559,8 @@ func (i *Index) archivedEntryByKeyLocked(id string) (ArchiveEntry, bool) {
 // resolves deterministically. The fallback runs only when an unreadable entry
 // exists and costs O(unreadable), not a rebuild of the table.
 func (i *Index) GetArchivedTask(id string) (ArchiveEntry, bool) {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	if entry, ok := i.archivedEntryByKeyLocked(id); ok {
-		return entry, true
-	}
-	if id == "" || i.archiveUnreadable == 0 {
-		return ArchiveEntry{}, false
-	}
-	for _, entry := range i.archiveUnreadableList {
-		if archiveFrontmatterHasIdentifier(entry.Raw, id) {
-			return entry, true
-		}
-	}
-	return ArchiveEntry{}, false
+	entry, _, ok := i.LookupArchivedTask(id)
+	return entry, ok
 }
 
 // archiveFrontmatterHasIdentifier reports whether the frontmatter region carries

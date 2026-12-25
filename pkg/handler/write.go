@@ -519,9 +519,9 @@ func loadAttachedWriteDocument(
 		})
 		return document{}, false
 	}
-	entry, archived := target.GetArchivedTask(id)
-	if !archived {
-		writeArchiveMiss(w, target.ArchiveState())
+	entry, state, archived := target.LookupArchivedTask(id)
+	if !archived || state != vaultapi.ArchiveReady {
+		writeArchiveMiss(w, state)
 		return document{}, false
 	}
 	if entry.Unreadable {
@@ -613,24 +613,15 @@ func loadAttachedDocument(
 	// Same precedence as attachedLiveTask/attachedArchivedTask: a found row in
 	// any attached vault wins over another vault's invalid or unreadable verdict,
 	// so one broken copy never hides a valid task that shares its identifier.
-	liveInvalid := ""
-	for _, extra := range extras {
-		cfg := extra.Config()
-		item, found, invalid := extra.GetTask(id)
-		if found {
-			doc, ok = readDocument(
-				ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, nil, item,
-			)
-			return doc, true, ok
-		}
-		if invalid != "" && liveInvalid == "" {
-			liveInvalid = invalid
-		}
-	}
-	if liveInvalid != "" {
+	if item, cfg, invalid, found := findAttachedLive(extras, id); found {
+		doc, ok = readDocument(
+			ctx, w, deps.store, cfg.VaultPath, cfg.TasksDir, cfg.VaultName, nil, item,
+		)
+		return doc, true, ok
+	} else if invalid != "" {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
 			"error":  "invalid_frontmatter",
-			"reason": liveInvalid,
+			"reason": invalid,
 			"path":   id,
 		})
 		return document{}, true, false
@@ -639,32 +630,19 @@ func loadAttachedDocument(
 		// The primary vault's archive holds the id; let loadDocument serve it.
 		return document{}, false, false
 	}
-	archiveUnreadable := false
-	notReady := false
-	for _, extra := range extras {
-		if extra.ArchiveState() != vaultapi.ArchiveReady {
-			notReady = true
-			continue
-		}
-		entry, found := extra.GetArchivedTask(id)
-		if !found {
-			continue
-		}
-		if entry.Unreadable {
-			archiveUnreadable = true
-			continue
-		}
-		cfg := extra.Config()
+	hit, unreadablePath, notReady, found := findAttachedArchived(extras, id)
+	if found {
+		cfg := hit.index.Config()
 		doc, ok = loadArchivedDocument(
-			ctx, w, extra, entry, cfg.VaultPath, cfg.VaultName, nil,
+			ctx, w, hit.index, hit.entry, cfg.VaultPath, cfg.VaultName, nil,
 		)
 		return doc, true, ok
 	}
-	if archiveUnreadable {
+	if unreadablePath != "" {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
 			"error":  "invalid_frontmatter",
 			"reason": "unreadable frontmatter",
-			"path":   id,
+			"path":   unreadablePath,
 		})
 		return document{}, true, false
 	}
@@ -675,6 +653,59 @@ func loadAttachedDocument(
 		return document{}, true, false
 	}
 	return document{}, false, false
+}
+
+// findAttachedLive resolves id against the attached vaults' live rows, keeping
+// the first invalid verdict so a caller sees it only when no vault holds a row.
+func findAttachedLive(
+	extras []*vaultapi.Index,
+	id string,
+) (vaultapi.TaskItem, vaultapi.Config, string, bool) {
+	invalid := ""
+	for _, extra := range extras {
+		item, found, verdict := extra.GetTask(id)
+		if found {
+			return item, extra.Config(), "", true
+		}
+		if verdict != "" && invalid == "" {
+			invalid = verdict
+		}
+	}
+	return vaultapi.TaskItem{}, vaultapi.Config{}, invalid, false
+}
+
+// attachedArchiveHit is a readable archived entry in one attached vault.
+type attachedArchiveHit struct {
+	index *vaultapi.Index
+	entry vaultapi.ArchiveEntry
+}
+
+// findAttachedArchived resolves id against the attached vaults' archive tables
+// with the same precedence as findAttachedLive: a readable entry in any vault
+// wins, while an unreadable entry's path and an unready archive are reported
+// only when no readable entry was found.
+func findAttachedArchived(
+	extras []*vaultapi.Index,
+	id string,
+) (hit attachedArchiveHit, unreadablePath string, notReady bool, found bool) {
+	for _, extra := range extras {
+		entry, state, entryFound := extra.LookupArchivedTask(id)
+		if state != vaultapi.ArchiveReady {
+			notReady = true
+			continue
+		}
+		if !entryFound {
+			continue
+		}
+		if entry.Unreadable {
+			if unreadablePath == "" {
+				unreadablePath = entry.Path
+			}
+			continue
+		}
+		return attachedArchiveHit{index: extra, entry: entry}, "", false, true
+	}
+	return attachedArchiveHit{}, unreadablePath, notReady, false
 }
 
 // archivedDocument resolves id against one index's archive table after the live
@@ -689,9 +720,9 @@ func archivedDocument(
 	vault string,
 	writer gitrest.Client,
 ) (document, bool) {
-	entry, found := target.GetArchivedTask(id)
-	if !found {
-		writeArchiveMiss(w, target.ArchiveState())
+	entry, state, found := target.LookupArchivedTask(id)
+	if !found || state != vaultapi.ArchiveReady {
+		writeArchiveMiss(w, state)
 		return document{}, false
 	}
 	return loadArchivedDocument(ctx, w, target, entry, vaultPath, vault, writer)

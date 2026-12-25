@@ -371,8 +371,8 @@ func (i *Index) WarmStart(
 	if err != nil {
 		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "change set since %s: %v", base, err)
 	}
-	total := len(snap.Body.Tasks) + len(snap.Body.Goals) + len(snap.Body.Topics) +
-		len(snap.Body.Archive)
+	liveTotal := len(snap.Body.Tasks) + len(snap.Body.Goals) + len(snap.Body.Topics)
+	total := liveTotal + len(snap.Body.Archive)
 	// An empty vault's snapshot has total 0; with no changed pages it is valid
 	// and must not be discarded (0 > 0 is false). Any changed page on an empty
 	// snapshot exceeds the cap and falls back to a full build, as before.
@@ -384,10 +384,12 @@ func (i *Index) WarmStart(
 			len(changed), base, MaxCatchUpRatio*100, total,
 		)
 	}
-	// A snapshot with no rows is only valid when the vault really has no pages
-	// at that commit; an empty body against a vault whose pages exist is a
-	// corrupt snapshot and must full-build rather than serve an empty index.
-	if total == 0 {
+	// A snapshot with no live rows is only valid when the vault really has no
+	// live pages at that commit; an empty live body against a vault whose live
+	// pages exist is a corrupt snapshot and must full-build rather than serve an
+	// empty index. Archive entries do not count as live rows, so a snapshot
+	// carrying archive rows but no live rows cannot skip this guard.
+	if liveTotal == 0 {
 		if err := i.validateEmptySnapshot(ctx, base); err != nil {
 			return 0, err
 		}
@@ -423,6 +425,11 @@ func (i *Index) validateEmptySnapshot(ctx context.Context, base string) error {
 		return errors.Wrapf(ctx, ErrSnapshotRejected, "empty snapshot page check: %v", err)
 	}
 	for _, path := range strings.Split(output, "\x00") {
+		if _, _, archivePage := parseArchivePath(i.cfg.TasksDir, path); archivePage {
+			// An archived page is not a live row; an all-archived vault has no
+			// live pages to reject an empty live snapshot for.
+			continue
+		}
 		if strings.HasSuffix(path, ".md") {
 			return errors.Wrapf(
 				ctx,

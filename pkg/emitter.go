@@ -73,9 +73,14 @@ func (e *emitter) Emit(ctx context.Context, oldHead string, newHead string) erro
 	// skipped as a non-task path. Only that small record is kept — a bulk move
 	// adds tens of thousands of pages and their bodies must not stay in memory.
 	archivedAdded := map[lib.TaskIdentifier]archivedAdd{}
+	oldDeleted := map[string]lib.Task{}
 	if e.hasDeletedLiveTask(changes) {
 		var err error
 		archivedAdded, err = e.archivedAddedTasks(ctx, changes, newHead)
+		if err != nil {
+			return err
+		}
+		oldDeleted, err = e.preloadDeletedLiveTasks(ctx, changes, oldHead)
 		if err != nil {
 			return err
 		}
@@ -90,7 +95,7 @@ func (e *emitter) Emit(ctx context.Context, oldHead string, newHead string) erro
 		if err := e.taskStep(ctx, change, oldHead, newHead, func(
 			ctx context.Context, change Change, oldHead, newHead string,
 		) error {
-			return e.emitTombstone(ctx, change, oldHead, newHead, archivedAdded)
+			return e.emitTombstone(ctx, change, oldHead, newHead, archivedAdded, oldDeleted)
 		}); err != nil {
 			return err
 		}
@@ -153,26 +158,48 @@ func (e *emitter) archivedAddedTasks(
 	changes []Change,
 	newHead string,
 ) (map[lib.TaskIdentifier]archivedAdd, error) {
-	added := make(map[lib.TaskIdentifier]archivedAdd)
-	skipped := 0
+	// Only archive adds whose filename matches a deleted live page can be a move
+	// into the archive; everything else pays no read. The identifier check for a
+	// terminal old page still needs the archived content (a hand move may change
+	// the identifier and must tombstone the old key), so the matched pages are
+	// read in ONE batch — one git cat-file process for a bulk move, not one
+	// git show per page.
+	deletedLive := make(map[string]struct{})
 	for _, change := range changes {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if change.Status == ChangeDeleted && e.isTaskPath(change.Path) {
+			deletedLive[path.Base(change.Path)] = struct{}{}
 		}
+	}
+	paths := make([]string, 0, len(deletedLive))
+	for _, change := range changes {
 		if change.Status != ChangeAdded || !e.isArchivePath(change.Path) {
 			continue
 		}
-		content, err := e.differ.ReadAt(ctx, newHead, change.Path)
-		if err != nil {
-			return nil, errors.Wrapf(ctx, err, "read added archive page %s failed", change.Path)
+		if _, matched := deletedLive[path.Base(change.Path)]; !matched {
+			continue
 		}
-		task, err := e.taskFromContent(ctx, change.Path, content)
+		paths = append(paths, change.Path)
+	}
+	if len(paths) == 0 {
+		return map[lib.TaskIdentifier]archivedAdd{}, nil
+	}
+	contents, err := e.readAddedArchivePages(ctx, newHead, paths)
+	if err != nil {
+		return nil, err
+	}
+	added := make(map[lib.TaskIdentifier]archivedAdd, len(paths))
+	skipped := 0
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		task, err := e.taskFromContent(ctx, p, contents[p])
 		if err != nil {
 			skipped++
 			continue
 		}
 		added[task.TaskIdentifier] = archivedAdd{
-			path:     change.Path,
+			path:     p,
 			terminal: taskIsTerminal(task),
 		}
 	}
@@ -184,6 +211,74 @@ func (e *emitter) archivedAddedTasks(
 		)
 	}
 	return added, nil
+}
+
+// preloadDeletedLiveTasks reads the old side of every deleted live task in ONE
+// batch when the Differ supports it, so a bulk move does not spawn one git show
+// per deleted page in the tombstone pass. An unparseable page is left out and
+// the tombstone pass falls back to readTask for it.
+func (e *emitter) preloadDeletedLiveTasks(
+	ctx context.Context,
+	changes []Change,
+	oldHead string,
+) (map[string]lib.Task, error) {
+	batch, ok := e.differ.(BatchReader)
+	if !ok {
+		return nil, nil
+	}
+	paths := make([]string, 0)
+	for _, change := range changes {
+		if change.Status == ChangeDeleted && e.isTaskPath(change.Path) {
+			paths = append(paths, change.Path)
+		}
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	contents, err := batch.ReadManyAt(ctx, oldHead, paths)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "read deleted live pages failed")
+	}
+	tasks := make(map[string]lib.Task, len(paths))
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		task, err := e.taskFromContent(ctx, p, contents[p])
+		if err != nil {
+			continue
+		}
+		tasks[p] = task
+	}
+	return tasks, nil
+}
+
+// readAddedArchivePages reads the matched archive pages in one batch when the
+// Differ supports it, falling back to one ReadAt per page.
+func (e *emitter) readAddedArchivePages(
+	ctx context.Context,
+	newHead string,
+	paths []string,
+) (map[string][]byte, error) {
+	if batch, ok := e.differ.(BatchReader); ok {
+		contents, err := batch.ReadManyAt(ctx, newHead, paths)
+		if err != nil {
+			return nil, errors.Wrapf(ctx, err, "read added archive pages failed")
+		}
+		return contents, nil
+	}
+	contents := make(map[string][]byte, len(paths))
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		content, err := e.differ.ReadAt(ctx, newHead, p)
+		if err != nil {
+			return nil, errors.Wrapf(ctx, err, "read added archive page %s failed", p)
+		}
+		contents[p] = content
+	}
+	return contents, nil
 }
 
 // taskIsTerminal reports whether a task's own frontmatter carries a terminal
@@ -211,13 +306,21 @@ func (e *emitter) emitTombstone(
 	oldHead string,
 	newHead string,
 	archivedAdded map[lib.TaskIdentifier]archivedAdd,
+	oldDeleted map[string]lib.Task,
 ) error {
 	if change.Status != ChangeDeleted && change.Status != ChangeModified {
 		return nil
 	}
-	task, ok, err := e.readTask(ctx, change, oldHead, newHead)
-	if err != nil || !ok {
-		return err
+	task, ok := lib.Task{}, false
+	if change.Status == ChangeDeleted {
+		task, ok = oldDeleted[change.Path]
+	}
+	if !ok {
+		var err error
+		task, ok, err = e.readTask(ctx, change, oldHead, newHead)
+		if err != nil || !ok {
+			return err
+		}
 	}
 	if change.Status == ChangeModified {
 		return e.tombstoneOldKey(ctx, change, oldHead, task.TaskIdentifier)

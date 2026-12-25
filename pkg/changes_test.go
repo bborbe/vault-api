@@ -218,3 +218,33 @@ var _ = Describe("GitDiffer", func() {
 		},
 	)
 })
+
+var _ = Describe("GitDiffer ReadManyAt", func() {
+	It("reads several paths at one head in one batch and fails on a missing path", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-batch-read")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(vaultPath, "25 Tasks", "A.md"), []byte("alpha\n"), 0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(vaultPath, "25 Tasks", "B.md"), []byte("beta\n"), 0o600,
+		)).To(Succeed())
+		initGitRepo(vaultPath)
+		commitAll(vaultPath, "seed")
+		head := vaultapi.ResolveHead(vaultPath)
+		Expect(head).NotTo(BeEmpty())
+
+		batch, ok := vaultapi.NewGitDiffer(vaultPath).(vaultapi.BatchReader)
+		Expect(ok).To(BeTrue())
+		contents, err := batch.ReadManyAt(ctx, head, []string{"25 Tasks/A.md", "25 Tasks/B.md"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(contents["25 Tasks/A.md"])).To(Equal("alpha\n"))
+		Expect(string(contents["25 Tasks/B.md"])).To(Equal("beta\n"))
+
+		_, err = batch.ReadManyAt(ctx, head, []string{"25 Tasks/Missing.md"})
+		Expect(err).To(HaveOccurred())
+	})
+})

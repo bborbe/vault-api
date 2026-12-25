@@ -522,6 +522,10 @@ func ApplyPageChanges(
 	batch := index.newRefreshBatch()
 	ok := true
 	for _, change := range changes {
+		if ctx.Err() != nil {
+			ok = false
+			break
+		}
 		if !applyOnePageChange(ctx, index, store, change, batch) {
 			ok = false
 		}
@@ -545,6 +549,7 @@ func applyOnePageChange(
 	if index.cfg.TasksDir != "" {
 		if dateDir, name, matched := parseArchivePath(index.cfg.TasksDir, rel); matched {
 			if change.Deleted {
+				index.forgetPageStat(changedPage{dir: dateDir, name: name, archive: true})
 				batch.removeArchive(archivePath(index.cfg.TasksDir, dateDir, name))
 				return true
 			}

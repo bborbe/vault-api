@@ -1011,3 +1011,195 @@ var _ = Describe("Archive page change batching", func() {
 		Expect(index.ArchivedEntries()).To(HaveLen(2))
 	})
 })
+
+var _ = Describe("Archive filter parity", func() {
+	It("matches every TaskFilter field the live path matches", func() {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		later := now.Add(time.Hour)
+		future := now.Add(48 * time.Hour)
+		cluster := "c1"
+		flagTrue := true
+		flagFalse := false
+		item := TaskItem{
+			ID:        "task-1",
+			Title:     "Task One",
+			Path:      "25 Tasks/Task One.md",
+			Status:    "next",
+			Phase:     "todo",
+			TaskType:  "llm",
+			ShortID:   "sh1",
+			Assignee:  "alice",
+			Goals:     []string{"[[Goal One]]"},
+			Cluster:   &cluster,
+			Flag:      true,
+			Running:   true,
+			UpdatedAt: &later,
+			DeferDate: &now,
+			Vault:     "v",
+		}
+		index := NewIndex(Config{
+			VaultPath: "/tmp/v",
+			VaultName: "v",
+			TasksDir:  "25 Tasks",
+		}, NewNoopMetrics())
+		index.tasks = []TaskItem{item}
+		index.taskByID = map[string]int{}
+		index.taskSets = newTaskSets()
+		registerTask(index.taskByID, index.taskSets, item, 0)
+
+		filters := []TaskFilter{
+			{},
+			{Assignee: "alice"}, {Assignee: "bob"},
+			{Vault: "v"}, {Vault: "x"},
+			{Statuses: []string{"next"}}, {Statuses: []string{"done"}},
+			{Phases: []string{"todo"}}, {Phases: []string{"execution"}},
+			{Goal: "Goal One"}, {Goal: "Other"},
+			{Cluster: "c1"}, {Cluster: "c2"},
+			{TaskTypes: []string{"llm"}}, {TaskTypes: []string{"other"}},
+			{TaskTypes: []string{""}},
+			{ShortID: "sh1"}, {ShortID: "sh2"},
+			{UpdatedSince: &now}, {UpdatedSince: &later}, {UpdatedSince: &future},
+			{Flag: &flagTrue}, {Flag: &flagFalse},
+			{Running: &flagTrue}, {Running: &flagFalse},
+			{DueNow: true, Now: now}, {DueNow: true, Now: now.Add(-time.Hour)},
+		}
+		for _, filter := range filters {
+			live := len(index.filterTasks(filter)) == 1
+			archived := taskMatchesFilter(item, filter)
+			Expect(archived).To(Equal(live), "filter %+v", filter)
+		}
+	})
+})
+
+var _ = Describe("Watch event batches", func() {
+	newWatchIndex := func() (*Index, string) {
+		vaultPath, err := os.MkdirTemp("", "vault-api-watch-batch")
+		Expect(err).To(BeNil())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		tasksDir := filepath.Join(vaultPath, "25 Tasks")
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(tasksDir, "Alpha.md"),
+			[]byte("---\ntask_identifier: task-alpha\nstatus: in_progress\n---\n\nAlpha\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Beta.md"),
+			[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"),
+			0o600,
+		)).To(Succeed())
+		index := NewIndex(Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, NewNoopMetrics())
+		Expect(index.Build(context.Background(), storageForArchiveTest())).To(Succeed())
+		return index, vaultPath
+	}
+
+	It("applies mixed live and archive events of one tick in one batch", func() {
+		ctx := context.Background()
+		index, vaultPath := newWatchIndex()
+		tasksDir := filepath.Join(vaultPath, "25 Tasks")
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.WriteFile(
+			filepath.Join(tasksDir, "Alpha.md"),
+			[]byte("---\ntask_identifier: task-alpha\nstatus: completed\n---\n\nAlpha edited\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.Remove(filepath.Join(archiveDir, "Beta.md"))).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(archiveDir, "Gamma.md"),
+			[]byte("---\ntask_identifier: task-gamma\nstatus: completed\n---\n\nGamma\n"),
+			0o600,
+		)).To(Succeed())
+		index.mu.RLock()
+		genBefore := index.archiveGeneration
+		index.mu.RUnlock()
+
+		rebuilt := false
+		ok := handleChanges(
+			ctx,
+			index,
+			storageForArchiveTest(),
+			[]ops.WatchEvent{
+				{Event: "modified", Type: "task", Name: "Alpha", Path: "25 Tasks/Alpha.md"},
+				{Event: "deleted", Type: "task", Name: "Beta", Path: "25 Tasks/archive/2026/12/01/Beta.md"},
+				{Event: "created", Type: "task", Name: "Gamma", Path: "25 Tasks/archive/2026/12/01/Gamma.md"},
+			},
+			make(chan ops.WatchEvent, 1),
+			func() { rebuilt = true },
+			nil,
+		)
+		Expect(ok).To(BeTrue())
+		Expect(rebuilt).To(BeFalse())
+		item, found, _ := index.GetTask("task-alpha")
+		Expect(found).To(BeTrue())
+		Expect(item.Status).To(Equal("completed"))
+		_, betaFound := index.GetArchivedTask("task-beta")
+		Expect(betaFound).To(BeFalse())
+		_, gammaFound := index.GetArchivedTask("task-gamma")
+		Expect(gammaFound).To(BeTrue())
+		index.mu.RLock()
+		Expect(index.archiveGeneration).To(Equal(genBefore + 1))
+		index.mu.RUnlock()
+	})
+
+	It("applies archive delete and create in both orders", func() {
+		ctx := context.Background()
+		for _, order := range []string{"delete-create", "create-delete"} {
+			index, vaultPath := newWatchIndex()
+			archiveDir := filepath.Join(vaultPath, "25 Tasks", "archive", "2026", "12", "01")
+			path := "25 Tasks/archive/2026/12/01/Beta.md"
+			Expect(os.Remove(filepath.Join(archiveDir, "Beta.md"))).To(Succeed())
+			Expect(os.WriteFile(
+				filepath.Join(archiveDir, "Beta.md"),
+				[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"),
+				0o600,
+			)).To(Succeed())
+			deleted := ops.WatchEvent{Event: "deleted", Type: "task", Name: "Beta", Path: path}
+			created := ops.WatchEvent{Event: "created", Type: "task", Name: "Beta", Path: path}
+			events := []ops.WatchEvent{deleted, created}
+			if order == "create-delete" {
+				events = []ops.WatchEvent{created, deleted}
+			}
+			Expect(handleChanges(
+				ctx, index, storageForArchiveTest(), events,
+				make(chan ops.WatchEvent, 1), func() {}, nil,
+			)).To(BeTrue())
+			_, found := index.GetArchivedTask("task-beta")
+			Expect(found).To(Equal(order == "delete-create"), order)
+		}
+	})
+
+	It("falls back to the refresh and requests a rebuild when an archive read fails", func() {
+		ctx := context.Background()
+		index, vaultPath := newWatchIndex()
+		archiveDir := filepath.Join(vaultPath, "25 Tasks", "archive", "2026", "12", "01")
+		broken := filepath.Join(archiveDir, "Broken.md")
+		Expect(os.WriteFile(
+			broken,
+			[]byte("---\ntask_identifier: task-broken\nstatus: completed\n---\n\nBroken\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.Chmod(broken, 0o000)).To(Succeed())
+		DeferCleanup(func() { _ = os.Chmod(broken, 0o600) })
+		rebuilt := false
+		ok := handleChanges(
+			ctx,
+			index,
+			storageForArchiveTest(),
+			[]ops.WatchEvent{
+				{Event: "created", Type: "task", Name: "Broken", Path: "25 Tasks/archive/2026/12/01/Broken.md"},
+			},
+			make(chan ops.WatchEvent, 1),
+			func() { rebuilt = true },
+			nil,
+		)
+		Expect(ok).To(BeTrue())
+		Expect(rebuilt).To(BeTrue())
+	})
+})

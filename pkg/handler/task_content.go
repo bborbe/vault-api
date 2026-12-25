@@ -247,9 +247,9 @@ func loadCommittedDocument(
 		})
 		return document{}, false
 	}
-	entry, archived := deps.index.GetArchivedTask(id)
-	if !archived {
-		writeArchiveMiss(w, deps.index.ArchiveState())
+	entry, state, archived := deps.index.LookupArchivedTask(id)
+	if !archived || state != vaultapi.ArchiveReady {
+		writeArchiveMiss(w, state)
 		return document{}, false
 	}
 	_, item, ok := resolveArchivedTaskItem(ctx, w, deps.index, entry)
@@ -800,7 +800,12 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 		if !archiveReadyForVault(w, deps, "") {
 			return
 		}
-		if entry, archived := deps.index.GetArchivedTaskByKey(title); archived {
+		entry, state, archived := deps.index.LookupArchivedTask(title)
+		if state != vaultapi.ArchiveReady {
+			writeArchiveMiss(w, state)
+			return
+		}
+		if archived {
 			writeTaskExists(w, entry.Path, archivedOccupant(entry), true)
 			return
 		}
@@ -1176,7 +1181,12 @@ func prepareCreateFrontmatter(
 			})
 			return nil, false
 		}
-		if entry, archived := deps.index.GetArchivedTask(identifier); archived {
+		entry, state, archived := deps.index.LookupArchivedTask(identifier)
+		if state != vaultapi.ArchiveReady {
+			writeArchiveMiss(w, state)
+			return nil, false
+		}
+		if archived {
 			writeJSON(w, http.StatusConflict, map[string]string{
 				"error": "task_exists",
 				"id":    identifier,

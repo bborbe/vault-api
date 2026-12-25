@@ -325,13 +325,10 @@ func resolveWorkingTreeTask(
 	// Live rows only: an archived row (primary or attached) is served by the load
 	// path, which applies the archive precedence and fail-closed answers.
 	for _, extra := range deps.index.AttachedIndexes() {
-		item, found, invalid := extra.GetTask(id)
+		item, found, _ := extra.GetTask(id)
 		if found {
 			cfg := extra.Config()
 			return item, cfg.VaultPath, cfg.VaultName, true
-		}
-		if invalid != "" {
-			return vaultapi.TaskItem{}, "", "", false
 		}
 	}
 	return vaultapi.TaskItem{}, "", "", false

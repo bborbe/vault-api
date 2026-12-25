@@ -768,6 +768,36 @@ var _ = Describe("Attached archive page changes", func() {
 		))
 	})
 
+	It("re-adds an archived page restored with the same size and mtime after a delete", func() {
+		archiveDir := filepath.Join(root, "tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		archiveFile := filepath.Join(archiveDir, "Beta.md")
+		content := []byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n")
+		Expect(os.WriteFile(archiveFile, content, 0o600)).To(Succeed())
+		info, err := os.Stat(archiveFile)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		Expect(index.ArchivedEntries()).To(HaveLen(1))
+		// An earlier add remembers the page's stat, so the restore below would be
+		// skipped by pageStatUnchanged unless the delete forgot it.
+		Expect(vaultapi.ApplyPageChanges(ctx, index, store, []vaultapi.PageChange{
+			{Name: "Beta", Path: "tasks/archive/2026/12/01/Beta.md"},
+		})).To(BeTrue())
+
+		Expect(os.Remove(archiveFile)).To(Succeed())
+		Expect(vaultapi.ApplyPageChanges(ctx, index, store, []vaultapi.PageChange{
+			{Name: "Beta", Path: "tasks/archive/2026/12/01/Beta.md", Deleted: true},
+		})).To(BeTrue())
+		Expect(index.ArchivedEntries()).To(BeEmpty())
+
+		Expect(os.WriteFile(archiveFile, content, 0o600)).To(Succeed())
+		Expect(os.Chtimes(archiveFile, info.ModTime(), info.ModTime())).To(Succeed())
+		Expect(vaultapi.ApplyPageChanges(ctx, index, store, []vaultapi.PageChange{
+			{Name: "Beta", Path: "tasks/archive/2026/12/01/Beta.md"},
+		})).To(BeTrue())
+		Expect(index.ArchivedEntries()).To(HaveLen(1))
+	})
+
 	It("drops a held archive entry when the archive path becomes a symlink", func() {
 		archiveDir := filepath.Join(root, "tasks", "archive", "2026", "12", "01")
 		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
