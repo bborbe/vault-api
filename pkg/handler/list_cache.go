@@ -73,10 +73,18 @@ const (
 	// one per (vault position, projection) — so a stream of tiny sets cannot
 	// grow the map without bound even when their bytes fit the budget.
 	listCacheMaxRowSets = 256
-	// rowCacheEntryOverhead charges each cached row for its map key, its
-	// cachedRow header and the row-set key, so the byte budget reflects the
-	// memory the row cache actually holds.
-	rowCacheEntryOverhead = 64
+	// rowCacheEntryOverhead charges each cached row for its map slot — the
+	// key's string header, the cachedRow value and the map's bucket overhead —
+	// so the byte budget reflects the memory the row cache actually holds.
+	// Measured on v0.98.0 (2026-12-25): the row-set maps alone held 103.94 MB
+	// (heap profile /tmp/va-20261225-1052-heap.pb.gz, the
+	// make(map[string]cachedRow, len(indexes)+len(previous)) allocation) while
+	// the 64-byte charge left ~58 MB of it uncounted; a 200k-entry
+	// map[string]cachedRow measures ~195 B/entry including a 37-byte key, so
+	// ~121 B/row of map structure remains once the path string is shared with
+	// the index. 128 covers that with headroom, so the 256 MiB row budget holds
+	// the rows the budget actually pays for instead of ~365 MB of real memory.
+	rowCacheEntryOverhead = 128
 	// updatedAtFieldName is the one served field the content hash excludes: the
 	// git-export build stamps every row with one shared extraction time as
 	// UpdatedAt, so hashing it would re-encode every row on every rebuild.
