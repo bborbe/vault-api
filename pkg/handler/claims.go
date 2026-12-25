@@ -40,12 +40,60 @@ const MaxLeaseSeconds = 86400
 // short strings; anything larger is a mistake, not a claim.
 const claimBodyLimit = 64 * 1024
 
+// ClaimWriteTimeout bounds a whole claim write handler — acquire, renew and
+// release. A claim write makes two git-rest calls (acquire lists the claim refs
+// and then pushes; release pushes), and the claim-ref client's per-call timeout
+// is 25 s, so without a handler bound a slow listing plus a slow push could run
+// up to 50 s — past the executor's 30 s claim timeout and the server's 30 s
+// WriteTimeout, severing the answer after the push landed and stranding the
+// lease. 25 s leaves the executor time to read the answer.
+const ClaimWriteTimeout = 25 * time.Second
+
+// claimWriteDeadlineMargin is added to the claim write timeout when a claim
+// write handler extends the response write deadline. The server's default
+// WriteTimeout is 30 s, so an answer written after a 25 s handler would lose
+// its last seconds to the server deadline; the margin keeps the deadline (30 s)
+// inside the executor's 30 s claim timeout.
+const claimWriteDeadlineMargin = 5 * time.Second
+
+// claimWriteBound is the handler bound ClaimDeps.Timeout names, or
+// ClaimWriteTimeout when the caller names none.
+func claimWriteBound(timeout libtime.Duration) time.Duration {
+	if timeout.Duration() <= 0 {
+		return ClaimWriteTimeout
+	}
+	return timeout.Duration()
+}
+
+// boundClaimWrite returns the context and cancel that bound one claim write
+// handler to bound, and extends this response's write deadline to
+// now + bound + claimWriteDeadlineMargin so the answer is not cut by the
+// server's 30 s WriteTimeout. A writer that cannot carry a deadline
+// (httptest.ResponseRecorder) is left alone; a wrapper in the response chain
+// must implement Unwrap() http.ResponseWriter for ResponseController to reach
+// the server's writer.
+func boundClaimWrite(
+	ctx context.Context,
+	w http.ResponseWriter,
+	clock libtime.CurrentDateTime,
+	timeout libtime.Duration,
+) (context.Context, context.CancelFunc) {
+	bound := claimWriteBound(timeout)
+	_ = http.NewResponseController(w).SetWriteDeadline(
+		clock.Now().Time().Add(bound + claimWriteDeadlineMargin),
+	)
+	return context.WithTimeout(ctx, bound)
+}
+
 // ClaimDeps is what the claim handlers need: the index to resolve an identifier,
 // the ref client that carries the claim to git-rest, and an injected clock so a
 // lease instant is computed from a supplied time rather than the wall clock.
 type ClaimDeps struct {
 	Refs  gitrest.RefClient
 	Clock libtime.CurrentDateTime
+	// Timeout bounds a whole claim write handler (acquire, renew and release).
+	// Zero uses ClaimWriteTimeout.
+	Timeout libtime.Duration
 }
 
 // claimRequest is the typed claim body. Its names are the typed API's, not
@@ -299,6 +347,8 @@ func claimWriteHandler(
 		if !ok {
 			return
 		}
+		ctx, cancel := boundClaimWrite(r.Context(), w, deps.Clock, deps.Timeout)
+		defer cancel()
 
 		ttl := claimLeaseSeconds(request.TTLSeconds)
 		now := deps.Clock.Now().Time().UTC()
@@ -311,7 +361,7 @@ func claimWriteHandler(
 
 		expectedSHA := request.LeaseToken
 		if !renew {
-			sha, held, err := acquireToken(r.Context(), deps.Refs, claimed.Key, now)
+			sha, held, err := acquireToken(ctx, deps.Refs, claimed.Key, now)
 			if err != nil {
 				writeJSON(
 					w,
@@ -331,7 +381,7 @@ func claimWriteHandler(
 			expectedSHA = sha
 		}
 
-		ref, err := deps.Refs.PutClaimRef(r.Context(), claimed.Key, gitrest.ClaimRefRequest{
+		ref, err := deps.Refs.PutClaimRef(ctx, claimed.Key, gitrest.ClaimRefRequest{
 			ExpectedSHA: expectedSHA,
 			Cluster:     request.Holder,
 			TaskID:      transportTaskID,
@@ -339,7 +389,7 @@ func claimWriteHandler(
 			SpawnedAt:   spawnedAt,
 		})
 		if err != nil {
-			writeClaimWriteError(r.Context(), w, err, renew, deps.Refs, claimed.Key)
+			writeClaimWriteError(ctx, w, err, renew, deps.Refs, claimed.Key)
 			return
 		}
 
@@ -550,8 +600,10 @@ func ReleaseClaimHandler(
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing_lease_token"})
 			return
 		}
+		ctx, cancel := boundClaimWrite(r.Context(), w, deps.Clock, deps.Timeout)
+		defer cancel()
 
-		if err := deps.Refs.DeleteClaimRef(r.Context(), claimed.Key, request.LeaseToken); err != nil {
+		if err := deps.Refs.DeleteClaimRef(ctx, claimed.Key, request.LeaseToken); err != nil {
 			writeClaimError(w, err, true)
 			return
 		}

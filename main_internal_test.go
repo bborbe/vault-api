@@ -93,6 +93,26 @@ var _ = Describe("claimRefTimeout", func() {
 	It("keeps the generic git-rest client at gitRestTimeout", func() {
 		Expect(gitRestHTTPClient().Timeout).To(Equal(gitRestTimeout))
 	})
+
+	// refClient() must be built on claimRefHTTPClient(), not on the generic
+	// 10 s client: a claim-ref call that answers after 11 s is cut by the generic
+	// client and waited out by the claim-ref client, so the answer proves which
+	// one refClient() carries.
+	It("wires refClient to the claim-ref client timeout", func() {
+		server := httptest.NewServer(http.HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(11 * time.Second)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[]`))
+			},
+		))
+		defer server.Close()
+		app := &application{GitRestURL: server.URL}
+
+		refs, err := app.refClient().ListClaimRefs(context.Background(), "claims/task/")
+		Expect(err).To(BeNil())
+		Expect(refs).To(BeEmpty())
+	})
 })
 
 var _ = Describe("fileWriter", func() {

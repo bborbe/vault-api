@@ -984,12 +984,15 @@ func gitRestHTTPClient() *http.Client {
 // already landed: the ref existed at the origin, vault-api answered 500, and the
 // lease stayed held with no Job behind it (nukedev 2026-12-25). 25 s covers the
 // measured push (and the 21.7 s p90 push seen on prod) while staying inside the
-// executor's 30-second claim timeout; the listing before the push is served from
-// git-rest's claim mirror and takes milliseconds.
-const claimRefTimeout = 25 * time.Second
+// executor's 30-second claim timeout; the claim write handlers bound the whole
+// handler to the same 25 s so the listing before the push and the push share
+// that budget.
+const claimRefTimeout = handler.ClaimWriteTimeout
 
 // claimRefHTTPClient is the HTTP client the claim-ref client uses. It is
-// separate from gitRestHTTPClient because only a claim write pushes.
+// separate from gitRestHTTPClient because a claim-ref write is a synchronous
+// git push to the origin (10.6–12.7 s measured on nukedev), longer than the
+// generic 10 s cap.
 func claimRefHTTPClient() *http.Client {
 	return &http.Client{Timeout: claimRefTimeout}
 }
