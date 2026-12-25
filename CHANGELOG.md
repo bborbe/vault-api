@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.99.1
 
 - perf: **the task-document cache and the task-list row-cache body budget are each cut to 128 MiB, restoring GC headroom under the 1 GiB `GOMEMLIMIT`.** `documentCacheMaxTotalBytes` 512 MiB → 128 MiB (`pkg/handler/document_cache.go`) and `listCacheMaxRowBytes` 256 MiB → 128 MiB (`pkg/handler/list_cache.go`), operator card `f22846e5f8196295ea6c5668cb905fbe` ("Approve the next cut — lower the doc-cache and row-cache body budgets"). On v0.98.1 (pid 2630, 2026-12-25 19:12) the live heap was 871.82 MB against the 1 GiB limit with `next_gc` pinned at 897 MB and 6.0 GC collections a second; a heap profile put the document cache at 242.14 MB (`bytes.Clone`) and the row cache at 301 MB (214.71 MB bodies + 86.53 MB row-set maps). Expected live heap ~614 MB, leaving ~430 MB of GC headroom. Change set: `pkg/handler/document_cache.go`, `pkg/handler/document_cache_internal_test.go`, `pkg/handler/list_cache.go`, `pkg/handler/list_cache_row_cache_internal_test.go`, `CHANGELOG.md`. Task: 4B77580C-BF91-44D6-B90B-6C902BD501B9
 
