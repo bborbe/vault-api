@@ -76,6 +76,25 @@ var _ = Describe("gitRestSecret", func() {
 	})
 })
 
+var _ = Describe("claimRefTimeout", func() {
+	// A claim write is a git push to the origin (measured 10.6–12.7 s on nukedev
+	// on 2026-12-25), so the generic 10 s round-trip cap cut writes that had
+	// already landed and left orphan leases. The claim-ref client must be bounded
+	// above the push duration and still below the executor's 30 s claim timeout.
+	It(
+		"bounds the claim-ref client above the measured push and below the executor's claim timeout",
+		func() {
+			Expect(claimRefTimeout).To(BeNumerically(">", 12*time.Second))
+			Expect(claimRefTimeout).To(BeNumerically("<", 30*time.Second))
+			Expect(claimRefHTTPClient().Timeout).To(Equal(claimRefTimeout))
+		},
+	)
+
+	It("keeps the generic git-rest client at gitRestTimeout", func() {
+		Expect(gitRestHTTPClient().Timeout).To(Equal(gitRestTimeout))
+	})
+})
+
 var _ = Describe("fileWriter", func() {
 	// A stub git-rest that counts every request it receives. Local-write mode must
 	// never reach it, even with GIT_REST_URL pointing at it: the laptop instance's

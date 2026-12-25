@@ -968,13 +968,30 @@ func (a *application) gitRestSecret() string {
 // per-call cap keeps the whole handler inside the executor's budget and turns a
 // saturated git-rest into a clean error instead of a hanging request. The
 // timeout also feeds the write-stall signal: a call that hits it is recorded as
-// a timeout and turns /readiness not-ready.
+// a timeout and turns /readiness not-ready. The claim-ref client does not use
+// it: a claim write pushes and is bounded by claimRefTimeout instead.
 const gitRestTimeout = 10 * time.Second
 
 // gitRestHTTPClient is the HTTP client every git-rest call uses. It is a
 // dedicated client because http.DefaultClient carries no timeout.
 func gitRestHTTPClient() *http.Client {
 	return &http.Client{Timeout: gitRestTimeout}
+}
+
+// claimRefTimeout bounds one claim-ref git-rest round-trip. A claim write is a
+// git push to the origin, and the measured push on nukedev takes 10.6–12.7 s —
+// longer than gitRestTimeout — so the generic 10-second cap cut a write that had
+// already landed: the ref existed at the origin, vault-api answered 500, and the
+// lease stayed held with no Job behind it (nukedev 2026-12-25). 25 s covers the
+// measured push (and the 21.7 s p90 push seen on prod) while staying inside the
+// executor's 30-second claim timeout; the listing before the push is served from
+// git-rest's claim mirror and takes milliseconds.
+const claimRefTimeout = 25 * time.Second
+
+// claimRefHTTPClient is the HTTP client the claim-ref client uses. It is
+// separate from gitRestHTTPClient because only a claim write pushes.
+func claimRefHTTPClient() *http.Client {
+	return &http.Client{Timeout: claimRefTimeout}
 }
 
 // fileWriter returns the writer every file write lands through: the vault's
@@ -1012,12 +1029,13 @@ func (a *application) gitRestOptions() []gitrest.Option {
 }
 
 // refClient returns the claim-ref client, sharing the write-stall tracker with
-// the file writer.
+// the file writer. It uses claimRefTimeout, not gitRestTimeout, because a claim
+// write is a push.
 func (a *application) refClient() gitrest.RefClient {
 	return gitrest.NewRefClient(
 		a.GitRestURL,
 		a.gitRestSecret(),
-		gitRestHTTPClient(),
+		claimRefHTTPClient(),
 		a.gitRestOptions()...,
 	)
 }
