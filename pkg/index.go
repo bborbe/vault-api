@@ -168,6 +168,10 @@ type Index struct {
 	// scan while the archive was not ready, so a permanently broken archive does
 	// not cost a scan on every tick. Guarded by mu.
 	archiveScanAttempt time.Time
+	// archiveGapKey is the signature of the archive gaps the last list answer
+	// reported. A change bumps the generation so a cached list part built with
+	// or without the gap is rebuilt. Guarded by mu.
+	archiveGapKey string
 	// built records whether the index is confirmed current: set by a successful
 	// Build or a changed-set refresh, cleared by a failed one. A failed rebuild
 	// leaves the previous data in place and clears this, so the read path keeps
@@ -2738,18 +2742,33 @@ func (i *Index) TaskPartRows(
 	archiveReady := target.archiveState == ArchiveReady
 	target.mu.RUnlock()
 	if !archiveReady {
-		// The archive gap is named by the uncached answer instead; the cached
-		// path must not keep a row set that may omit archived rows.
-		return nil, nil, 0, 0, false
+		// The cached live rows stay served and the archive gap is named in
+		// excluded/warnings per request; the task list never answers 503 because
+		// of the archive (spec 003 Desired Behavior 4). Recovery bumps the
+		// generation (retryArchiveScan), which invalidates this cached part.
+		return liveTasks, indexes, age, gen, true
 	}
 	if len(entries) == 0 {
 		return liveTasks, indexes, age, gen, true
 	}
 	archived, failed, complete := target.archiveListItems(ctx, entries, filter)
 	if len(failed) > 0 || !complete {
-		// A row set missing an archived row must not be cached or carry a
-		// generation: ok=false sends the caller to the uncached path.
-		return nil, nil, 0, 0, false
+		if ctx.Err() != nil {
+			// A cancelled read is not a gap: do not cache a row set cut short.
+			return nil, nil, 0, 0, false
+		}
+		// The readable rows stay cached and the unreadable archived entry is
+		// named in excluded/warnings per request (archiveGaps bumps the
+		// generation when the gap changes, invalidating this cached part).
+		combined := make([]TaskItem, 0, len(liveTasks)+len(archived))
+		combined = append(combined, liveTasks...)
+		combined = append(combined, archived...)
+		allIndexes := make([]int, 0, len(indexes)+len(archived))
+		allIndexes = append(allIndexes, indexes...)
+		for idx := range archived {
+			allIndexes = append(allIndexes, len(liveTasks)+idx)
+		}
+		return combined, allIndexes, age, gen, true
 	}
 	if len(archived) == 0 {
 		return liveTasks, indexes, age, gen, true
@@ -2925,17 +2944,21 @@ func (i *Index) archiveGaps(ctx context.Context, filter TaskFilter) []ExcludedPa
 		if state == ArchiveNotLoaded {
 			reason = "archive not scanned yet"
 		}
-		return []ExcludedPage{{
+		gaps := []ExcludedPage{{
 			Vault:  vault,
 			Name:   filepath.ToSlash(filepath.Join(tasksDir, "archive")),
 			Reason: reason,
 		}}
+		i.noteArchiveGaps(gaps)
+		return gaps
 	}
 	if len(entries) == 0 {
+		i.noteArchiveGaps(nil)
 		return nil
 	}
 	_, failed, _ := i.archiveListItems(ctx, entries, filter)
 	if len(failed) == 0 {
+		i.noteArchiveGaps(nil)
 		return nil
 	}
 	gaps := make([]ExcludedPage, 0, len(failed))
@@ -2946,7 +2969,29 @@ func (i *Index) archiveGaps(ctx context.Context, filter TaskFilter) []ExcludedPa
 			Reason: "archived page could not be read",
 		})
 	}
+	i.noteArchiveGaps(gaps)
 	return gaps
+}
+
+// noteArchiveGaps records the gap signature of a list answer and bumps the
+// generation when it changes, so a cached list part built while a gap existed
+// is rebuilt once the gap clears (or appears) without waiting for another
+// change.
+func (i *Index) noteArchiveGaps(gaps []ExcludedPage) {
+	parts := make([]string, 0, len(gaps))
+	for _, gap := range gaps {
+		parts = append(parts, gap.Vault+"\x00"+gap.Name+"\x00"+gap.Reason)
+	}
+	sort.Strings(parts)
+	key := strings.Join(parts, "\x01")
+	i.mu.Lock()
+	if i.archiveGapKey != key {
+		i.archiveGapKey = key
+		if i.generation > 0 {
+			i.generation++
+		}
+	}
+	i.mu.Unlock()
 }
 
 // ListExcluded names every row a list answer leaves out: the index's excluded
