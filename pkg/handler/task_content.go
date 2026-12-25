@@ -28,8 +28,11 @@ import (
 // the flat projection; this serves the page, which is what a caller that needs
 // to read or rewrite a task's content actually wants.
 type TaskDocument struct {
-	ID          string         `json:"id"`
-	Title       string         `json:"title"`
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	// Path is the vault-relative path the page was read from or written to. It
+	// is the live path after a move-back from the archive folder.
+	Path        string         `json:"path,omitempty"`
 	Frontmatter map[string]any `json:"frontmatter"`
 	Body        string         `json:"body"`
 	// WikilinkTargets is every `[[target]]` name the frontmatter values carry,
@@ -126,6 +129,7 @@ func (d document) view() TaskDocument {
 	return TaskDocument{
 		ID:              d.item.ID,
 		Title:           d.item.Title,
+		Path:            d.item.Path,
 		Frontmatter:     d.frontmatter,
 		Body:            pageBody(string(d.raw)),
 		WikilinkTargets: frontmatterWikilinkTargets(d.frontmatter),
@@ -736,15 +740,7 @@ func handlePutTaskContent(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
-		if refuseArchivedWrite(w, document) {
-			return
-		}
-		if err := document.writer.WriteFile(ctx, document.item.Path, []byte(replaced)); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{
-				"error":  "git_rest_failed",
-				"reason": err.Error(),
-				"path":   document.item.Path,
-			})
+		if !document.writeDocumentPage(ctx, w, deps, []byte(replaced)) {
 			return
 		}
 		document.raw = []byte(replaced)
@@ -807,46 +803,60 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 		if !archiveReadyForVault(w, deps, "") {
 			return
 		}
-		entry, state, archived := deps.index.LookupArchivedTask(title)
+		entry, state, archived := deps.index.LookupArchivedTaskAny(
+			title, vaultapi.Slugify(title),
+		)
 		if state != vaultapi.ArchiveReady {
 			writeArchiveMiss(w, state)
 			return
 		}
 		if archived {
-			writeTaskExists(w, entry.Path, archivedOccupant(entry), true)
+			answerArchivedOccupant(ctx, w, deps, request, title, path, entry)
 			return
 		}
-		frontmatter, ok := prepareCreateFrontmatter(w, deps, request.Frontmatter, path)
-		if !ok {
-			return
-		}
-		head, err := storage.SerializeFrontmatter(ctx, frontmatter, "")
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{
-				"error":  "render_failed",
-				"reason": err.Error(),
-			})
-			return
-		}
-		rendered := head + "\n" + request.Body
-		if err := deps.writer.WriteFile(ctx, path, []byte(rendered)); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{
-				"error":  "git_rest_failed",
-				"reason": err.Error(),
-				"path":   path,
-			})
-			return
-		}
-		evictDocumentPath(deps, deps.vaultPath, path)
-		indexCreatedTask(ctx, deps, path, frontmatter, rendered)
-		writeJSON(w, http.StatusCreated, TaskDocument{
-			ID:              fmt.Sprint(frontmatter["task_identifier"]),
-			Title:           title,
-			Frontmatter:     frontmatter,
-			Body:            request.Body,
-			WikilinkTargets: frontmatterWikilinkTargets(frontmatter),
-		})
+		createLiveTask(ctx, w, deps, request, title, path)
 	}
+}
+
+// createLiveTask writes a new live task page and answers 201. It is the
+// archive-free path: an archived occupant was answered before this runs.
+func createLiveTask(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	request createRequest,
+	title, path string,
+) {
+	frontmatter, ok := prepareCreateFrontmatter(w, deps, request.Frontmatter, path, "")
+	if !ok {
+		return
+	}
+	rendered, ok := renderCreateDocument(ctx, w, frontmatter, request.Body)
+	if !ok {
+		return
+	}
+	if err := deps.writer.WriteFile(ctx, path, []byte(rendered)); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"error":  "git_rest_failed",
+			"reason": err.Error(),
+			"path":   path,
+		})
+		return
+	}
+	evictDocumentPath(deps, deps.vaultPath, path)
+	indexCreatedTask(ctx, deps, path, frontmatter, rendered)
+	sweepArchiveAfterWrite(
+		ctx, deps.index, deps.writer, path,
+		taskIdentifierFromMap(frontmatter), "", request.Reopen == reopenTerminal,
+	)
+	writeJSON(w, http.StatusCreated, TaskDocument{
+		ID:              fmt.Sprint(frontmatter["task_identifier"]),
+		Title:           title,
+		Path:            path,
+		Frontmatter:     frontmatter,
+		Body:            request.Body,
+		WikilinkTargets: frontmatterWikilinkTargets(frontmatter),
+	})
 }
 
 // answerOccupiedPath answers a create whose title path is already taken, and the
@@ -879,7 +889,7 @@ func answerOccupiedPath(
 		return
 	}
 	if vaultapi.IsTerminalStatus(occupant.Status) {
-		reopenTerminalTask(ctx, w, deps, request, path)
+		reopenTerminalTask(ctx, w, deps, request, path, occupant)
 		return
 	}
 	// A live occupant holds the path. Reopening one would let two attempts share an
@@ -895,7 +905,7 @@ func answerOccupiedPath(
 	// refused with `title … occupied`). isProbeReopen holds the exception to the
 	// identifier test.
 	if isProbeReopen(request, occupant) {
-		reopenTerminalTask(ctx, w, deps, request, path)
+		reopenTerminalTask(ctx, w, deps, request, path, occupant)
 		return
 	}
 	writeTaskExists(w, path, occupant, true)
@@ -1055,20 +1065,19 @@ func reopenTerminalTask(
 	deps writeDeps,
 	request createRequest,
 	path string,
+	occupant vaultapi.TaskItem,
 ) {
-	frontmatter, ok := prepareCreateFrontmatter(w, deps, request.Frontmatter, path)
+	title := strings.TrimSpace(request.Title)
+	frontmatter, ok := prepareCreateFrontmatter(
+		w, deps, request.Frontmatter, path, archivedLeftoverPathForTitle(deps.index, title),
+	)
 	if !ok {
 		return
 	}
-	head, err := storage.SerializeFrontmatter(ctx, frontmatter, "")
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{
-			"error":  "render_failed",
-			"reason": err.Error(),
-		})
+	rendered, ok := renderCreateDocument(ctx, w, frontmatter, request.Body)
+	if !ok {
 		return
 	}
-	rendered := head + "\n" + request.Body
 	if err := deps.writer.WriteFile(ctx, path, []byte(rendered)); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{
 			"error":  "git_rest_failed",
@@ -1079,14 +1088,34 @@ func reopenTerminalTask(
 	}
 	evictDocumentPath(deps, deps.vaultPath, path)
 	indexCreatedTask(ctx, deps, path, frontmatter, rendered)
+	sweepArchiveAfterWrite(
+		ctx, deps.index, deps.writer, path,
+		taskIdentifierFromMap(frontmatter), occupant.ID, true,
+	)
 	writeJSON(w, http.StatusOK, TaskDocument{
 		ID:              fmt.Sprint(frontmatter["task_identifier"]),
-		Title:           strings.TrimSpace(request.Title),
+		Title:           title,
+		Path:            path,
 		Frontmatter:     frontmatter,
 		Body:            request.Body,
 		Reopened:        true,
 		WikilinkTargets: frontmatterWikilinkTargets(frontmatter),
 	})
+}
+
+// archivedLeftoverPathForTitle returns the archived path of a same-title
+// leftover copy of the page being reopened, or "" when the index holds none.
+// The reopened live page replaces that leftover, so the collision guard exempts
+// it while any other archived page holding the identifier still collides.
+func archivedLeftoverPathForTitle(index *vaultapi.Index, title string) string {
+	if index == nil || title == "" {
+		return ""
+	}
+	entry, _, archived := index.LookupArchivedTaskAny(title, vaultapi.Slugify(title))
+	if !archived || entry.Title != title {
+		return ""
+	}
+	return entry.Path
 }
 
 // archiveReadyForIdentifierWrite reports whether a write that creates a page or
@@ -1138,11 +1167,14 @@ func archivedOccupant(entry vaultapi.ArchiveEntry) vaultapi.TaskItem {
 
 // prepareCreateFrontmatter validates the caller's frontmatter and returns it
 // ready to serialise, answering the request itself when any of it is refused.
+// exemptArchivePath is the archived page this request is reopening or healing;
+// it is exempt from the supplied-identifier collision check, and only it.
 func prepareCreateFrontmatter(
 	w http.ResponseWriter,
 	deps writeDeps,
 	fields map[string]any,
 	path string,
+	exemptArchivePath string,
 ) (map[string]any, bool) {
 	// Every create and reopen persists a task_identifier here, so the guard
 	// lives at this one place.
@@ -1188,17 +1220,7 @@ func prepareCreateFrontmatter(
 			})
 			return nil, false
 		}
-		entry, state, archived := deps.index.LookupArchivedTask(identifier)
-		if state != vaultapi.ArchiveReady {
-			writeArchiveMiss(w, state)
-			return nil, false
-		}
-		if archived {
-			writeJSON(w, http.StatusConflict, map[string]string{
-				"error": "task_exists",
-				"id":    identifier,
-				"path":  entry.Path,
-			})
+		if !archiveIdentifierFree(w, deps, identifier, exemptArchivePath) {
 			return nil, false
 		}
 		return frontmatter, true
@@ -1208,6 +1230,40 @@ func prepareCreateFrontmatter(
 	// created task is addressable by identifier from the first request.
 	frontmatter["task_identifier"] = uuid.NewString()
 	return frontmatter, true
+}
+
+// archiveIdentifierFree answers the request when a caller-supplied identifier
+// belongs to an archived page other than the one this request reopens or heals.
+// The identifier is resolved across every archive key (task_identifier, title,
+// slug and path) under one read lock, so an identifier that shadows another
+// archived page by title or slug is refused just like an identifier collision;
+// only the exempt archived page (the same-title leftover being replaced) is
+// allowed to hold it.
+func archiveIdentifierFree(
+	w http.ResponseWriter,
+	deps writeDeps,
+	identifier, exemptArchivePath string,
+) bool {
+	entry, state, archived := deps.index.LookupArchivedTask(identifier)
+	if state != vaultapi.ArchiveReady {
+		writeArchiveMiss(w, state)
+		return false
+	}
+	if archived && entry.Path != exemptArchivePath {
+		writeArchivedIdentifierConflict(w, identifier, entry.Path)
+		return false
+	}
+	return true
+}
+
+// writeArchivedIdentifierConflict answers a supplied identifier that an archived
+// page already holds.
+func writeArchivedIdentifierConflict(w http.ResponseWriter, identifier, archivedPath string) {
+	writeJSON(w, http.StatusConflict, map[string]string{
+		"error": "task_exists",
+		"id":    identifier,
+		"path":  archivedPath,
+	})
 }
 
 // validTaskTitle reports whether a title can be a vault filename. The vault uses

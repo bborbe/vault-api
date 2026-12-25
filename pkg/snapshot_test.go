@@ -128,7 +128,10 @@ var _ = Describe("snapshot export", func() {
 			Expect(index.Build(ctx, moving)).To(Succeed())
 			Expect(index.Built()).To(BeTrue())
 			Expect(index.Readiness().ExportError).NotTo(BeEmpty())
-			open, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+			open, _, _ := index.QueryTasks(
+				context.Background(),
+				vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
+			)
 			Expect(open).To(HaveLen(1))
 			Expect(open[0].Title).To(Equal("Alpha"))
 		},

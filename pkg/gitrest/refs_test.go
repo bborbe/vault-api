@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 
+	libtime "github.com/bborbe/time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -49,7 +51,7 @@ var _ = Describe("RefClient", func() {
 				_, _ = w.Write([]byte(answer))
 			},
 		))
-		client = gitrest.NewRefClient(server.URL, "shared-secret", nil)
+		client = gitrest.NewRefClient(server.URL, "shared-secret", nil, libtime.NewCurrentDateTime())
 	})
 
 	AfterEach(func() {

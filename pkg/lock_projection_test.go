@@ -206,6 +206,50 @@ var _ = Describe("Lock projection", func() {
 			Expect(locks).NotTo(BeNil())
 			Expect(locks).To(BeEmpty())
 		})
+
+		It(
+			"never lists an archived page carrying lock fields and never resolves it as a live row",
+			func() {
+				writeFile(tasksDir, "LiveLocked", taskFrontmatter(
+					"task_identifier: live-locked",
+					"status: in_progress",
+					"lock_cluster: nukeprod",
+					"lock_job: job-live",
+					"lock_id: lock-live",
+					"lock_valid_until: 2026-12-24T12:05:00Z",
+					"lock_keys:\n    - task/live-locked",
+				))
+				archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+				Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+				writeFile(archiveDir, "ArchivedLocked", taskFrontmatter(
+					"task_identifier: archived-locked",
+					"status: in_progress",
+					"lock_cluster: nukeprod",
+					"lock_job: job-archived",
+					"lock_id: lock-archived",
+					"lock_valid_until: 2026-12-24T12:05:00Z",
+					"lock_keys:\n    - task/archived-locked",
+				))
+
+				index := newIndex(true)
+				Expect(index.Build(ctx, store)).To(Succeed())
+
+				locks := index.LiveLocks(now)
+				paths := make([]string, 0, len(locks))
+				lockIDs := make([]string, 0, len(locks))
+				for _, lock := range locks {
+					paths = append(paths, lock.Path)
+					lockIDs = append(lockIDs, lock.LockID)
+				}
+				Expect(paths).To(ContainElement("25 Tasks/LiveLocked.md"))
+				Expect(paths).NotTo(ContainElement("25 Tasks/archive/2026/12/01/ArchivedLocked.md"))
+				Expect(lockIDs).To(ContainElement("lock-live"))
+				Expect(lockIDs).NotTo(ContainElement("lock-archived"))
+
+				_, found, _ := index.GetTask("archived-locked")
+				Expect(found).To(BeFalse())
+			},
+		)
 	})
 
 	Context("degraded page", func() {

@@ -72,6 +72,18 @@ Every task write accepts `?vault=<name>`, which names the vault the id must be r
 
 An attached-vault write needs a writer for that vault's tree, which only `LOCAL_WRITE=true` supplies; a git-rest instance addresses one repository, so it answers `503 {"error":"vault_write_unavailable"}` instead of committing the page into the primary's repository. Creating a task in a named non-primary vault is likewise refused, and a `?ref=` committed read is primary-only.
 
+## Archived task pages
+
+Task pages under `<tasks_dir>/archive/YYYY/MM/DD/` are archived task pages. Each archived task page resolves by its `task_identifier`, title and slug on `GET /api/v1/tasks/{id}` and on the write routes, and answers with its archived path.
+
+Archived finished pages (`completed` or `aborted`) are excluded from `GET /api/v1/tasks` — from `items`, `total` and the list cache — so a vault whose archive holds only finished pages answers the same list body as the same vault without the archive folder. An archived page that is not finished is listed with its archived path until its first write heals it back into the live tasks folder.
+
+Archived task pages are scanned into a small lookup table at build time. Until that archive scan has succeeded (including while the `<tasks_dir>/archive` path is unreadable or is not a directory), a lookup that misses the live rows answers `503 {"error":"archive_index_unavailable"}` rather than `404`, and a create answers `503` and writes nothing; reopen and readdress fail closed the same way.
+
+Two gauges report archive health: `vault_api_archive_unreadable_pages` counts archived pages whose frontmatter could not be parsed or whose status is unknown, and `vault_api_archive_nonterminal_pages` counts readable archived pages whose status is neither `completed` nor `aborted`.
+
+A write addressed to an archived task moves the page back to the live tasks folder first — it writes the live page and then deletes the archived copy — and only then rewrites it. A non-terminal archived page is healed back into the live tasks folder by its first write or reopen. A create without `reopen: "terminal"` is refused with `409 task_exists` naming the archived path, and a reopen of a terminal archived page answers `200` with `reopened: true`. If the live write succeeds but deleting the archived copy fails, the write answers `500 {"error":"archive_move_failed","archived_path":"<archived path>"}` naming the copy that remains, and the next write removes the leftover copy.
+
 ## Readiness
 
 `GET /readiness` answers `200` only while **all three** hold, and `503` otherwise:

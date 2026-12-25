@@ -8,11 +8,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/handler"
 )
 
@@ -41,6 +44,55 @@ func (w *committingWriter) WriteFile(_ context.Context, path string, content []b
 	}
 	return gitRun(w.repo, "commit", "-m", "git-rest: update "+path)
 }
+
+func (w *committingWriter) DeleteFile(_ context.Context, path string) error {
+	full := filepath.Join(w.repo, path)
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := gitRun(w.repo, "add", "-A", path); err != nil {
+		return err
+	}
+	return gitRun(w.repo, "commit", "-m", "git-rest: delete "+path)
+}
+
+func (w *committingWriter) ListFiles(_ context.Context, glob string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(
+		w.repo,
+		func(p string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				if entry.Name() == ".git" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			rel, err := filepath.Rel(w.repo, p)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			matched, err := filepath.Match(glob, rel)
+			if err != nil {
+				return err
+			}
+			if matched {
+				files = append(files, rel)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+var _ gitrest.Client = (*committingWriter)(nil)
 
 func gitRun(repo string, args ...string) error {
 	cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)

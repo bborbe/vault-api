@@ -7,12 +7,17 @@ package vaultapi
 import (
 	"context"
 	stderrors "errors"
+	"io/fs"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/bborbe/errors"
+
+	"github.com/bborbe/vault-api/pkg/gitrest"
 )
 
 // ErrWritePathInvalid is returned for a write path the local writer refuses to
@@ -23,8 +28,8 @@ var ErrWritePathInvalid = stderrors.New("invalid write path")
 // its own mode.
 const defaultFileMode os.FileMode = 0o644
 
-// NewLocalFileWriter returns a FileWriter that writes vault-relative paths
-// straight into the working tree at vaultPath.
+// NewLocalFileWriter returns a FileClient that writes, deletes and lists
+// vault-relative paths straight in the working tree at vaultPath.
 //
 // It is the local-mode writer. On a laptop the vault is a checkout that
 // git-ai-sync commits and pushes on its own schedule, so routing a board write
@@ -38,7 +43,7 @@ const defaultFileMode os.FileMode = 0o644
 // editor, git-ai-sync) sees either the old file or the new one, never a torn one.
 // The temporary name carries no .md suffix, so nothing that scans pages picks it
 // up.
-func NewLocalFileWriter(vaultPath string) FileWriter {
+func NewLocalFileWriter(vaultPath string) FileClient {
 	return &localFileWriter{root: filepath.Clean(vaultPath)}
 }
 
@@ -87,6 +92,69 @@ func (w *localFileWriter) WriteFile(ctx context.Context, filePath string, conten
 		return errors.Wrapf(ctx, err, "rename temporary file over %q", filePath)
 	}
 	return nil
+}
+
+// DeleteFile removes the vault-relative file at filePath. A missing file answers
+// a wrapped *gitrest.StatusError with status 404, matching git-rest's delete
+// route, so a caller treating "already gone" as success handles both writers the
+// same way.
+func (w *localFileWriter) DeleteFile(ctx context.Context, filePath string) error {
+	target, err := w.resolve(ctx, filePath)
+	if err != nil {
+		return errors.Wrapf(ctx, err, "resolve delete path %q", filePath)
+	}
+	if err := os.Remove(target); err != nil {
+		if os.IsNotExist(err) {
+			return errors.Wrapf(ctx, &gitrest.StatusError{
+				StatusCode: http.StatusNotFound,
+				Body:       err.Error(),
+			}, "delete %q", filePath)
+		}
+		return errors.Wrapf(ctx, &gitrest.StatusError{
+			StatusCode: http.StatusInternalServerError,
+			Body:       err.Error(),
+		}, "delete %q", filePath)
+	}
+	return nil
+}
+
+// ListFiles returns the vault-relative paths matching glob, using filepath.Match
+// against the full path so `*` does not cross `/` — the same semantics git-rest
+// applies to its list route.
+func (w *localFileWriter) ListFiles(ctx context.Context, glob string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(w.root, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if entry.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(w.root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		matched, err := filepath.Match(glob, rel)
+		if err != nil {
+			return err
+		}
+		if matched {
+			files = append(files, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "list files for glob %q", glob)
+	}
+	sort.Strings(files)
+	return files, nil
 }
 
 // resolve maps a vault-relative, slash-separated path to a file under the root,

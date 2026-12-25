@@ -285,7 +285,8 @@ func writeCachedDocument(w http.ResponseWriter, body []byte) {
 func writeWorkingTreeDocument(w http.ResponseWriter, deps writeDeps, document document) {
 	// An archived document is never resolved by cachedWorkingTreeDocument (the
 	// cache serves live rows only), so caching it would store a dead entry.
-	if !document.archived && deps.docCache != nil && document.absPath != "" && document.absStat.ok {
+	if document.archivedPath == "" && deps.docCache != nil && document.absPath != "" &&
+		document.absStat.ok {
 		body, err := json.Marshal(document.view())
 		if err == nil {
 			body = append(body, '\n')

@@ -4194,6 +4194,13 @@ func listMarkdownFiles(dir string) ([]string, error) {
 	return names, nil
 }
 
+// Slugify derives the path-based identifier: lowercase, runs of spaces,
+// underscores and hyphens collapse to one hyphen, and every other character is
+// dropped. "Broken Frontmatter Probe" becomes "broken-frontmatter-probe".
+func Slugify(name string) string {
+	return slugify(name)
+}
+
 // slugify derives the path-based identifier: lowercase, runs of spaces,
 // underscores and hyphens collapse to one hyphen, and every other character is
 // dropped. "Broken Frontmatter Probe" becomes "broken-frontmatter-probe".

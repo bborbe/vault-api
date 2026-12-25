@@ -11,6 +11,7 @@ package gitrest
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +19,8 @@ import (
 	"strings"
 
 	"github.com/bborbe/errors"
+	libtime "github.com/bborbe/time"
+	"github.com/golang/glog"
 )
 
 // HeaderGatewaySecret is the header git-rest reads the shared secret from.
@@ -34,12 +37,21 @@ const HeaderGatewayInitator = "X-Gateway-Initator"
 // records as the caller.
 const Initiator = "vault-api"
 
-// Client writes one complete file through git-rest.
+// Client writes, deletes and lists vault files through git-rest.
 type Client interface {
 	// WriteFile replaces path with content. git-rest answers {"ok":true} and no
 	// SHA, so the resulting commit is identified afterwards from git log, never
 	// from this call's response.
 	WriteFile(ctx context.Context, path string, content []byte) error
+	// DeleteFile removes the vault-relative file at path. git-rest answers
+	// {"ok":true} on success and 404 when the file is missing; a 404 surfaces as a
+	// wrapped *StatusError so callers that treat "already gone" as success can.
+	DeleteFile(ctx context.Context, path string) error
+	// ListFiles returns the vault-relative paths matching glob. git-rest matches
+	// glob with Go's filepath.Match against the full vault-relative path, so `*`
+	// does not cross `/` and one `*` per path segment is required. A non-2xx answer
+	// surfaces as a wrapped *StatusError.
+	ListFiles(ctx context.Context, glob string) ([]string, error)
 }
 
 // StatusError is a non-2xx answer from git-rest. The handler maps it to the
@@ -77,6 +89,7 @@ func NewClient(
 	baseURL string,
 	gatewaySecret string,
 	httpClient *http.Client,
+	currentDateTime libtime.CurrentDateTimeGetter,
 	options ...Option,
 ) Client {
 	if httpClient == nil {
@@ -87,18 +100,49 @@ func NewClient(
 		option(&opts)
 	}
 	return &client{
-		baseURL:       strings.TrimSuffix(baseURL, "/"),
-		gatewaySecret: gatewaySecret,
-		httpClient:    httpClient,
-		health:        opts.health,
+		baseURL:         strings.TrimSuffix(baseURL, "/"),
+		gatewaySecret:   gatewaySecret,
+		httpClient:      httpClient,
+		health:          opts.health,
+		currentDateTime: currentDateTime,
 	}
 }
 
 type client struct {
-	baseURL       string
-	gatewaySecret string
-	httpClient    *http.Client
-	health        *Health
+	baseURL         string
+	gatewaySecret   string
+	httpClient      *http.Client
+	health          *Health
+	currentDateTime libtime.CurrentDateTimeGetter
+}
+
+// send performs one git-rest HTTP call and logs one audit line per call
+// (operation, method, path, status, duration, error). Every file and ref route
+// goes through it.
+func (c *client) send(
+	ctx context.Context,
+	request *http.Request,
+	message string,
+) (*http.Response, error) {
+	started := c.currentDateTime.Now().Time()
+	response, err := c.httpClient.Do(request)
+	status := 0
+	if response != nil {
+		status = response.StatusCode
+	}
+	glog.Infof(
+		"git-rest %s: %s %s status=%d duration=%s err=%v",
+		message,
+		request.Method,
+		request.URL.Path,
+		status,
+		c.currentDateTime.Now().Time().Sub(started),
+		err,
+	)
+	if err != nil {
+		return nil, errors.Wrap(ctx, err, message)
+	}
+	return response, nil
 }
 
 // WriteFile posts the complete file to git-rest.
@@ -124,9 +168,9 @@ func (c *client) WriteFile(ctx context.Context, path string, content []byte) (er
 		request.Header.Set(HeaderGatewaySecret, c.gatewaySecret)
 	}
 
-	response, err := c.httpClient.Do(request)
+	response, err := c.send(ctx, request, "write file")
 	if err != nil {
-		return errors.Wrap(ctx, err, "write file through git-rest")
+		return err
 	}
 	defer response.Body.Close()
 
@@ -139,6 +183,67 @@ func (c *client) WriteFile(ctx context.Context, path string, content []byte) (er
 	}
 	// The body is {"ok":true}; it carries no SHA and nothing here depends on it.
 	_, _ = io.Copy(io.Discard, response.Body)
+	return nil
+}
+
+// DeleteFile removes the vault-relative file at path through git-rest.
+func (c *client) DeleteFile(ctx context.Context, path string) error {
+	request, err := c.newRequest(ctx, http.MethodDelete, "/api/v1/files/"+encodePath(path), nil)
+	if err != nil {
+		return err
+	}
+	return c.doFile(ctx, request, nil, "delete file")
+}
+
+// ListFiles returns the vault-relative paths matching glob through git-rest.
+// git-rest matches glob with Go's filepath.Match against the full vault-relative
+// path, so `*` does not cross `/` and one `*` per path segment is required.
+func (c *client) ListFiles(ctx context.Context, glob string) ([]string, error) {
+	target := "/api/v1/files/?glob=" + url.QueryEscape(glob)
+	request, err := c.newRequest(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	if err := c.doFile(ctx, request, &files, "list files"); err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+// doFile sends a file route request and decodes a 2xx body into answer when
+// answer is not nil. Unlike do it never maps 409 to ErrClaimConflict: delete and
+// list have no compare-and-swap semantics, so every non-2xx is a *StatusError.
+func (c *client) doFile(
+	ctx context.Context,
+	request *http.Request,
+	answer interface{},
+	message string,
+) (err error) {
+	if c.health != nil {
+		finish := c.health.Start(message)
+		defer func() { finish(err) }()
+	}
+	response, err := c.send(ctx, request, message)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return errors.Wrap(ctx, &StatusError{
+			StatusCode: response.StatusCode,
+			Body:       strings.TrimSpace(string(body)),
+		}, message)
+	}
+	if answer == nil {
+		_, _ = io.Copy(io.Discard, response.Body)
+		return nil
+	}
+	if err := json.NewDecoder(response.Body).Decode(answer); err != nil {
+		return errors.Wrap(ctx, err, message+": decode response")
+	}
 	return nil
 }
 

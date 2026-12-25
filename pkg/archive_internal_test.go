@@ -234,7 +234,9 @@ var _ = Describe("Archive scan", func() {
 		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
 		Expect(os.WriteFile(
 			filepath.Join(archiveDir, "Unclosed.md"),
-			[]byte("---\ntask_identifier: task-c\nThis line: body text with a colon\ntask_identifier: ghost\n"),
+			[]byte(
+				"---\ntask_identifier: task-c\nThis line: body text with a colon\ntask_identifier: ghost\n",
+			),
 			0o600,
 		)).To(Succeed())
 		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
@@ -250,12 +252,16 @@ var _ = Describe("Archive scan", func() {
 		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
 		Expect(os.WriteFile(
 			filepath.Join(archiveDir, "Block.md"),
-			[]byte("---\ndescription: |\n  first line\n  second line\ntask_identifier: task-block\nbad: [unclosed\n---\nBody\n"),
+			[]byte(
+				"---\ndescription: |\n  first line\n  second line\ntask_identifier: task-block\nbad: [unclosed\n---\nBody\n",
+			),
 			0o600,
 		)).To(Succeed())
 		Expect(os.WriteFile(
 			filepath.Join(archiveDir, "Wrapped.md"),
-			[]byte("---\ndescription: a long scalar\n  wrapped continuation\ntask_identifier: task-wrap\nstatus: sideways\n---\nBody\n"),
+			[]byte(
+				"---\ndescription: a long scalar\n  wrapped continuation\ntask_identifier: task-wrap\nstatus: sideways\n---\nBody\n",
+			),
 			0o600,
 		)).To(Succeed())
 		Expect(index.Build(ctx, storageForArchiveTest())).To(Succeed())
@@ -307,7 +313,10 @@ var _ = Describe("Archive table determinism", func() {
 		otherFirst := entryAt("12/01", "Other", "id-1", "completed")
 		otherSecond := entryAt("12/02", "Other", "id-1", "completed")
 
-		full := NewIndex(Config{VaultPath: "/tmp/vault", VaultName: "test", TasksDir: "25 Tasks"}, NewNoopMetrics())
+		full := NewIndex(
+			Config{VaultPath: "/tmp/vault", VaultName: "test", TasksDir: "25 Tasks"},
+			NewNoopMetrics(),
+		)
 		full.setArchiveLocked(archiveByPathOf([]ArchiveEntry{
 			first, second, otherFirst, otherSecond,
 		}))
@@ -330,35 +339,45 @@ var _ = Describe("Archive table determinism", func() {
 			{
 				func(i *Index) { i.upsertArchiveEntry(second) },
 				func(i *Index) { i.upsertArchiveEntry(first) },
-				func(i *Index) { i.removeArchivePath(first.Path) },
+				func(i *Index) { i.RemoveArchivePath(first.Path) },
 				func(i *Index) { i.upsertArchiveEntry(first) },
 				func(i *Index) { i.upsertArchiveEntry(otherFirst) },
 				func(i *Index) { i.upsertArchiveEntry(otherSecond) },
 			},
 		}
 		for n, apply := range orders {
-			index := NewIndex(Config{VaultPath: "/tmp/vault", VaultName: "test", TasksDir: "25 Tasks"}, NewNoopMetrics())
+			index := NewIndex(
+				Config{VaultPath: "/tmp/vault", VaultName: "test", TasksDir: "25 Tasks"},
+				NewNoopMetrics(),
+			)
 			for _, step := range apply {
 				step(index)
 			}
 			Expect(tableOf(index)).To(Equal(wantTable), "order %d", n)
 			Expect(index.ArchivedEntries()).To(Equal(wantEntries), "order %d", n)
-			Expect(index.ArchiveUnreadableCount()).To(Equal(full.ArchiveUnreadableCount()), "order %d", n)
-			Expect(index.ArchiveNonTerminalCount()).To(Equal(full.ArchiveNonTerminalCount()), "order %d", n)
+			Expect(
+				index.ArchiveUnreadableCount(),
+			).To(Equal(full.ArchiveUnreadableCount()), "order %d", n)
+			Expect(
+				index.ArchiveNonTerminalCount(),
+			).To(Equal(full.ArchiveNonTerminalCount()), "order %d", n)
 		}
 	})
 
 	It("restores a shared title key to the surviving page when the later page is removed", func() {
 		first := entryAt("12/01", "Dup", "", "completed")
 		second := entryAt("12/02", "Dup", "", "completed")
-		index := NewIndex(Config{VaultPath: "/tmp/vault", VaultName: "test", TasksDir: "25 Tasks"}, NewNoopMetrics())
+		index := NewIndex(
+			Config{VaultPath: "/tmp/vault", VaultName: "test", TasksDir: "25 Tasks"},
+			NewNoopMetrics(),
+		)
 		index.upsertArchiveEntry(first)
 		index.upsertArchiveEntry(second)
 		entry, found := index.GetArchivedTask("Dup")
 		Expect(found).To(BeTrue())
 		Expect(entry.Path).To(Equal(second.Path))
 
-		index.removeArchivePath(second.Path)
+		index.RemoveArchivePath(second.Path)
 		entry, found = index.GetArchivedTask("Dup")
 		Expect(found).To(BeTrue())
 		Expect(entry.Path).To(Equal(first.Path))
@@ -367,30 +386,33 @@ var _ = Describe("Archive table determinism", func() {
 })
 
 var _ = Describe("Archive snapshot restore", func() {
-	It("restores an archive RefreshSeen entry with the archive flag and a live one without", func() {
-		index := NewIndex(Config{
-			VaultPath: "/tmp/vault",
-			VaultName: "test",
-			TasksDir:  "25 Tasks",
-			GoalsDir:  "24 Goals",
-		}, NewNoopMetrics())
-		index.installSnapshot(&IndexSnapshot{
-			Body: IndexSnapshotBody{
-				ArchiveState: ArchiveReady,
-				RefreshSeen: []IndexSnapshotPage{
-					{Dir: "25 Tasks/archive/2026/12/01", Name: "Gamma"},
-					{Dir: "25 Tasks", Name: "Alpha"},
+	It(
+		"restores an archive RefreshSeen entry with the archive flag and a live one without",
+		func() {
+			index := NewIndex(Config{
+				VaultPath: "/tmp/vault",
+				VaultName: "test",
+				TasksDir:  "25 Tasks",
+				GoalsDir:  "24 Goals",
+			}, NewNoopMetrics())
+			index.installSnapshot(&IndexSnapshot{
+				Body: IndexSnapshotBody{
+					ArchiveState: ArchiveReady,
+					RefreshSeen: []IndexSnapshotPage{
+						{Dir: "25 Tasks/archive/2026/12/01", Name: "Gamma"},
+						{Dir: "25 Tasks", Name: "Alpha"},
+					},
 				},
-			},
-		}, "")
-		_, archived := index.refreshSeen[changedPage{
-			dir: "25 Tasks/archive/2026/12/01", name: "Gamma", archive: true,
-		}]
-		Expect(archived).To(BeTrue())
-		_, live := index.refreshSeen[changedPage{dir: "25 Tasks", name: "Alpha"}]
-		Expect(live).To(BeTrue())
-		Expect(index.ArchiveState()).To(Equal(ArchiveReady))
-	})
+			}, "")
+			_, archived := index.refreshSeen[changedPage{
+				dir: "25 Tasks/archive/2026/12/01", name: "Gamma", archive: true,
+			}]
+			Expect(archived).To(BeTrue())
+			_, live := index.refreshSeen[changedPage{dir: "25 Tasks", name: "Alpha"}]
+			Expect(live).To(BeTrue())
+			Expect(index.ArchiveState()).To(Equal(ArchiveReady))
+		},
+	)
 
 	It("rejects a restored archive entry whose SourceHead is not a commit id", func() {
 		index := NewIndex(Config{
@@ -885,41 +907,44 @@ var _ = Describe("Archive gap state", func() {
 		index.mu.RUnlock()
 	})
 
-	It("bumps only the gap version, never the build generation, and caches the probe per archive generation", func() {
-		ctx := context.Background()
-		index, delta := newIndexWithGap()
-		Expect(os.Remove(delta)).To(Succeed())
-		genBefore := index.currentGeneration()
-		Expect(index.archiveGaps(ctx, TaskFilter{})).To(HaveLen(1))
-		Expect(index.currentGeneration()).To(Equal(genBefore))
-		index.mu.RLock()
-		Expect(index.archiveGapVersion).To(Equal(uint64(1)))
-		archiveGen := index.archiveGeneration
-		byPath := index.archiveByPath
-		index.mu.RUnlock()
+	It(
+		"bumps only the gap version, never the build generation, and caches the probe per archive generation",
+		func() {
+			ctx := context.Background()
+			index, delta := newIndexWithGap()
+			Expect(os.Remove(delta)).To(Succeed())
+			genBefore := index.currentGeneration()
+			Expect(index.archiveGaps(ctx, TaskFilter{})).To(HaveLen(1))
+			Expect(index.currentGeneration()).To(Equal(genBefore))
+			index.mu.RLock()
+			Expect(index.archiveGapVersion).To(Equal(uint64(1)))
+			archiveGen := index.archiveGeneration
+			byPath := index.archiveByPath
+			index.mu.RUnlock()
 
-		// Restoring the file without an archive change keeps the cached probe.
-		Expect(os.WriteFile(
-			delta,
-			[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
-			0o600,
-		)).To(Succeed())
-		Expect(index.archiveGaps(ctx, TaskFilter{})).To(HaveLen(1))
-		index.mu.RLock()
-		Expect(index.archiveGeneration).To(Equal(archiveGen))
-		index.mu.RUnlock()
+			// Restoring the file without an archive change keeps the cached probe.
+			Expect(os.WriteFile(
+				delta,
+				[]byte("---\ntask_identifier: task-delta\nstatus: in_progress\n---\n\nDelta\n"),
+				0o600,
+			)).To(Succeed())
+			Expect(index.archiveGaps(ctx, TaskFilter{})).To(HaveLen(1))
+			index.mu.RLock()
+			Expect(index.archiveGeneration).To(Equal(archiveGen))
+			index.mu.RUnlock()
 
-		// An archive change bumps archiveGeneration; the next probe sees the file
-		// is readable and clears the gap without touching the build generation.
-		index.mu.Lock()
-		index.setArchiveLocked(byPath)
-		index.mu.Unlock()
-		Expect(index.archiveGaps(ctx, TaskFilter{})).To(BeEmpty())
-		Expect(index.currentGeneration()).To(Equal(genBefore))
-		index.mu.RLock()
-		Expect(index.archiveGapVersion).To(Equal(uint64(2)))
-		index.mu.RUnlock()
-	})
+			// An archive change bumps archiveGeneration; the next probe sees the file
+			// is readable and clears the gap without touching the build generation.
+			index.mu.Lock()
+			index.setArchiveLocked(byPath)
+			index.mu.Unlock()
+			Expect(index.archiveGaps(ctx, TaskFilter{})).To(BeEmpty())
+			Expect(index.currentGeneration()).To(Equal(genBefore))
+			index.mu.RLock()
+			Expect(index.archiveGapVersion).To(Equal(uint64(2)))
+			index.mu.RUnlock()
+		},
+	)
 
 	It("throttles the archive rescan with the injected clock", func() {
 		ctx := context.Background()
@@ -1127,8 +1152,18 @@ var _ = Describe("Watch event batches", func() {
 			storageForArchiveTest(),
 			[]ops.WatchEvent{
 				{Event: "modified", Type: "task", Name: "Alpha", Path: "25 Tasks/Alpha.md"},
-				{Event: "deleted", Type: "task", Name: "Beta", Path: "25 Tasks/archive/2026/12/01/Beta.md"},
-				{Event: "created", Type: "task", Name: "Gamma", Path: "25 Tasks/archive/2026/12/01/Gamma.md"},
+				{
+					Event: "deleted",
+					Type:  "task",
+					Name:  "Beta",
+					Path:  "25 Tasks/archive/2026/12/01/Beta.md",
+				},
+				{
+					Event: "created",
+					Type:  "task",
+					Name:  "Gamma",
+					Path:  "25 Tasks/archive/2026/12/01/Gamma.md",
+				},
 			},
 			make(chan ops.WatchEvent, 1),
 			func() { rebuilt = true },
@@ -1189,9 +1224,20 @@ var _ = Describe("Watch event batches", func() {
 
 		Expect(os.Remove(beta)).To(Succeed())
 		Expect(handleChanges(
-			ctx, index, storageForArchiveTest(),
-			[]ops.WatchEvent{{Event: "deleted", Type: "task", Name: "Beta", Path: "25 Tasks/archive/2026/12/01/Beta.md"}},
-			make(chan ops.WatchEvent, 1), func() {}, nil,
+			ctx,
+			index,
+			storageForArchiveTest(),
+			[]ops.WatchEvent{
+				{
+					Event: "deleted",
+					Type:  "task",
+					Name:  "Beta",
+					Path:  "25 Tasks/archive/2026/12/01/Beta.md",
+				},
+			},
+			make(chan ops.WatchEvent, 1),
+			func() {},
+			nil,
 		)).To(BeTrue())
 		_, found := index.GetArchivedTask("task-beta")
 		Expect(found).To(BeFalse())
@@ -1203,9 +1249,20 @@ var _ = Describe("Watch event batches", func() {
 		)).To(Succeed())
 		Expect(os.Chtimes(beta, info.ModTime(), info.ModTime())).To(Succeed())
 		Expect(handleChanges(
-			ctx, index, storageForArchiveTest(),
-			[]ops.WatchEvent{{Event: "created", Type: "task", Name: "Beta", Path: "25 Tasks/archive/2026/12/01/Beta.md"}},
-			make(chan ops.WatchEvent, 1), func() {}, nil,
+			ctx,
+			index,
+			storageForArchiveTest(),
+			[]ops.WatchEvent{
+				{
+					Event: "created",
+					Type:  "task",
+					Name:  "Beta",
+					Path:  "25 Tasks/archive/2026/12/01/Beta.md",
+				},
+			},
+			make(chan ops.WatchEvent, 1),
+			func() {},
+			nil,
 		)).To(BeTrue())
 		_, found = index.GetArchivedTask("task-beta")
 		Expect(found).To(BeTrue())
@@ -1229,7 +1286,12 @@ var _ = Describe("Watch event batches", func() {
 			index,
 			storageForArchiveTest(),
 			[]ops.WatchEvent{
-				{Event: "created", Type: "task", Name: "Broken", Path: "25 Tasks/archive/2026/12/01/Broken.md"},
+				{
+					Event: "created",
+					Type:  "task",
+					Name:  "Broken",
+					Path:  "25 Tasks/archive/2026/12/01/Broken.md",
+				},
 			},
 			make(chan ops.WatchEvent, 1),
 			func() { rebuilt = true },

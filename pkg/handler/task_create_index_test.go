@@ -8,10 +8,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	libtime "github.com/bborbe/time"
@@ -20,6 +22,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/handler"
 )
 
@@ -46,6 +49,55 @@ func (d *diskWriter) WriteFile(_ context.Context, path string, content []byte) e
 	d.writes = append(d.writes, path)
 	return nil
 }
+
+func (d *diskWriter) DeleteFile(_ context.Context, path string) error {
+	if d.err != nil {
+		return d.err
+	}
+	absolute := filepath.Join(d.vaultPath, filepath.FromSlash(path))
+	if err := os.Remove(absolute); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (d *diskWriter) ListFiles(_ context.Context, glob string) ([]string, error) {
+	if d.err != nil {
+		return nil, d.err
+	}
+	var files []string
+	err := filepath.WalkDir(
+		d.vaultPath,
+		func(p string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(d.vaultPath, p)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			matched, err := filepath.Match(glob, rel)
+			if err != nil {
+				return err
+			}
+			if matched {
+				files = append(files, rel)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+var _ gitrest.Client = (*diskWriter)(nil)
 
 // The create and the write that follows it are one unit of work for every
 // caller that addresses a task by the identifier it just created — the

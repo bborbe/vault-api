@@ -332,7 +332,7 @@ func removeOneEvent(index *Index, ev ops.WatchEvent) bool {
 				return true
 			}
 			if archive {
-				index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
+				index.RemoveArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
 				return true
 			}
 		}
@@ -393,7 +393,7 @@ func applyArchiveOneEvent(
 		index.upsertArchiveEntry(entry)
 		return true
 	case archiveReadNotRegular:
-		index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
+		index.RemoveArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
 		return true
 	default:
 		glog.Warningf(

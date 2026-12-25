@@ -979,7 +979,7 @@ func gitRestHTTPClient() *http.Client {
 
 // fileWriter returns the writer every file write lands through: the vault's
 // working tree itself in local-write mode, git-rest otherwise.
-func (a *application) fileWriter() vaultapi.FileWriter {
+func (a *application) fileWriter() vaultapi.FileClient {
 	if a.LocalWrite {
 		// Say it once, at boot: a set GIT_REST_URL reads as "this instance writes
 		// through git-rest", and it is exactly what a half-finished switch to local
@@ -998,6 +998,7 @@ func (a *application) fileWriter() vaultapi.FileWriter {
 		a.GitRestURL,
 		a.gitRestSecret(),
 		gitRestHTTPClient(),
+		libtime.NewCurrentDateTime(),
 		a.gitRestOptions()...,
 	)
 }
@@ -1018,6 +1019,7 @@ func (a *application) refClient() gitrest.RefClient {
 		a.GitRestURL,
 		a.gitRestSecret(),
 		gitRestHTTPClient(),
+		libtime.NewCurrentDateTime(),
 		a.gitRestOptions()...,
 	)
 }
