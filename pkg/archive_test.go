@@ -291,7 +291,7 @@ var _ = Describe("Archive index state", func() {
 		Expect(ok).To(BeTrue())
 		_, _, gen, ok := index.QueryTaskPart(ctx, vaultapi.TaskFilter{}, 0)
 		Expect(ok).To(BeTrue())
-		Expect(gen).To(Equal(uint64(0)))
+		Expect(gen).NotTo(Equal(uint64(0)))
 		_, excluded, _ := index.QueryTasksForList(ctx, vaultapi.TaskFilter{}, nil)
 		Expect(excluded).To(ContainElement(vaultapi.ExcludedPage{
 			Vault:  "test",

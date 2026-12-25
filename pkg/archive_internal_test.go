@@ -143,8 +143,12 @@ var _ = Describe("Archive scan", func() {
 		Expect(err).To(BeNil())
 		Expect(unreadable).To(Equal(2))
 		byKey := archiveKeyMap(entries)
-		brokenEntry, ok := byKey["Broken"]
-		Expect(ok).To(BeTrue())
+		at := func(key string) ArchiveEntry {
+			idx, ok := byKey[key]
+			Expect(ok).To(BeTrue(), key)
+			return entries[idx]
+		}
+		brokenEntry := at("Broken")
 		Expect(brokenEntry.Unreadable).To(BeTrue())
 		Expect(brokenEntry.Status).To(Equal(""))
 		Expect(brokenEntry.TaskIdentifier).To(Equal(""))
@@ -153,19 +157,17 @@ var _ = Describe("Archive scan", func() {
 		))
 		Expect(brokenEntry.Path).To(Equal("25 Tasks/archive/2026/12/01/Broken.md"))
 
-		oddEntry, ok := byKey["Odd"]
-		Expect(ok).To(BeTrue())
+		oddEntry := at("Odd")
 		Expect(oddEntry.Unreadable).To(BeTrue())
 		Expect(oddEntry.Raw).NotTo(BeEmpty())
 
-		betaEntry, ok := byKey["task-beta"]
-		Expect(ok).To(BeTrue())
+		betaEntry := at("task-beta")
 		Expect(betaEntry.Unreadable).To(BeFalse())
 		Expect(betaEntry.Status).To(Equal("completed"))
 		Expect(betaEntry.TaskIdentifier).To(Equal("task-beta"))
 		Expect(betaEntry.Raw).To(BeNil())
-		Expect(byKey["Beta"].Path).To(Equal(betaEntry.Path))
-		Expect(byKey["beta"].Path).To(Equal(betaEntry.Path))
+		Expect(at("Beta").Path).To(Equal(betaEntry.Path))
+		Expect(at("beta").Path).To(Equal(betaEntry.Path))
 	})
 
 	It("resolves an unreadable entry by bytes carried only in its broken content", func() {

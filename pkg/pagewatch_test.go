@@ -378,6 +378,34 @@ var _ = Describe("ScanPageStateChanged", func() {
 		))
 	})
 
+	It("moves a page into and back out of the archive through the changed-state scan", func() {
+		write("tasks/Keep.md", "---\ntitle: Keep\nstatus: completed\n---\n\nBody\n")
+		Expect(os.MkdirAll(
+			filepath.Join(root, "tasks", "archive", "2026", "12", "01"), 0o700,
+		)).To(Succeed())
+		Expect(os.Rename(
+			filepath.Join(root, "tasks", "Keep.md"),
+			filepath.Join(root, "tasks", "archive", "2026", "12", "01", "Keep.md"),
+		)).To(Succeed())
+		gitCommitAll(root, "move into archive")
+
+		next, err := vaultapi.ScanPageStateChanged(ctx, cfg, indexedAt, prev)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next).NotTo(HaveKey("tasks/Keep.md"))
+		Expect(next).To(HaveKey("tasks/archive/2026/12/01/Keep.md"))
+
+		head := gitHead(root)
+		Expect(os.Rename(
+			filepath.Join(root, "tasks", "archive", "2026", "12", "01", "Keep.md"),
+			filepath.Join(root, "tasks", "Keep.md"),
+		)).To(Succeed())
+		gitCommitAll(root, "move back")
+		back, err := vaultapi.ScanPageStateChangedBetween(ctx, cfg, head, gitHead(root), next)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(back).To(HaveKey("tasks/Keep.md"))
+		Expect(back).NotTo(HaveKey("tasks/archive/2026/12/01/Keep.md"))
+	})
+
 	It("reports no change when the tree has not moved since the indexed head", func() {
 		next, err := vaultapi.ScanPageStateChanged(ctx, cfg, indexedAt, prev)
 		Expect(err).NotTo(HaveOccurred())

@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +21,8 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/bborbe/vault-cli/pkg/storage"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
 	"github.com/bborbe/vault-api/pkg/gitrest"
@@ -218,7 +222,11 @@ var _ = Describe("Archived task lookup and list visibility", func() {
 			bare.build()
 			bareList := bare.call(http.MethodGet, "/api/v1/tasks", "")
 			Expect(bareList.Code).To(Equal(http.StatusOK))
-			Expect(list.Body.String()).To(Equal(bareList.Body.String()))
+			// index_age_seconds is a wall-clock reading, so compare the bodies with
+			// that one field normalized; every other byte must match.
+			Expect(normalizedListBody(list.Body.Bytes())).To(
+				Equal(normalizedListBody(bareList.Body.Bytes())),
+			)
 
 			fixture.writeArchived(
 				"2026/12/01",
@@ -615,6 +623,18 @@ var _ = Describe("Archive not ready blocks every identifier write", func() {
 		Expect(fixture.decode(recorder)["error"]).To(Equal("index_not_fresh"))
 	})
 })
+
+// normalizedListBody decodes a list body and replaces the wall-clock
+// index_age_seconds with a fixed value, so two responses built at different
+// instants can still be compared byte-for-byte on everything else.
+func normalizedListBody(body []byte) string {
+	var decoded map[string]any
+	Expect(json.Unmarshal(body, &decoded)).To(Succeed())
+	delete(decoded, "index_age_seconds")
+	normalized, err := json.Marshal(decoded)
+	Expect(err).NotTo(HaveOccurred())
+	return string(normalized)
+}
 
 func newAttachedArchiveRouter(
 	ctx context.Context,
@@ -1021,5 +1041,78 @@ var _ = Describe("Archived write refusals and incomplete list answers", func() {
 		Expect(recorder.Body.String()).To(ContainSubstring("Alpha"))
 		Expect(recorder.Body.String()).To(ContainSubstring("Delta.md"))
 		Expect(recorder.Body.String()).To(ContainSubstring("archived page could not be read"))
+	})
+})
+
+var _ = Describe("Archived committed read", func() {
+	It("serves an archived page from the requested ref", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-archived-ref")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		tasksDir := filepath.Join(vaultPath, "25 Tasks")
+		Expect(os.MkdirAll(tasksDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "24 Goals"), 0o700)).To(Succeed())
+		runGit := func(args ...string) string {
+			cmd := exec.Command("git", append([]string{"-C", vaultPath}, args...)...)
+			out, gitErr := cmd.CombinedOutput()
+			Expect(gitErr).To(BeNil(), "git %v: %s", args, string(out))
+			return strings.TrimSpace(string(out))
+		}
+		runGit("init", "-q")
+		runGit("config", "user.email", "test@example.invalid")
+		runGit("config", "user.name", "test")
+		archiveDir := filepath.Join(tasksDir, "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		archiveFile := filepath.Join(archiveDir, "Beta.md")
+		writeBeta := func(body string) {
+			Expect(os.WriteFile(
+				archiveFile,
+				[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\n"+body+"\n"),
+				0o600,
+			)).To(Succeed())
+		}
+		writeBeta("First")
+		runGit("add", ".")
+		runGit("commit", "-q", "-m", "first")
+		first := runGit("rev-parse", "HEAD")
+		writeBeta("Second")
+		runGit("add", ".")
+		runGit("commit", "-q", "-m", "second")
+
+		storageConfig := storage.DefaultConfig()
+		storageConfig.TasksDir = "25 Tasks"
+		storageConfig.GoalsDir = "24 Goals"
+		store := storage.NewPageStorage(storageConfig)
+		index := vaultapi.NewIndex(vaultapi.Config{
+			VaultPath: vaultPath,
+			VaultName: "test",
+			TasksDir:  "25 Tasks",
+			GoalsDir:  "24 Goals",
+		}, vaultapi.NewNoopMetrics())
+		Expect(index.Build(ctx, store)).To(Succeed())
+		router := handler.NewHandler(
+			ctx, index, store, "test-secret", vaultPath, "25 Tasks", "test",
+			&fakeWriter{}, libtime.NewCurrentDateTime(), &recordingPublisher{},
+			&fakeRefClient{}, nil,
+		)
+		read := func(ref string) (int, map[string]any) {
+			request := httptest.NewRequest(
+				http.MethodGet, "/api/v1/tasks/task-beta?ref="+ref, nil,
+			)
+			request.Header.Set("X-Gateway-Secret", "test-secret")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+			var body map[string]any
+			Expect(json.Unmarshal(recorder.Body.Bytes(), &body)).To(Succeed())
+			return recorder.Code, body
+		}
+
+		code, body := read(first)
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(body["body"]).To(Equal("First\n"))
+		code, body = read("HEAD")
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(body["body"]).To(Equal("Second\n"))
 	})
 })

@@ -223,34 +223,46 @@ func (e *emitter) emitTombstone(
 		return e.tombstoneOldKey(ctx, change, oldHead, task.TaskIdentifier)
 	}
 	if archived, moved := archivedAdded[task.TaskIdentifier]; moved {
-		if taskIsTerminal(task) || !archived.terminal {
-			return nil
-		}
-		// Moved and finished in the same commit: re-read the archived page and
-		// publish its final state once, so the compacted view replaces its
-		// non-terminal entry instead of keeping a ghost entry the archived page
-		// (read-only) could never clear.
-		content, err := e.differ.ReadAt(ctx, newHead, archived.path)
-		if err != nil {
-			return errors.Wrapf(
-				ctx, err, "read added archive page %s failed", archived.path,
-			)
-		}
-		finalTask, err := e.taskFromContent(ctx, archived.path, content)
-		if err != nil {
-			return errors.Wrapf(
-				ctx, err, "parse added archive page %s failed", archived.path,
-			)
-		}
-		if err := e.publisher.PublishChanged(ctx, finalTask); err != nil {
-			return errors.Wrapf(
-				ctx, err, "publish final state of moved task %s failed", change.Path,
-			)
-		}
-		return nil
+		return e.publishMovedFinalState(ctx, change, newHead, task, archived)
 	}
 	if err := e.publisher.PublishDeleted(ctx, task.TaskIdentifier); err != nil {
 		return errors.Wrapf(ctx, err, "publish %s %s failed", change.Status, change.Path)
+	}
+	return nil
+}
+
+// publishMovedFinalState publishes the one final event for a page moved into
+// the archive and finished in the same commit: re-read the archived page and
+// publish its terminal state once, so the compacted view replaces its
+// non-terminal entry instead of keeping a ghost entry the archived page
+// (read-only) could never clear. A move of an already-terminal page, or of a
+// page still open, publishes nothing.
+func (e *emitter) publishMovedFinalState(
+	ctx context.Context,
+	change Change,
+	newHead string,
+	task lib.Task,
+	archived archivedAdd,
+) error {
+	if taskIsTerminal(task) || !archived.terminal {
+		return nil
+	}
+	content, err := e.differ.ReadAt(ctx, newHead, archived.path)
+	if err != nil {
+		return errors.Wrapf(
+			ctx, err, "read added archive page %s failed", archived.path,
+		)
+	}
+	finalTask, err := e.taskFromContent(ctx, archived.path, content)
+	if err != nil {
+		return errors.Wrapf(
+			ctx, err, "parse added archive page %s failed", archived.path,
+		)
+	}
+	if err := e.publisher.PublishChanged(ctx, finalTask); err != nil {
+		return errors.Wrapf(
+			ctx, err, "publish final state of moved task %s failed", change.Path,
+		)
 	}
 	return nil
 }

@@ -144,7 +144,7 @@ type Index struct {
 	// the archive lookup table and its counts, published alongside the task rows.
 	// They are plain data so a later snapshot can persist them. Guarded by mu.
 	archiveState       ArchiveState
-	archiveByID        map[string]ArchiveEntry
+	archiveByID        map[string]int
 	archiveUnreadable  int
 	archiveNonTerminal int
 	// archiveByPath is the archive source table (one entry per page path);
@@ -526,7 +526,7 @@ func NewIndex(cfg Config, metrics Metrics) *Index {
 		clock:         libtime.NewCurrentDateTime(),
 		archiveState:  ArchiveNotLoaded,
 		archiveByPath: map[string]ArchiveEntry{},
-		archiveByID:   map[string]ArchiveEntry{},
+		archiveByID:   map[string]int{},
 	}
 }
 
@@ -937,7 +937,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.archiveUnreadable = len(i.archiveUnreadableList)
 	i.archiveNonTerminal = len(i.archiveNonTerminalList)
 	i.verifiedAt = time.Now()
-	i.builtAt = i.verifiedAt
+	i.builtAt = i.clock.Now().Time()
 	i.head = snap.head
 	i.indexedHead = snap.head
 	i.built = true
@@ -2664,13 +2664,15 @@ func (i *Index) queryOwnTasksWithGeneration(
 	archiveReady := i.archiveState == ArchiveReady
 	i.mu.RUnlock()
 	if !archiveReady {
-		return items, age, 0
+		// Live rows stay served and the archive gap is named in excluded/warnings;
+		// the generation stays real so a cached part is not invalidated for a gap
+		// that does not change its rows (spec 003 Desired Behavior 4).
+		return items, age, gen
 	}
 	if len(entries) > 0 {
 		archived, failed, complete := i.archiveListItems(ctx, entries, filter)
 		items = append(items, archived...)
-		if len(failed) > 0 || !complete {
-			// No generation is reported for a row set missing an archived row.
+		if (len(failed) > 0 || !complete) && ctx.Err() != nil {
 			return items, age, 0
 		}
 	}
@@ -3776,26 +3778,47 @@ func (i *Index) GetAttachedTask(
 	id string,
 ) (TaskItem, Config, string, bool) {
 	extras := i.attachedIndexes()
-	liveInvalid := ""
-	var liveInvalidCfg Config
+	if item, cfg, invalid, found := attachedLiveTask(extras, id); found || invalid != "" {
+		return item, cfg, invalid, found
+	}
+	return attachedArchivedTask(ctx, extras, id)
+}
+
+// attachedLiveTask resolves id against the attached vaults' live rows in attach
+// order. invalid carries the first frontmatter verdict so a caller never sees a
+// broken live page as free.
+func attachedLiveTask(extras []*Index, id string) (TaskItem, Config, string, bool) {
+	invalid := ""
+	var invalidCfg Config
 	for _, extra := range extras {
-		item, found, invalid := extra.GetTask(id)
+		item, found, verdict := extra.GetTask(id)
 		if found {
 			return item, extra.cfg, "", true
 		}
-		if invalid != "" && liveInvalid == "" {
-			liveInvalid = invalid
-			liveInvalidCfg = extra.cfg
+		if verdict != "" && invalid == "" {
+			invalid, invalidCfg = verdict, extra.cfg
 		}
 	}
-	if liveInvalid != "" {
-		return TaskItem{}, liveInvalidCfg, liveInvalid, false
+	if invalid != "" {
+		return TaskItem{}, invalidCfg, invalid, false
 	}
-	archiveMiss := ""
+	return TaskItem{}, Config{}, "", false
+}
+
+// attachedArchivedTask resolves id against the attached vaults' archive tables.
+// A vault whose archive is not ready, or a matching archived page that is
+// unreadable or cannot be read, is a fail-closed miss with a reason rather than
+// a silent "not found".
+func attachedArchivedTask(
+	ctx context.Context,
+	extras []*Index,
+	id string,
+) (TaskItem, Config, string, bool) {
+	miss := ""
 	for _, extra := range extras {
 		if extra.ArchiveState() != ArchiveReady {
-			if archiveMiss == "" {
-				archiveMiss = "archive_index_unavailable"
+			if miss == "" {
+				miss = "archive_index_unavailable"
 			}
 			continue
 		}
@@ -3804,20 +3827,20 @@ func (i *Index) GetAttachedTask(
 			continue
 		}
 		if entry.Unreadable {
-			if archiveMiss == "" {
-				archiveMiss = "unreadable frontmatter"
+			if miss == "" {
+				miss = "unreadable frontmatter"
 			}
 			continue
 		}
 		if item, ok := extra.archivedTaskItemFromEntry(ctx, entry); ok {
 			return item, extra.cfg, "", true
 		}
-		if archiveMiss == "" {
-			archiveMiss = "the archived page could not be read"
+		if miss == "" {
+			miss = "the archived page could not be read"
 		}
 	}
-	if archiveMiss != "" {
-		return TaskItem{}, Config{}, archiveMiss, false
+	if miss != "" {
+		return TaskItem{}, Config{}, miss, false
 	}
 	return TaskItem{}, Config{}, "", false
 }

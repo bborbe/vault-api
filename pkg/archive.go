@@ -440,11 +440,11 @@ func archiveSortedEntries(byPath map[string]ArchiveEntry) []ArchiveEntry {
 // place lookup keys are built — the scan, the refresh, the watch path and the
 // snapshot restore all go through archiveDerived — so any order of upserts and
 // removes produces the same table as a full scan.
-func archiveKeyMap(entries []ArchiveEntry) map[string]ArchiveEntry {
-	byID := make(map[string]ArchiveEntry, len(entries)*4)
-	for _, entry := range entries {
+func archiveKeyMap(entries []ArchiveEntry) map[string]int {
+	byID := make(map[string]int, len(entries)*4)
+	for idx, entry := range entries {
 		for _, key := range archiveKeys(entry) {
-			byID[key] = entry
+			byID[key] = idx
 		}
 	}
 	return byID
@@ -457,7 +457,7 @@ func archiveKeyMap(entries []ArchiveEntry) map[string]ArchiveEntry {
 // per-request map build or sort.
 func archiveDerived(byPath map[string]ArchiveEntry) (
 	entries []ArchiveEntry,
-	byID map[string]ArchiveEntry,
+	byID map[string]int,
 	unreadable, nonTerminal []ArchiveEntry,
 ) {
 	entries = archiveSortedEntries(byPath)
@@ -515,8 +515,18 @@ func (i *Index) ArchiveState() ArchiveState {
 func (i *Index) GetArchivedTaskByKey(id string) (ArchiveEntry, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	entry, ok := i.archiveByID[id]
-	return entry, ok
+	return i.archivedEntryByKeyLocked(id)
+}
+
+// archivedEntryByKeyLocked resolves one key against the derived key map, which
+// stores a position into the immutable sorted entries slice rather than copying
+// the entry for every key (four keys per archived page). The caller holds mu.
+func (i *Index) archivedEntryByKeyLocked(id string) (ArchiveEntry, bool) {
+	idx, ok := i.archiveByID[id]
+	if !ok || idx < 0 || idx >= len(i.archiveEntries) {
+		return ArchiveEntry{}, false
+	}
+	return i.archiveEntries[idx], true
 }
 
 // GetArchivedTask resolves one archived page by identifier, title or slug. An
@@ -528,7 +538,7 @@ func (i *Index) GetArchivedTaskByKey(id string) (ArchiveEntry, bool) {
 func (i *Index) GetArchivedTask(id string) (ArchiveEntry, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	if entry, ok := i.archiveByID[id]; ok {
+	if entry, ok := i.archivedEntryByKeyLocked(id); ok {
 		return entry, true
 	}
 	if id == "" || i.archiveUnreadable == 0 {
