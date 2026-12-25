@@ -167,7 +167,7 @@ func TestBuildPeakAllocation(t *testing.T) {
 	if buildErr != nil {
 		t.Fatalf("measured build: %v", buildErr)
 	}
-	items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+	items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 	if len(items) != fixturePages {
 		t.Fatalf("indexed %d tasks, want %d", len(items), fixturePages)
 	}

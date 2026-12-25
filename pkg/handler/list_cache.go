@@ -518,7 +518,13 @@ func writeCachedTaskList(
 	// reaches the cache: the key then carries no raw request text, and the
 	// cached fragment is a response built by json.Marshal, never echoed input.
 	key := url.QueryEscape(taskListCacheKey(query, filter))
-	excluded := index.ExcludedTasks(vaultValues(query))
+	// The build may run on a shared flight goroutine or fill the generation-keyed
+	// cache, so it must not inherit the leader request's cancellation: a
+	// cancelled leader would otherwise drop archived rows from a body that is
+	// then cached for every later request, or clear the recorded archive-gap
+	// signature and bump the generation.
+	buildCtx := context.WithoutCancel(ctx)
+	excluded := index.ListExcluded(buildCtx, filter, vaultValues(query))
 	versions := index.TaskPartVersions()
 	cache.retain(versions)
 	fragments := make([][]byte, 0, len(versions))
@@ -526,13 +532,13 @@ func writeCachedTaskList(
 	var age int64
 	for pos, version := range versions {
 		age = max(age, version.AgeSeconds)
-		partKey := taskPartCacheKey(key, pos)
+		partKey := taskPartCacheKey(key, pos, version.GapVersion)
 		body, count, partAge, ok := cache.getOrBuild(
 			ctx,
 			partKey,
 			vaultapi.NewListVersion(version.Generation),
 			func() ([]byte, int, uint64, int64, bool) {
-				tasks, indexes, partAge, gen, ok := index.TaskPartRows(filter, pos)
+				tasks, indexes, partAge, gen, ok := index.TaskPartRows(buildCtx, filter, pos)
 				if !ok {
 					return nil, 0, 0, 0, false
 				}
@@ -554,8 +560,14 @@ func writeCachedTaskList(
 			if ctx.Err() != nil {
 				return
 			}
-			items, _, queryAge := index.QueryTasks(filter)
-			writeTaskList(w, index, items, excluded, queryAge, fields)
+			// The task list never answers 503 because of the archive: spec 003
+			// Desired Behavior 4 limits the closed answer to an id lookup and a
+			// create/reopen, and the constraints keep the live task path untouched.
+			// An archive gap is named in excluded/warnings instead.
+			items, listExcluded, queryAge := index.QueryTasksForList(
+				buildCtx, filter, vaultValues(query),
+			)
+			writeTaskList(w, index, items, listExcluded, queryAge, fields)
 			return
 		}
 		age = max(age, partAge)
@@ -568,8 +580,8 @@ func writeCachedTaskList(
 // taskPartCacheKey is the cache key of one index's part of a query. The key
 // carries the part's position because two indexes may share a VaultName and
 // the position is the only stable identity.
-func taskPartCacheKey(key string, pos int) string {
-	return key + "\x00" + strconv.Itoa(pos)
+func taskPartCacheKey(key string, pos int, gapVersion uint64) string {
+	return key + "\x00g" + strconv.FormatUint(gapVersion, 10) + "\x00" + strconv.Itoa(pos)
 }
 
 // taskRowCacheKey names the row cache for one index position and projection.

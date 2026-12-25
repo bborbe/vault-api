@@ -6,6 +6,7 @@ package vaultapi_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -180,5 +181,107 @@ var _ = Describe("GitDiffer", func() {
 		Expect(changes).To(Equal([]vaultapi.Change{
 			{Path: "25 Tasks/Käse Task.md", Status: vaultapi.ChangeModified},
 		}))
+	})
+
+	It(
+		"publishes no event for a real move commit into the archive and one upsert for the move back",
+		func() {
+			publisher := &fakePublisher{}
+			emitter := vaultapi.NewEmitter(vaultapi.Config{
+				VaultPath: vaultPath,
+				VaultName: "private-personal",
+				TasksDir:  "25 Tasks",
+				GoalsDir:  "24 Goals",
+			}, differ, publisher)
+			content := "---\ntask_identifier: 11111111-2222-3333-4444-555555555555\nstatus: completed\n---\n# Probe\n"
+			write("25 Tasks/Probe Task.md", content)
+			beforeMove := commit("add finished probe")
+
+			Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks/Probe Task.md"))).To(Succeed())
+			write("25 Tasks/archive/2026/12/15/Probe Task.md", content)
+			afterMove := commit("archive probe")
+			Expect(emitter.Emit(ctx, beforeMove, afterMove)).To(Succeed())
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+
+			Expect(os.Remove(
+				filepath.Join(vaultPath, "25 Tasks/archive/2026/12/15/Probe Task.md"),
+			)).To(Succeed())
+			write(
+				"25 Tasks/Probe Task.md",
+				"---\ntask_identifier: 11111111-2222-3333-4444-555555555555\nstatus: in_progress\n---\n# Reopened\n",
+			)
+			afterReopen := commit("reopen probe")
+			Expect(emitter.Emit(ctx, afterMove, afterReopen)).To(Succeed())
+			Expect(publisher.deleted).To(BeEmpty())
+			Expect(publisher.changed).To(HaveLen(1))
+			Expect(string(publisher.changed[0].Content)).To(Equal("# Reopened\n"))
+		},
+	)
+})
+
+var _ = Describe("GitDiffer ReadManyAt", func() {
+	It("reads several paths at one head in one batch and fails on a missing path", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-batch-read")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(vaultPath, "25 Tasks", "A.md"), []byte("alpha\n"), 0o600,
+		)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(vaultPath, "25 Tasks", "B.md"), []byte("beta\n"), 0o600,
+		)).To(Succeed())
+		initGitRepo(vaultPath)
+		commitAll(vaultPath, "seed")
+		head := vaultapi.ResolveHead(vaultPath)
+		Expect(head).NotTo(BeEmpty())
+
+		batch, ok := vaultapi.NewGitDiffer(vaultPath).(vaultapi.BatchReader)
+		Expect(ok).To(BeTrue())
+		contents, err := batch.ReadManyAt(ctx, head, []string{"25 Tasks/A.md", "25 Tasks/B.md"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(contents["25 Tasks/A.md"])).To(Equal("alpha\n"))
+		Expect(string(contents["25 Tasks/B.md"])).To(Equal("beta\n"))
+
+		_, err = batch.ReadManyAt(ctx, head, []string{"25 Tasks/Missing.md"})
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, vaultapi.ErrNotAtRef)).To(BeTrue(), "err=%v", err)
+
+		// Two spaces in the path must still classify as a missing path.
+		_, err = batch.ReadManyAt(ctx, head, []string{"25 Tasks/archive/2026/12/01/Missing Page.md"})
+		Expect(errors.Is(err, vaultapi.ErrNotAtRef)).To(BeTrue(), "err=%v", err)
+
+		// A directory path is a tree object, not a blob.
+		_, err = batch.ReadManyAt(ctx, head, []string{"25 Tasks"})
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, vaultapi.ErrNotAtRef)).To(BeFalse(), "err=%v", err)
+
+		// An empty path list is a no-op, not an error.
+		empty, err := batch.ReadManyAt(ctx, head, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(empty).To(BeEmpty())
+	})
+
+	It("falls back to ReadAt for a path containing a newline", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-batch-newline")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o700)).To(Succeed())
+		path := "25 Tasks/New\nLine.md"
+		Expect(os.WriteFile(
+			filepath.Join(vaultPath, "25 Tasks", "New\nLine.md"), []byte("newline\n"), 0o600,
+		)).To(Succeed())
+		initGitRepo(vaultPath)
+		commitAll(vaultPath, "seed")
+		head := vaultapi.ResolveHead(vaultPath)
+
+		batch, ok := vaultapi.NewGitDiffer(vaultPath).(vaultapi.BatchReader)
+		Expect(ok).To(BeTrue())
+		contents, err := batch.ReadManyAt(ctx, head, []string{path})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(contents[path])).To(Equal("newline\n"))
 	})
 })

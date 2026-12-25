@@ -104,7 +104,7 @@ var _ = Describe("ChangedSet", func() {
 		write("25 Tasks/Gamma.md", "---\ntitle: Gamma\n---\n") // untracked
 		write("25 Tasks/Alpha.md", "---\ntitle: Alpha\nstatus: next\n---\n")
 
-		pages, err := ChangedSet(ctx, vaultPath, base, []string{"25 Tasks"})
+		pages, err := ChangedSet(ctx, vaultPath, base, "25 Tasks", []string{"25 Tasks"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(pages)).To(ConsistOf(
 			"25 Tasks/Alpha",
@@ -117,7 +117,7 @@ var _ = Describe("ChangedSet", func() {
 		base := commit("base")
 		git("mv", "25 Tasks/Alpha.md", "25 Tasks/AlphaRenamed.md")
 
-		pages, err := ChangedSet(ctx, vaultPath, base, []string{"25 Tasks"})
+		pages, err := ChangedSet(ctx, vaultPath, base, "25 Tasks", []string{"25 Tasks"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(pages)).To(ConsistOf(
 			"25 Tasks/Alpha",
@@ -128,7 +128,7 @@ var _ = Describe("ChangedSet", func() {
 	It("reports nothing when the tree has not moved since the base", func() {
 		base := commit("base")
 
-		pages, err := ChangedSet(ctx, vaultPath, base, []string{"25 Tasks"})
+		pages, err := ChangedSet(ctx, vaultPath, base, "25 Tasks", []string{"25 Tasks"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pages).To(BeEmpty())
 	})
@@ -138,13 +138,13 @@ var _ = Describe("ChangedSet", func() {
 		write("25 Tasks/Notes.txt", "not a page")
 		write("50 Knowledge Base/Other.md", "---\ntitle: Other\n---\n")
 
-		pages, err := ChangedSet(ctx, vaultPath, base, []string{"25 Tasks"})
+		pages, err := ChangedSet(ctx, vaultPath, base, "25 Tasks", []string{"25 Tasks"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pages).To(BeEmpty())
 	})
 
 	It("refuses an empty base with ErrNoIndexedHead", func() {
-		_, err := ChangedSet(ctx, vaultPath, "", []string{"25 Tasks"})
+		_, err := ChangedSet(ctx, vaultPath, "", "25 Tasks", []string{"25 Tasks"})
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
 	})
 })
@@ -208,7 +208,7 @@ var _ = Describe("ChangedSetBetween", func() {
 		write("25 Tasks/Alpha.md", "---\ntitle: Alpha\nstatus: next\n---\n")
 		write("25 Tasks/Gamma.md", "---\ntitle: Gamma\n---\n")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, "25 Tasks", []string{"25 Tasks"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(pages)).To(ConsistOf("25 Tasks/Beta"))
 	})
@@ -218,7 +218,7 @@ var _ = Describe("ChangedSetBetween", func() {
 		git("mv", "25 Tasks/Alpha.md", "25 Tasks/AlphaRenamed.md")
 		head := commit("rename")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, "25 Tasks", []string{"25 Tasks"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(pages)).To(ConsistOf(
 			"25 Tasks/Alpha",
@@ -231,7 +231,7 @@ var _ = Describe("ChangedSetBetween", func() {
 		Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks", "Alpha.md"))).To(Succeed())
 		head := commit("delete")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, "25 Tasks", []string{"25 Tasks"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(pages)).To(ConsistOf("25 Tasks/Alpha"))
 	})
@@ -240,7 +240,7 @@ var _ = Describe("ChangedSetBetween", func() {
 		base := commit("base")
 		write("25 Tasks/Beta.md", "---\ntitle: Beta\n---\n")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, base, []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, base, "25 Tasks", []string{"25 Tasks"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pages).To(BeEmpty())
 	})
@@ -251,7 +251,7 @@ var _ = Describe("ChangedSetBetween", func() {
 		write("50 Knowledge Base/Other.md", "---\ntitle: Other\n---\n")
 		head := commit("outside")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, "25 Tasks", []string{"25 Tasks"})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pages).To(BeEmpty())
 	})
@@ -259,11 +259,11 @@ var _ = Describe("ChangedSetBetween", func() {
 	It("refuses empty or invalid heads with ErrNoIndexedHead", func() {
 		base := commit("base")
 
-		_, err := ChangedSetBetween(ctx, vaultPath, "", base, []string{"25 Tasks"})
+		_, err := ChangedSetBetween(ctx, vaultPath, "", base, "25 Tasks", []string{"25 Tasks"})
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
-		_, err = ChangedSetBetween(ctx, vaultPath, base, "", []string{"25 Tasks"})
+		_, err = ChangedSetBetween(ctx, vaultPath, base, "", "25 Tasks", []string{"25 Tasks"})
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
-		_, err = ChangedSetBetween(ctx, vaultPath, "not-a-sha", base, []string{"25 Tasks"})
+		_, err = ChangedSetBetween(ctx, vaultPath, "not-a-sha", base, "25 Tasks", []string{"25 Tasks"})
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
 	})
 })
@@ -591,7 +591,7 @@ var _ = Describe("RefreshChanged", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(stderrors.Is(err, context.Canceled)).To(BeTrue())
 
-		items, _, _ := index.QueryTasks(TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("next"))
 	})
@@ -628,7 +628,7 @@ var _ = Describe("RefreshChanged", func() {
 		_, _, err = index.RefreshChanged(ctx, store)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(index.PendingRefresh()).To(BeFalse())
-		items, _, _ := index.QueryTasks(TaskFilter{})
+		items, _, _ := index.QueryTasks(context.Background(), TaskFilter{})
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Status).To(Equal("next"))
 	})

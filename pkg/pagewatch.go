@@ -18,7 +18,6 @@ import (
 
 	"github.com/bborbe/errors"
 	"github.com/bborbe/vault-cli/pkg/storage"
-	"github.com/golang/glog"
 )
 
 // PageState is a per-file change signal for one vault's page directories: each
@@ -124,6 +123,11 @@ func scanPageState(ctx context.Context, cfg Config, hint int) (PageState, error)
 		if err := scanPageDirState(ctx, state, cfg.VaultPath, dir); err != nil {
 			return nil, err
 		}
+		if dir == cfg.TasksDir {
+			if _, err := scanArchivePages(ctx, state, cfg.VaultPath, dir, nil); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return state, nil
 }
@@ -215,6 +219,17 @@ func ScanPageStateAndFingerprint(
 		if part.MaxModTime.After(fp.MaxModTime) {
 			fp.MaxModTime = part.MaxModTime
 		}
+		if dir == cfg.TasksDir {
+			archivePart, err := scanArchivePages(ctx, state, cfg.VaultPath, dir, names)
+			if err != nil {
+				return nil, Fingerprint{}, err
+			}
+			fp.Count += archivePart.Count
+			fp.TotalSize += archivePart.TotalSize
+			if archivePart.MaxModTime.After(fp.MaxModTime) {
+				fp.MaxModTime = archivePart.MaxModTime
+			}
+		}
 	}
 	if fp.Count > 0 {
 		fp.NameHash = names.Sum64()
@@ -236,7 +251,7 @@ func ScanPageStateChanged(
 	indexedHead string,
 	prev PageState,
 ) (PageState, error) {
-	pages, err := ChangedSet(ctx, cfg.VaultPath, indexedHead, pageDirs(cfg))
+	pages, err := ChangedSet(ctx, cfg.VaultPath, indexedHead, cfg.TasksDir, pageDirs(cfg))
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +270,9 @@ func ScanPageStateChangedBetween(
 	toHead string,
 	prev PageState,
 ) (PageState, error) {
-	pages, err := ChangedSetBetween(ctx, cfg.VaultPath, fromHead, toHead, pageDirs(cfg))
+	pages, err := ChangedSetBetween(
+		ctx, cfg.VaultPath, fromHead, toHead, cfg.TasksDir, pageDirs(cfg),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -486,48 +503,95 @@ func ApplyPageChange(
 	store storage.PageStorage,
 	change PageChange,
 ) bool {
-	dir, kind, ok := index.pageDirKind(change.Path)
-	if !ok {
+	return ApplyPageChanges(ctx, index, store, []PageChange{change})
+}
+
+// ApplyPageChanges applies one tick's page changes to an attached vault's index
+// through ONE refresh batch, as applyChangedWork does for the changed-set
+// refresh: every archive change of the tick is committed together, so a bulk
+// archive move of N pages rebuilds the derived archive table once instead of N
+// times (1,000 moved pages on 40,000 archived entries: one 40k-entry rebuild,
+// not 1,000). It returns false when any change could not be applied; the caller
+// then falls back to a full rebuild.
+func ApplyPageChanges(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	changes []PageChange,
+) bool {
+	batch := index.newRefreshBatch()
+	ok := true
+	for _, change := range changes {
+		if ctx.Err() != nil {
+			ok = false
+			break
+		}
+		if !applyOnePageChange(ctx, index, store, change, batch) {
+			ok = false
+		}
+	}
+	batch.commit()
+	return ok
+}
+
+// applyOnePageChange records one page change in the tick's batch and reports
+// whether it could be applied: an archive path is removed directly or read and
+// upserted, a live page goes through the same applyChangedPage the changed-set
+// refresh uses.
+func applyOnePageChange(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	change PageChange,
+	batch *refreshBatch,
+) bool {
+	rel := filepath.ToSlash(change.Path)
+	if index.cfg.TasksDir != "" {
+		if dateDir, name, matched := parseArchivePath(index.cfg.TasksDir, rel); matched {
+			if change.Deleted {
+				batch.removeArchive(archivePath(index.cfg.TasksDir, dateDir, name))
+				return true
+			}
+			page := changedPage{dir: dateDir, name: name, archive: true}
+			return index.applyChangedPage(ctx, store, page, batch)
+		}
+	}
+	page, matched := changedPageFor(index, change)
+	if !matched {
 		return false
 	}
 	if change.Deleted {
-		switch kind {
-		case "task":
-			// A page the index rejected has no row to remove, so the invalid
-			// bookkeeping is cleared independently of the Remove result.
-			index.RemoveTask(change.Path)
-			index.ClearInvalidTask(change.Name)
-		case "goal":
-			index.RemoveGoal(change.Path)
-			index.ClearInvalidGoal(change.Name)
-		case "topic":
-			index.RemoveTopic(change.Path)
-			index.ClearInvalidTopic(change.Name)
-		}
+		index.removeChangedPage(page, batch)
 		return true
 	}
-	page, err := store.ReadPage(ctx, index.cfg.VaultPath, dir, change.Name)
-	if err != nil {
-		glog.Warningf("attached watch: reading %q failed, rebuilding: %v", change.Name, err)
-		return false
+	return index.applyChangedPage(ctx, store, page, batch)
+}
+
+// changedPageFor maps one PageChange onto the changedPage the refresh path
+// applies: an exact archive path carries its date directory and archive flag, a
+// live page its configured directory.
+func changedPageFor(index *Index, change PageChange) (changedPage, bool) {
+	rel := filepath.ToSlash(change.Path)
+	if index.cfg.TasksDir != "" {
+		if dateDir, name, ok := parseArchivePath(index.cfg.TasksDir, rel); ok {
+			return changedPage{dir: dateDir, name: name, archive: true}, true
+		}
 	}
-	switch kind {
-	case "goal":
-		index.UpsertGoal(ctx, page)
-	case "topic":
-		index.UpsertTopic(ctx, page)
-	default:
-		// A rename's create can arrive before its delete; drop the moved-from row
-		// first so a consumer keyed by identifier sees the delete first.
-		index.RemoveTaskMovedFrom(page)
-		index.UpsertTask(ctx, page)
+	dir, _, ok := index.pageDirKind(rel)
+	if !ok {
+		return changedPage{}, false
 	}
-	return true
+	name := change.Name
+	if name == "" {
+		name = strings.TrimSuffix(filepath.Base(rel), ".md")
+	}
+	return changedPage{dir: dir, name: name}, true
 }
 
 // pageDirKind maps a vault-relative page path to the configured page directory
-// and its entity kind. A path whose directory matches none of the three is not a
-// page this index serves.
+// and its entity kind. An archive path is handled before this by
+// ApplyPageChange; a path whose directory matches none of the configured
+// directories is not a page this index serves.
 func (i *Index) pageDirKind(path string) (dir, kind string, ok bool) {
 	// Clean both sides: ScanPageState builds the path with filepath.Join (already
 	// clean), but a configured directory may carry a trailing slash or a leading

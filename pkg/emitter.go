@@ -6,12 +6,14 @@ package vaultapi
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"path/filepath"
 	"strings"
 
 	lib "github.com/bborbe/agent"
 	"github.com/bborbe/errors"
+	"github.com/bborbe/vault-cli/pkg/domain"
 	"github.com/bborbe/vault-cli/pkg/storage"
 	"github.com/golang/glog"
 
@@ -60,29 +62,75 @@ func (e *emitter) Emit(ctx context.Context, oldHead string, newHead string) erro
 	if err != nil {
 		return err
 	}
+	// A move into the archive arrives as a delete of the live path plus an add
+	// of the archive path carrying the same task identifier. The executor needs
+	// no event for a finished task moved as it was: the task is already terminal,
+	// so it is never spawned, an upsert for the archive path would re-add a dead
+	// view entry, and a tombstone per moved page would flood the task topic
+	// (36,341 moves in the agent vault). Collect the identifier, path and
+	// terminal flag of the pages added under archive/ in this diff so the
+	// matching live-path tombstone is suppressed; the archive add itself is
+	// skipped as a non-task path. Only that small record is kept — a bulk move
+	// adds tens of thousands of pages and their bodies must not stay in memory.
+	archivedAdded := map[lib.TaskIdentifier]archivedAdd{}
+	oldDeleted := map[string]deletedLive{}
+	if e.hasDeletedLiveTask(changes) {
+		var err error
+		archivedAdded, err = e.archivedAddedTasks(ctx, changes, newHead)
+		if err != nil {
+			return err
+		}
+		oldDeleted, err = e.preloadDeletedLiveTasks(ctx, changes, oldHead)
+		if err != nil {
+			return err
+		}
+	}
 	ordered := deletionsFirst(changes)
 	// Two passes: every tombstone of the batch goes out before any upsert. A
 	// tombstone published after an upsert of the same key removes that task from
 	// a compacted view — a rename (delete + add sharing one identifier), two files
 	// swapping identifiers, or an added file taking over a key another file just
 	// left would all lose a live task if the passes were interleaved per file.
+	// A moved-and-finished page's final upsert is deferred past the tombstone
+	// pass too, so no tombstone can follow it and erase it from the view.
+	movedFinal := make([]movedFinalEvent, 0)
 	for _, change := range ordered {
-		if err := e.step(ctx, change, oldHead, newHead, e.emitTombstone); err != nil {
+		if err := e.taskStep(ctx, change, oldHead, newHead, func(
+			ctx context.Context, change Change, oldHead, newHead string,
+		) error {
+			return e.emitTombstone(
+				ctx, change, oldHead, newHead, archivedAdded, oldDeleted, &movedFinal,
+			)
+		}); err != nil {
 			return err
 		}
 	}
+	for _, event := range movedFinal {
+		if err := e.publisher.PublishChanged(ctx, event.task); err != nil {
+			return errors.Wrapf(
+				ctx, err, "publish final state of moved task %s failed", event.path,
+			)
+		}
+	}
 	for _, change := range ordered {
-		if err := e.step(ctx, change, oldHead, newHead, e.emitUpsert); err != nil {
+		if err := e.taskStep(ctx, change, oldHead, newHead, e.emitUpsert); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// step runs one pass's action for one change, skipping non-task paths and
+// movedFinalEvent is one deferred final upsert for a page moved into the archive
+// and finished in the same commit; it is published after every tombstone.
+type movedFinalEvent struct {
+	path string
+	task lib.Task
+}
+
+// taskStep runs one pass's action for one change, skipping non-task paths and
 // stopping promptly on shutdown: each action publishes, which can block on the
 // broker, and draining the whole diff after cancellation helps no one.
-func (e *emitter) step(
+func (e *emitter) taskStep(
 	ctx context.Context,
 	change Change,
 	oldHead string,
@@ -98,17 +146,240 @@ func (e *emitter) step(
 	return action(ctx, change, oldHead, newHead)
 }
 
+// hasDeletedLiveTask reports whether the diff deletes a live top-level task
+// page. Only such a delete consults the archived-added identifiers, so a diff
+// that merely adds archive pages pays no git read per page.
+func (e *emitter) hasDeletedLiveTask(changes []Change) bool {
+	for _, change := range changes {
+		if change.Status == ChangeDeleted && e.isTaskPath(change.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+// archivedAdd is the small record kept for one page added under
+// <tasksDir>/archive/ in a diff: where to re-read it and whether its status is
+// terminal. The page body is not retained.
+type archivedAdd struct {
+	path     string
+	terminal bool
+}
+
+// archivedAddedTasks returns the pages added under <tasksDir>/archive/ in this
+// diff, keyed by identifier and read from newHead. A move into the archive keeps
+// the page's identifier, so a deleted live path whose identifier appears here is
+// a move, not a deletion. An unparseable archive page yields no record and
+// leaves the matching live-path tombstone in place; those are counted and
+// reported in one line after the loop, never per page.
+func (e *emitter) archivedAddedTasks(
+	ctx context.Context,
+	changes []Change,
+	newHead string,
+) (map[lib.TaskIdentifier]archivedAdd, error) {
+	paths := e.matchedArchiveAdds(changes)
+	if len(paths) == 0 {
+		return map[lib.TaskIdentifier]archivedAdd{}, nil
+	}
+	added := make(map[lib.TaskIdentifier]archivedAdd, len(paths))
+	skipped := 0
+	for start := 0; start < len(paths); start += archiveReadChunk {
+		end := min(start+archiveReadChunk, len(paths))
+		contents, err := e.readAddedArchivePages(ctx, newHead, paths[start:end])
+		if err != nil {
+			return nil, err
+		}
+		chunkSkipped, err := e.addArchiveChunk(ctx, paths[start:end], contents, added)
+		if err != nil {
+			return nil, err
+		}
+		skipped += chunkSkipped
+	}
+	if skipped > 0 {
+		glog.Warningf(
+			"skip %d added archive page(s) while matching moves at %s",
+			skipped,
+			newHead,
+		)
+	}
+	return added, nil
+}
+
+// matchedArchiveAdds returns the archive pages added in this diff whose
+// filename matches a deleted live page: only those can be a move into the
+// archive, so every other archive add pays no read. The identifier check for a
+// terminal old page still needs the archived content (a hand move may change
+// the identifier and must tombstone the old key), so the matched pages are read
+// in batches.
+func (e *emitter) matchedArchiveAdds(changes []Change) []string {
+	deletedLive := make(map[string]struct{})
+	for _, change := range changes {
+		if change.Status == ChangeDeleted && e.isTaskPath(change.Path) {
+			deletedLive[path.Base(change.Path)] = struct{}{}
+		}
+	}
+	paths := make([]string, 0, len(deletedLive))
+	for _, change := range changes {
+		if change.Status != ChangeAdded || !e.isArchivePath(change.Path) {
+			continue
+		}
+		if _, matched := deletedLive[path.Base(change.Path)]; !matched {
+			continue
+		}
+		paths = append(paths, change.Path)
+	}
+	return paths
+}
+
+// addArchiveChunk parses one chunk of added archive pages into added and
+// returns how many did not parse.
+func (e *emitter) addArchiveChunk(
+	ctx context.Context,
+	paths []string,
+	contents map[string][]byte,
+	added map[lib.TaskIdentifier]archivedAdd,
+) (int, error) {
+	skipped := 0
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		task, err := e.taskFromContent(ctx, p, contents[p])
+		if err != nil {
+			skipped++
+			continue
+		}
+		added[task.TaskIdentifier] = archivedAdd{
+			path:     p,
+			terminal: taskIsTerminal(task),
+		}
+	}
+	return skipped, nil
+}
+
+// archiveReadChunk bounds how many page bodies are held while a bulk move is
+// read, so peak memory is O(chunk) rather than O(pages).
+const archiveReadChunk = 256
+
+// deletedLive is the small record preloaded for one deleted live page: its
+// identifier and whether its old status was terminal. The body is dropped.
+type deletedLive struct {
+	id       lib.TaskIdentifier
+	terminal bool
+}
+
+// preloadDeletedLiveTasks reads the old side of every deleted live task in
+// batches when the Differ supports it, so a bulk move does not spawn one git
+// show per deleted page in the tombstone pass. Only identifier and terminal
+// flag are kept. An unparseable page is left out and the tombstone pass falls
+// back to readTask for it.
+func (e *emitter) preloadDeletedLiveTasks(
+	ctx context.Context,
+	changes []Change,
+	oldHead string,
+) (map[string]deletedLive, error) {
+	batch, ok := e.differ.(BatchReader)
+	if !ok {
+		return nil, nil
+	}
+	paths := make([]string, 0)
+	for _, change := range changes {
+		if change.Status == ChangeDeleted && e.isTaskPath(change.Path) {
+			paths = append(paths, change.Path)
+		}
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	tasks := make(map[string]deletedLive, len(paths))
+	for start := 0; start < len(paths); start += archiveReadChunk {
+		end := min(start+archiveReadChunk, len(paths))
+		contents, err := batch.ReadManyAt(ctx, oldHead, paths[start:end])
+		if err != nil {
+			return nil, errors.Wrapf(ctx, err, "read deleted live pages failed")
+		}
+		for _, p := range paths[start:end] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			task, err := e.taskFromContent(ctx, p, contents[p])
+			if err != nil {
+				continue
+			}
+			tasks[p] = deletedLive{
+				id:       task.TaskIdentifier,
+				terminal: taskIsTerminal(task),
+			}
+		}
+	}
+	return tasks, nil
+}
+
+// readAddedArchivePages reads the matched archive pages in one batch when the
+// Differ supports it, falling back to one ReadAt per page.
+func (e *emitter) readAddedArchivePages(
+	ctx context.Context,
+	newHead string,
+	paths []string,
+) (map[string][]byte, error) {
+	if batch, ok := e.differ.(BatchReader); ok {
+		contents, err := batch.ReadManyAt(ctx, newHead, paths)
+		if err != nil {
+			return nil, errors.Wrapf(ctx, err, "read added archive pages failed")
+		}
+		return contents, nil
+	}
+	contents := make(map[string][]byte, len(paths))
+	for _, p := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		content, err := e.differ.ReadAt(ctx, newHead, p)
+		if err != nil {
+			return nil, errors.Wrapf(ctx, err, "read added archive page %s failed", p)
+		}
+		contents[p] = content
+	}
+	return contents, nil
+}
+
+// taskIsTerminal reports whether a task's own frontmatter carries a terminal
+// status (completed or aborted). A move into the archive is silent only when
+// the task's last published state was already terminal: a page moved and
+// finished in the same commit needs one final event or the compacted view keeps
+// its last non-terminal state as a ghost entry.
+func taskIsTerminal(task lib.Task) bool {
+	value, ok := task.Frontmatter["status"]
+	if !ok || value == nil {
+		return false
+	}
+	status, ok := domain.NormalizeTaskStatus(fmt.Sprint(value))
+	return ok && IsTerminalStatus(string(status))
+}
+
 // emitTombstone publishes the tombstones a change implies: the identifier of a
 // deleted file, and the previous identifier of a modified file whose identifier
-// changed. An added file implies none.
+// changed. An added file implies none. A deleted live path whose identifier is
+// added under archive/ in the same diff is a move into the archive and
+// publishes nothing.
 func (e *emitter) emitTombstone(
 	ctx context.Context,
 	change Change,
 	oldHead string,
 	newHead string,
+	archivedAdded map[lib.TaskIdentifier]archivedAdd,
+	oldDeleted map[string]deletedLive,
+	movedFinal *[]movedFinalEvent,
 ) error {
 	if change.Status != ChangeDeleted && change.Status != ChangeModified {
 		return nil
+	}
+	if change.Status == ChangeDeleted {
+		if preloaded, found := oldDeleted[change.Path]; found {
+			return e.emitDeletedTombstone(
+				ctx, change, newHead, preloaded.id, preloaded.terminal, archivedAdded, movedFinal,
+			)
+		}
 	}
 	task, ok, err := e.readTask(ctx, change, oldHead, newHead)
 	if err != nil || !ok {
@@ -117,7 +388,44 @@ func (e *emitter) emitTombstone(
 	if change.Status == ChangeModified {
 		return e.tombstoneOldKey(ctx, change, oldHead, task.TaskIdentifier)
 	}
-	if err := e.publisher.PublishDeleted(ctx, task.TaskIdentifier); err != nil {
+	return e.emitDeletedTombstone(
+		ctx, change, newHead, task.TaskIdentifier, taskIsTerminal(task), archivedAdded, movedFinal,
+	)
+}
+
+// emitDeletedTombstone handles a deleted live page: a move into the archive of a
+// page already terminal publishes nothing; a page moved and finished in the same
+// commit queues one final upsert (published after the tombstone pass); anything
+// else tombstones the identifier.
+func (e *emitter) emitDeletedTombstone(
+	ctx context.Context,
+	change Change,
+	newHead string,
+	id lib.TaskIdentifier,
+	terminal bool,
+	archivedAdded map[lib.TaskIdentifier]archivedAdd,
+	movedFinal *[]movedFinalEvent,
+) error {
+	if archived, moved := archivedAdded[id]; moved {
+		if terminal || !archived.terminal {
+			return nil
+		}
+		content, err := e.differ.ReadAt(ctx, newHead, archived.path)
+		if err != nil {
+			return errors.Wrapf(
+				ctx, err, "read added archive page %s failed", archived.path,
+			)
+		}
+		finalTask, err := e.taskFromContent(ctx, archived.path, content)
+		if err != nil {
+			return errors.Wrapf(
+				ctx, err, "parse added archive page %s failed", archived.path,
+			)
+		}
+		*movedFinal = append(*movedFinal, movedFinalEvent{path: change.Path, task: finalTask})
+		return nil
+	}
+	if err := e.publisher.PublishDeleted(ctx, id); err != nil {
 		return errors.Wrapf(ctx, err, "publish %s %s failed", change.Status, change.Path)
 	}
 	return nil
@@ -241,11 +549,26 @@ func deletionsFirst(changes []Change) []Change {
 	return ordered
 }
 
+// isTaskPath reports whether path is a live top-level task page: a .md file
+// directly under tasksDir. Pages under tasksDir/archive/ (and any other nested
+// folder) are not task paths: an archive move is a storage-layout change of a
+// finished page, not a task change the executor needs.
 func (e *emitter) isTaskPath(path string) bool {
-	if !strings.HasSuffix(path, ".md") {
+	prefix := e.cfg.TasksDir + "/"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, ".md") {
 		return false
 	}
-	return strings.HasPrefix(path, e.cfg.TasksDir+"/")
+	rest := path[len(prefix):]
+	return rest != "" && !strings.Contains(rest, "/")
+}
+
+// isArchivePath reports whether path is an exact archive page under
+// tasksDir/archive/YYYY/MM/DD/<name>.md — the same layout the archive table and
+// the changed-set mapper accept. A malformed nested path is ignored everywhere,
+// so it never suppresses a tombstone.
+func (e *emitter) isArchivePath(path string) bool {
+	_, _, ok := parseArchivePath(e.cfg.TasksDir, path)
+	return ok
 }
 
 // taskFromContent mirrors the controller's own conversion, so a consumer sees the

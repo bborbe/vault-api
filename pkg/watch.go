@@ -7,6 +7,8 @@ package vaultapi
 import (
 	"context"
 	stderrors "errors"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/bborbe/vault-cli/pkg/ops"
@@ -122,7 +124,8 @@ func WatchRefresh(
 				glog.Warningf("file watcher stopped, relying on periodic resync: %v", err)
 			}
 		case ev := <-changed:
-			if !handleChange(ctx, index, store, ev, changed, requestRebuild, onHead) {
+			events := drainEvents(changed, ev, maxWatchBatch)
+			if !handleChanges(ctx, index, store, events, changed, requestRebuild, onHead) {
 				return nil
 			}
 		case <-dropped:
@@ -284,6 +287,15 @@ func applyOneEvent(
 	if dir == "" {
 		return false
 	}
+	if ev.Type == "task" {
+		dateDir, name, archive, ignored := index.taskEventPath(ev)
+		if ignored {
+			return true
+		}
+		if archive {
+			return applyArchiveOneEvent(ctx, index, dateDir, name)
+		}
+	}
 	page, err := store.ReadPage(ctx, index.cfg.VaultPath, dir, ev.Name)
 	if err != nil {
 		glog.Warningf(
@@ -314,6 +326,16 @@ func applyOneEvent(
 func removeOneEvent(index *Index, ev ops.WatchEvent) bool {
 	switch ev.Type {
 	case "task":
+		if index.cfg.TasksDir != "" && ev.Path != "" {
+			dateDir, name, archive, ignored := index.taskEventPath(ev)
+			if ignored {
+				return true
+			}
+			if archive {
+				index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
+				return true
+			}
+		}
 		// A page the index rejected has no row to remove, so the invalid
 		// bookkeeping is cleared independently of the Remove result.
 		index.RemoveTask(ev.Path)
@@ -330,6 +352,58 @@ func removeOneEvent(index *Index, ev ops.WatchEvent) bool {
 	return true
 }
 
+// taskEventPath classifies a task watcher event's vault-relative path: an exact
+// archive page yields its date directory and stem (archive=true), a nested path
+// under the tasks directory that is not an exact archive page is ignored, and a
+// live top-level page or an unknown path leaves the existing handling alone.
+func (i *Index) taskEventPath(ev ops.WatchEvent) (
+	dateDir, name string,
+	archive, ignored bool,
+) {
+	tasksDir := archiveTasksDir(i.cfg.TasksDir)
+	if tasksDir == "" || ev.Path == "" {
+		return "", "", false, false
+	}
+	rel := strings.ReplaceAll(ev.Path, "\\", "/")
+	if dateDir, name, ok := parseArchivePath(tasksDir, rel); ok {
+		return dateDir, name, true, false
+	}
+	prefix := tasksDir + "/"
+	if !strings.HasPrefix(rel, prefix) {
+		return "", "", false, false
+	}
+	if strings.Contains(strings.TrimPrefix(rel, prefix), "/") {
+		return "", "", false, true
+	}
+	return "", "", false, false
+}
+
+// applyArchiveOneEvent upserts one archived page from a filesystem event,
+// returning false when the page cannot be read so the caller falls back to the
+// changed-set refresh.
+func applyArchiveOneEvent(
+	ctx context.Context,
+	index *Index,
+	dateDir, name string,
+) bool {
+	path := filepath.Join(index.cfg.VaultPath, filepath.FromSlash(dateDir), name+".md")
+	entry, outcome := index.readArchiveEntry(ctx, dateDir, name, path)
+	switch outcome {
+	case archiveReadOK:
+		index.upsertArchiveEntry(entry)
+		return true
+	case archiveReadNotRegular:
+		index.removeArchivePath(archivePath(index.cfg.TasksDir, dateDir, name))
+		return true
+	default:
+		glog.Warningf(
+			"watch: reading archived page %q for an incremental update failed, refreshing",
+			path,
+		)
+		return false
+	}
+}
+
 // joinWatcher waits for the watcher goroutine to return. A nil channel (the
 // watcher already exited and was consumed) returns immediately.
 func joinWatcher(done <-chan error) error {
@@ -337,6 +411,133 @@ func joinWatcher(done <-chan error) error {
 		return nil
 	}
 	return <-done
+}
+
+// maxWatchBatch bounds how many queued watcher events one tick applies together,
+// so a burst is batched without starving the heartbeat or the resync ticker.
+const maxWatchBatch = 64
+
+// drainEvents collects up to max queued watcher events, starting with first, so
+// one tick's archive events share a single refresh batch (and one derived-table
+// rebuild) instead of one batch per event.
+func drainEvents(
+	changed <-chan ops.WatchEvent,
+	first ops.WatchEvent,
+	limit int,
+) []ops.WatchEvent {
+	events := make([]ops.WatchEvent, 0, limit)
+	events = append(events, first)
+	for len(events) < limit {
+		select {
+		case next := <-changed:
+			events = append(events, next)
+		default:
+			return events
+		}
+	}
+	return events
+}
+
+// handleChanges applies one tick's events: a single event keeps the one-page
+// path, a batch applies its archive events in ONE refresh batch and its live
+// events one by one, falling back to the changed-set refresh when any fails.
+func handleChanges(
+	ctx context.Context,
+	index *Index,
+	store storage.PageStorage,
+	events []ops.WatchEvent,
+	changed <-chan ops.WatchEvent,
+	requestRebuild func(),
+	onHead func(string),
+) bool {
+	if len(events) == 1 {
+		return handleChange(ctx, index, store, events[0], changed, requestRebuild, onHead)
+	}
+	archiveChanges := make([]archiveEventChange, 0, len(events))
+	applied := true
+	for _, ev := range events {
+		if ctx.Err() != nil {
+			applied = false
+			break
+		}
+		if ev.Type == "task" {
+			dateDir, name, archive, ignored := index.taskEventPath(ev)
+			if ignored {
+				continue
+			}
+			if archive {
+				archiveChanges = append(archiveChanges, archiveEventChange{
+					dateDir: dateDir,
+					name:    name,
+					deleted: ev.Event == "deleted",
+				})
+				continue
+			}
+		}
+		if !applyOneEvent(ctx, index, store, ev) {
+			applied = false
+		}
+	}
+	if len(archiveChanges) > 0 && !applyArchiveEventChanges(ctx, index, archiveChanges) {
+		applied = false
+	}
+	if applied {
+		index.Verify()
+		return true
+	}
+	if !waitQuiet(ctx, changed) {
+		return false
+	}
+	if !refreshChanged(ctx, index, store, onHead) {
+		requestRebuild()
+	}
+	return true
+}
+
+// archiveEventChange is one archive page event waiting for the tick's batch.
+type archiveEventChange struct {
+	dateDir, name string
+	deleted       bool
+}
+
+// applyArchiveEventChanges applies a tick's archive events in ONE refresh batch,
+// so a burst of moves rebuilds the derived archive table once.
+func applyArchiveEventChanges(
+	ctx context.Context,
+	index *Index,
+	changes []archiveEventChange,
+) bool {
+	batch := index.newRefreshBatch()
+	ok := true
+	for _, change := range changes {
+		if ctx.Err() != nil {
+			ok = false
+			break
+		}
+		path := archivePath(index.cfg.TasksDir, change.dateDir, change.name)
+		if change.deleted {
+			batch.removeArchive(path)
+			continue
+		}
+		filePath := filepath.Join(
+			index.cfg.VaultPath, filepath.FromSlash(change.dateDir), change.name+".md",
+		)
+		entry, outcome := index.readArchiveEntry(ctx, change.dateDir, change.name, filePath)
+		switch outcome {
+		case archiveReadOK:
+			batch.upsertArchive(entry)
+		case archiveReadNotRegular:
+			batch.removeArchive(path)
+		default:
+			glog.Warningf(
+				"watch: reading archived page %q for an incremental update failed, refreshing",
+				filePath,
+			)
+			ok = false
+		}
+	}
+	batch.commit()
+	return ok
 }
 
 // handleChange applies one filesystem event: the one page it names, and — when

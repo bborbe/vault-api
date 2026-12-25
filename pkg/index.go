@@ -140,11 +140,49 @@ type Index struct {
 	taskWarnings     int
 	goalWarnings     int
 	topicWarnings    int
+	// archiveState, archiveByID, archiveUnreadable and archiveNonTerminal are
+	// the archive lookup table and its counts, published alongside the task rows.
+	// They are plain data so a later snapshot can persist them. Guarded by mu.
+	archiveState       ArchiveState
+	archiveByID        map[string]int
+	archiveUnreadable  int
+	archiveNonTerminal int
+	// archiveByPath is the archive source table (one entry per page path);
+	// archiveByID, archiveEntries, archiveUnreadableList and
+	// archiveNonTerminalList are derived from it once per archive change (never
+	// per request). Guarded by mu.
+	archiveByPath          map[string]ArchiveEntry
+	archiveEntries         []ArchiveEntry
+	archiveUnreadableList  []ArchiveEntry
+	archiveNonTerminalList []ArchiveEntry
 	// verifiedAt is when the index was last confirmed to match the working tree:
 	// set by a successful Build, and advanced by Verify on every refresh tick that
 	// finds the HEAD unmoved. It is the index's staleness clock, so a loop that
 	// stopped running shows up as a growing age rather than a frozen one.
 	verifiedAt time.Time
+	// builtAt is when the published rows were built (set by a build and by a
+	// snapshot restore, never advanced by Verify). Git-exported archived pages
+	// stamp updated_at from it so the value does not drift on every verify tick.
+	builtAt time.Time
+	// archiveScanAttempt is when an ordinary refresh last retried the archive
+	// scan while the archive was not ready, so a permanently broken archive does
+	// not cost a scan on every tick. Guarded by mu.
+	archiveScanAttempt time.Time
+	// Archive gap state is derived, never authoritative: archiveGaps probes the
+	// archived non-terminal pages once per archiveGeneration (bumped by
+	// setArchiveLocked) and caches the failed paths, their signature
+	// (archiveGapKey) and the gap rows (archiveGapExcluded). Only a completed
+	// probe may update the cache — a cancelled pass leaves the recorded gap
+	// unchanged — and a signature change bumps archiveGapVersion, a list-cache
+	// version separate from generation, so a read can never abort an in-flight
+	// build. The list cache keys each part on generation plus gap version, so a
+	// cached part is rebuilt when a gap appears or clears. Guarded by mu.
+	archiveGeneration       uint64
+	archiveGapVersion       uint64
+	archiveGapKey           string
+	archiveGapForGeneration uint64
+	archiveGapReady         bool
+	archiveGapExcluded      []ExcludedPage
 	// built records whether the index is confirmed current: set by a successful
 	// Build or a changed-set refresh, cleared by a failed one. A failed rebuild
 	// leaves the previous data in place and clears this, so the read path keeps
@@ -497,6 +535,9 @@ func NewIndex(cfg Config, metrics Metrics) *Index {
 		taskSets:      newTaskSets(),
 		refreshStat:   map[changedPage]PageFileState{},
 		clock:         libtime.NewCurrentDateTime(),
+		archiveState:  ArchiveNotLoaded,
+		archiveByPath: map[string]ArchiveEntry{},
+		archiveByID:   map[string]int{},
 	}
 }
 
@@ -540,7 +581,11 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 		return err
 	}
 	pages := newBuildPageIndex(store)
-	result, err := i.readPages(ctx, pages, snap.root, snap.taskPages)
+	archiveSourceHead := ""
+	if snap.fromExport {
+		archiveSourceHead = snap.head
+	}
+	result, err := i.readPages(ctx, pages, snap.root, snap.taskPages, archiveSourceHead)
 	// The exported task bodies are held only for the read; dropping the set here
 	// makes the bulk of the export reclaimable as soon as the build finishes.
 	snap.taskPages = nil
@@ -557,6 +602,8 @@ func (i *Index) buildLocked(ctx context.Context, store storage.PageStorage) erro
 	// Published after the swap so a scrape never sees the new counts against
 	// the old index.
 	i.metrics.SetOpenTasks(openTasksByState(result.tasks))
+	i.metrics.SetArchiveUnreadablePages(result.archiveUnreadable)
+	i.metrics.SetArchiveNonterminalPages(result.archiveNonTerminal)
 	return nil
 }
 
@@ -630,6 +677,12 @@ func (i *Index) snapshotBeforeReads(ctx context.Context) (*buildSnapshot, error)
 	snap.taskPages = root.taskPages
 	snap.exportFailure = exportFailure
 	snap.fromExport = snap.cleanup != nil
+	// An export retry may have re-resolved HEAD and exported a newer commit; the
+	// build's head, and the SourceHead every archive entry records, is the commit
+	// that was actually exported, never the stale one resolved before the retry.
+	if snap.fromExport && root.head != "" {
+		snap.head = root.head
+	}
 	// Recorded before the reads so a build that is then abandoned still leaves
 	// the reason on the index: the abandonment is the case where an operator
 	// most needs to know the build read the live tree.
@@ -661,6 +714,11 @@ type buildResult struct {
 	topicWarnings int
 	invalidTopics map[string]string
 	topicByID     map[string]int
+
+	archiveEntries     []ArchiveEntry
+	archiveState       ArchiveState
+	archiveUnreadable  int
+	archiveNonTerminal int
 }
 
 // readPages reads the task, goal and topic pages under root into one result. A
@@ -676,6 +734,7 @@ func (i *Index) readPages(
 	pages pageindex.PageIndex,
 	root string,
 	taskPages *taskPageSet,
+	archiveSourceHead string,
 ) (*buildResult, error) {
 	result := &buildResult{}
 	err := run.CancelOnFirstErrorWait(
@@ -707,6 +766,29 @@ func (i *Index) readPages(
 				root,
 			)
 			return err
+		},
+		func(ctx context.Context) error {
+			entries, unreadable, err := i.scanArchive(ctx, root, archiveSourceHead)
+			if err != nil {
+				// An archive scan failure must not fail the build: the rest of the
+				// index keeps serving, Readiness is unaffected, and a lookup that
+				// misses the live rows fails closed because the state is unavailable.
+				glog.Warningf("archive scan failed for vault %q: %v", i.cfg.VaultName, err)
+				result.archiveState = ArchiveUnavailable
+				result.archiveEntries = nil
+				return nil
+			}
+			result.archiveEntries = entries
+			result.archiveState = ArchiveReady
+			result.archiveUnreadable = unreadable
+			nonTerminal := 0
+			for _, entry := range entries {
+				if !entry.Unreadable && !IsTerminalStatus(entry.Status) {
+					nonTerminal++
+				}
+			}
+			result.archiveNonTerminal = nonTerminal
+			return nil
 		},
 	)
 	if err != nil {
@@ -861,7 +943,12 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.invalidTopics = nonNilStringMap(result.invalidTopics)
 	i.topicWarnings = result.topicWarnings
 	i.topicByID = result.topicByID
+	i.setArchiveLocked(archiveByPathOf(result.archiveEntries))
+	i.archiveState = result.archiveState
+	i.archiveUnreadable = len(i.archiveUnreadableList)
+	i.archiveNonTerminal = len(i.archiveNonTerminalList)
 	i.verifiedAt = time.Now()
+	i.builtAt = i.clock.Now().Time()
 	i.head = snap.head
 	i.indexedHead = snap.head
 	i.built = true
@@ -1536,11 +1623,15 @@ func (i *Index) upsertTaskItem(item TaskItem) {
 	// describe the index as it stood when this write committed, not a state a
 	// concurrent upsert has since replaced.
 	counts := openTasksByState(tasks)
+	archiveUnreadable := i.archiveUnreadable
+	archiveNonTerminal := i.archiveNonTerminal
 	i.mu.Unlock()
 
 	// Published after the swap, like Build, so a scrape never sees the new counts
 	// against the old index.
 	i.metrics.SetOpenTasks(counts)
+	i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
+	i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
 	i.publishChange(stream.Event{Kind: "task", ID: item.ID, Path: item.Path, Item: item})
 }
 
@@ -1550,6 +1641,7 @@ func (i *Index) upsertTaskItem(item TaskItem) {
 // re-read of the whole vault.
 func (i *Index) RemoveTask(path string) (TaskItem, bool) {
 	i.mu.Lock()
+	i.forgetRemovedPathStatLocked(path)
 	tasks, removed, at := removeByPath(i.tasks, func(t TaskItem) string { return t.Path }, path)
 	if at < 0 {
 		i.mu.Unlock()
@@ -1568,9 +1660,13 @@ func (i *Index) RemoveTask(path string) (TaskItem, bool) {
 	i.taskByID = byID
 	i.taskSets = sets
 	counts := openTasksByState(tasks)
+	archiveUnreadable := i.archiveUnreadable
+	archiveNonTerminal := i.archiveNonTerminal
 	i.mu.Unlock()
 
 	i.metrics.SetOpenTasks(counts)
+	i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
+	i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
 	i.publishChange(stream.Event{Kind: "task", ID: removed.ID, Path: removed.Path, Deleted: true})
 	return removed, true
 }
@@ -2333,6 +2429,7 @@ func (i *Index) upsertGoalPage(ctx context.Context, page *domain.Page, batch *re
 // RemoveGoal removes the goal whose Path is path and announces the deletion.
 func (i *Index) RemoveGoal(path string) (GoalItem, bool) {
 	i.mu.Lock()
+	i.forgetRemovedPathStatLocked(path)
 	goals, removed, at := removeByPath(i.goals, func(g GoalItem) string { return g.Path }, path)
 	if at < 0 {
 		i.mu.Unlock()
@@ -2455,6 +2552,7 @@ func (i *Index) upsertTopicPage(page *domain.Page, batch *refreshBatch) {
 // RemoveTopic removes the topic whose Path is path and announces the deletion.
 func (i *Index) RemoveTopic(path string) (TopicItem, bool) {
 	i.mu.Lock()
+	i.forgetRemovedPathStatLocked(path)
 	topics, removed, at := removeByPath(i.topics, func(t TopicItem) string { return t.Path }, path)
 	if at < 0 {
 		i.mu.Unlock()
@@ -2480,16 +2578,41 @@ func (i *Index) RemoveTopic(path string) (TopicItem, bool) {
 // once: appending them one index at a time made the slice grow and copy through
 // every capacity step on the full unfiltered list (0.75 s growslice + 0.39 s
 // typedslicecopy over a 30 s driven load, measured 2026-12-20).
-func (i *Index) QueryTasks(filter TaskFilter) ([]TaskItem, int, int64) {
-	items, warnings, age := i.queryOwnTasks(filter)
+func (i *Index) QueryTasks(ctx context.Context, filter TaskFilter) ([]TaskItem, int, int64) {
+	items, warnings, age, _ := i.queryTasksChecked(ctx, filter)
+	return items, warnings, age
+}
+
+// QueryTasksChecked is QueryTasks plus whether every archived non-terminal row
+// could be built across the served indexes. ok is false when the context is
+// done or an archived page could not be read; the returned items then omit the
+// archived rows that failed, so a caller that must never serve an incomplete
+// list reads ok and fails closed.
+func (i *Index) QueryTasksChecked(
+	ctx context.Context,
+	filter TaskFilter,
+) ([]TaskItem, int, int64, bool) {
+	return i.queryTasksChecked(ctx, filter)
+}
+
+// queryTasksChecked is the checked task query behind QueryTasks and
+// QueryTasksChecked. ok is false when the context is done or an archived page
+// could not be read; the returned items then omit the archived rows that
+// failed.
+func (i *Index) queryTasksChecked(
+	ctx context.Context,
+	filter TaskFilter,
+) ([]TaskItem, int, int64, bool) {
+	items, warnings, age, ok := i.queryOwnTasksChecked(ctx, filter)
 	extras := i.attachedIndexes()
 	if len(extras) == 0 {
-		return items, warnings, age
+		return items, warnings, age, ok
 	}
 	parts := make([][]TaskItem, 0, len(extras))
 	total := len(items)
 	for _, extra := range extras {
-		extraItems, extraWarnings, extraAge := extra.queryOwnTasks(filter)
+		extraItems, extraWarnings, extraAge, extraOK := extra.queryOwnTasksChecked(ctx, filter)
+		ok = ok && extraOK
 		parts = append(parts, extraItems)
 		total += len(extraItems)
 		warnings += extraWarnings
@@ -2499,7 +2622,7 @@ func (i *Index) QueryTasks(filter TaskFilter) ([]TaskItem, int, int64) {
 	for _, part := range parts {
 		items = append(items, part...)
 	}
-	return items, warnings, age
+	return items, warnings, age, ok
 }
 
 // TaskPart is one index's share of a task list query: the rows one vault
@@ -2518,9 +2641,9 @@ type TaskPart struct {
 // each attached vault in order. Each part's rows and generation are read under
 // that index's own read lock, so the generation a part carries always describes
 // the rows it holds.
-func (i *Index) TaskParts(filter TaskFilter) []TaskPart {
+func (i *Index) TaskParts(ctx context.Context, filter TaskFilter) []TaskPart {
 	extras := i.attachedIndexes()
-	items, age, gen := i.queryOwnTasksWithGeneration(filter)
+	items, age, gen := i.queryOwnTasksWithGeneration(ctx, filter)
 	parts := make([]TaskPart, 0, len(extras)+1)
 	parts = append(parts, TaskPart{
 		Vault:      i.cfg.VaultName,
@@ -2529,7 +2652,7 @@ func (i *Index) TaskParts(filter TaskFilter) []TaskPart {
 		AgeSeconds: age,
 	})
 	for _, extra := range extras {
-		items, age, gen := extra.queryOwnTasksWithGeneration(filter)
+		items, age, gen := extra.queryOwnTasksWithGeneration(ctx, filter)
 		parts = append(parts, TaskPart{
 			Vault:      extra.cfg.VaultName,
 			Generation: gen,
@@ -2543,10 +2666,31 @@ func (i *Index) TaskParts(filter TaskFilter) []TaskPart {
 // queryOwnTasksWithGeneration is queryOwnTasks plus the generation the rows
 // were read at, both under the same read lock so a concurrent change cannot
 // pair old rows with a new generation.
-func (i *Index) queryOwnTasksWithGeneration(filter TaskFilter) ([]TaskItem, int64, uint64) {
+func (i *Index) queryOwnTasksWithGeneration(
+	ctx context.Context,
+	filter TaskFilter,
+) ([]TaskItem, int64, uint64) {
 	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.filterTasks(filter), ageSeconds(i.verifiedAt), i.generation
+	items := i.filterTasks(filter)
+	entries := i.nonTerminalArchiveEntriesLocked()
+	age := ageSeconds(i.verifiedAt)
+	gen := i.generation
+	archiveReady := i.archiveState == ArchiveReady
+	i.mu.RUnlock()
+	if !archiveReady {
+		// Live rows stay served and the archive gap is named in excluded/warnings;
+		// the generation stays real so a cached part is not invalidated for a gap
+		// that does not change its rows (spec 003 Desired Behavior 4).
+		return items, age, gen
+	}
+	if len(entries) > 0 {
+		archived, failed, complete := i.archiveListItems(ctx, entries, filter)
+		items = append(items, archived...)
+		if (len(failed) > 0 || !complete) && ctx.Err() != nil {
+			return items, age, 0
+		}
+	}
+	return items, age, gen
 }
 
 // TaskPartVersion names one served index's row-set generation and index age
@@ -2556,6 +2700,7 @@ func (i *Index) queryOwnTasksWithGeneration(filter TaskFilter) ([]TaskItem, int6
 type TaskPartVersion struct {
 	Vault      string
 	Generation uint64
+	GapVersion uint64
 	AgeSeconds int64
 }
 
@@ -2579,6 +2724,7 @@ func (i *Index) ownPartVersion() TaskPartVersion {
 	return TaskPartVersion{
 		Vault:      i.cfg.VaultName,
 		Generation: i.generation,
+		GapVersion: i.archiveGapVersion,
 		AgeSeconds: ageSeconds(i.verifiedAt),
 	}
 }
@@ -2590,6 +2736,7 @@ func (i *Index) ownPartVersion() TaskPartVersion {
 // caller may read it after the lock is released and encode outside the lock
 // without copying every row. ok is false when pos names no served index.
 func (i *Index) TaskPartRows(
+	ctx context.Context,
 	filter TaskFilter,
 	pos int,
 ) ([]TaskItem, []int, int64, uint64, bool) {
@@ -2605,16 +2752,65 @@ func (i *Index) TaskPartRows(
 		target = extras[pos-1]
 	}
 	target.mu.RLock()
-	defer target.mu.RUnlock()
-	return target.tasks, target.matchingTaskIndexes(filter),
-		ageSeconds(target.verifiedAt), target.generation, true
+	liveTasks := target.tasks
+	indexes := target.matchingTaskIndexes(filter)
+	entries := target.nonTerminalArchiveEntriesLocked()
+	age := ageSeconds(target.verifiedAt)
+	gen := target.generation
+	archiveReady := target.archiveState == ArchiveReady
+	target.mu.RUnlock()
+	if !archiveReady {
+		// The cached live rows stay served and the archive gap is named in
+		// excluded/warnings per request; the task list never answers 503 because
+		// of the archive (spec 003 Desired Behavior 4). Recovery bumps the
+		// generation (retryArchiveScan), which invalidates this cached part.
+		return liveTasks, indexes, age, gen, true
+	}
+	if len(entries) == 0 {
+		return liveTasks, indexes, age, gen, true
+	}
+	archived, failed, complete := target.archiveListItems(ctx, entries, filter)
+	if len(failed) > 0 || !complete {
+		if ctx.Err() != nil {
+			// A cancelled read is not a gap: do not cache a row set cut short.
+			return nil, nil, 0, 0, false
+		}
+		// The readable rows stay cached and the unreadable archived entry is
+		// named in excluded/warnings per request (archiveGaps bumps the
+		// generation when the gap changes, invalidating this cached part).
+		combined := make([]TaskItem, 0, len(liveTasks)+len(archived))
+		combined = append(combined, liveTasks...)
+		combined = append(combined, archived...)
+		allIndexes := make([]int, 0, len(indexes)+len(archived))
+		allIndexes = append(allIndexes, indexes...)
+		for idx := range archived {
+			allIndexes = append(allIndexes, len(liveTasks)+idx)
+		}
+		return combined, allIndexes, age, gen, true
+	}
+	if len(archived) == 0 {
+		return liveTasks, indexes, age, gen, true
+	}
+	combined := make([]TaskItem, 0, len(liveTasks)+len(archived))
+	combined = append(combined, liveTasks...)
+	combined = append(combined, archived...)
+	allIndexes := make([]int, 0, len(indexes)+len(archived))
+	allIndexes = append(allIndexes, indexes...)
+	for idx := range archived {
+		allIndexes = append(allIndexes, len(liveTasks)+idx)
+	}
+	return combined, allIndexes, age, gen, true
 }
 
 // QueryTaskPart returns the matching rows of the served index at position pos
 // in TaskPartVersions order (0 is the primary, then each attached vault), the
 // index age and the generation read under the same read lock. ok is false when
 // pos names no served index.
-func (i *Index) QueryTaskPart(filter TaskFilter, pos int) ([]TaskItem, int64, uint64, bool) {
+func (i *Index) QueryTaskPart(
+	ctx context.Context,
+	filter TaskFilter,
+	pos int,
+) ([]TaskItem, int64, uint64, bool) {
 	if pos < 0 {
 		return nil, 0, 0, false
 	}
@@ -2626,7 +2822,7 @@ func (i *Index) QueryTaskPart(filter TaskFilter, pos int) ([]TaskItem, int64, ui
 		}
 		target = extras[pos-1]
 	}
-	items, age, gen := target.queryOwnTasksWithGeneration(filter)
+	items, age, gen := target.queryOwnTasksWithGeneration(ctx, filter)
 	return items, age, gen, true
 }
 
@@ -2657,6 +2853,10 @@ func (i *Index) ExcludedTasks(vaults []string) []ExcludedPage {
 	i.mu.RLock()
 	if include(i.cfg.VaultName) {
 		excluded = append(excluded, excludedPagesOf(i.cfg.VaultName, i.invalidTasks)...)
+		excluded = append(
+			excluded,
+			archiveExcludedPages(i.cfg.VaultName, i.archiveUnreadableList)...,
+		)
 	}
 	i.mu.RUnlock()
 	for _, extra := range i.attachedIndexes() {
@@ -2665,6 +2865,10 @@ func (i *Index) ExcludedTasks(vaults []string) []ExcludedPage {
 		}
 		extra.mu.RLock()
 		excluded = append(excluded, excludedPagesOf(extra.cfg.VaultName, extra.invalidTasks)...)
+		excluded = append(
+			excluded,
+			archiveExcludedPages(extra.cfg.VaultName, extra.archiveUnreadableList)...,
+		)
 		extra.mu.RUnlock()
 	}
 	sort.Slice(excluded, func(a, b int) bool {
@@ -2702,12 +2906,187 @@ func excludedPagesOf(vault string, invalid map[string]string) []ExcludedPage {
 	return excluded
 }
 
-// queryOwnTasks answers the task query from this index alone, without the
-// attached vaults.
-func (i *Index) queryOwnTasks(filter TaskFilter) ([]TaskItem, int, int64) {
+// queryOwnTasksChecked answers the task query from this index alone, without
+// the attached vaults: readable non-terminal archived rows are built on demand
+// from the same source their entries came from and appended after the live
+// rows. ok is false when the context is done or an archived page cannot be
+// read; the returned items then hold the live rows only.
+func (i *Index) queryOwnTasksChecked(
+	ctx context.Context,
+	filter TaskFilter,
+) ([]TaskItem, int, int64, bool) {
 	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.filterTasks(filter), i.taskWarnings, ageSeconds(i.verifiedAt)
+	items := i.filterTasks(filter)
+	warnings := i.taskWarnings + i.archiveUnreadable
+	age := ageSeconds(i.verifiedAt)
+	entries := i.nonTerminalArchiveEntriesLocked()
+	archiveReady := i.archiveState == ArchiveReady
+	i.mu.RUnlock()
+	if !archiveReady {
+		// The archive gap is named by the list answer (excluded/warnings); the
+		// live rows stay served, because the list must never answer 503 because
+		// of the archive (spec 003 Desired Behavior 4).
+		return items, warnings, age, false
+	}
+	if len(entries) > 0 {
+		archived, failed, complete := i.archiveListItems(ctx, entries, filter)
+		items = append(items, archived...)
+		if len(failed) > 0 || !complete {
+			glog.Warningf(
+				"task list: %d archived non-terminal row(s) could not be read for vault %q",
+				len(failed),
+				i.cfg.VaultName,
+			)
+			return items, warnings + len(failed), age, false
+		}
+	}
+	return items, warnings, age, true
+}
+
+// archiveGaps names the archive gap a list answer carries: while the archive is
+// not ready the whole archive is unnamed, and each archived non-terminal page
+// that could not be read is named by its path. The list must never go to 503
+// because of the archive (spec 003 Desired Behavior 4 limits the closed answer
+// to an id that is not among the live rows and to create/reopen; the
+// constraints keep the live task path untouched), so a gap is reported in
+// warnings/excluded instead of being silent. The probe runs once per
+// archiveGeneration; later requests read the cached gap rows without touching
+// the archived pages, and a cancelled pass leaves the recorded gap unchanged.
+func (i *Index) archiveGaps(ctx context.Context, filter TaskFilter) []ExcludedPage {
+	i.mu.RLock()
+	state := i.archiveState
+	gen := i.archiveGeneration
+	if i.archiveGapReady && i.archiveGapForGeneration == gen {
+		gaps := append([]ExcludedPage(nil), i.archiveGapExcluded...)
+		i.mu.RUnlock()
+		return gaps
+	}
+	entries := i.nonTerminalArchiveEntriesLocked()
+	vault := i.cfg.VaultName
+	tasksDir := i.cfg.TasksDir
+	i.mu.RUnlock()
+
+	var gaps []ExcludedPage
+	complete := true
+	switch {
+	case state != ArchiveReady:
+		reason := "archive index unavailable"
+		if state == ArchiveNotLoaded {
+			reason = "archive not scanned yet"
+		}
+		gaps = []ExcludedPage{{
+			Vault:  vault,
+			Name:   filepath.ToSlash(filepath.Join(tasksDir, "archive")),
+			Reason: reason,
+		}}
+	case len(entries) > 0:
+		_, failed, _ := i.archiveListItems(ctx, entries, filter)
+		// archiveListItems reports complete=false for a failed entry as well as
+		// for cancellation; only cancellation makes the failed list untrustworthy.
+		complete = ctx.Err() == nil
+		for _, entry := range failed {
+			gaps = append(gaps, ExcludedPage{
+				Vault:  vault,
+				Name:   entry.Path,
+				Reason: "archived page could not be read",
+			})
+		}
+	}
+	if !complete {
+		// The pass did not finish: never clear or replace a recorded gap.
+		return nil
+	}
+	key := archiveGapKey(gaps)
+	i.mu.Lock()
+	if i.archiveGeneration == gen {
+		if !i.archiveGapReady || i.archiveGapKey != key {
+			i.archiveGapKey = key
+			i.archiveGapExcluded = gaps
+			i.archiveGapReady = true
+			i.archiveGapVersion++
+		}
+		i.archiveGapForGeneration = gen
+		cached := append([]ExcludedPage(nil), i.archiveGapExcluded...)
+		i.mu.Unlock()
+		return cached
+	}
+	i.mu.Unlock()
+	return gaps
+}
+
+// archiveGapKey is the stable signature of one gap row set: a change in vault,
+// path or reason changes the signature and invalidates the cached list parts.
+func archiveGapKey(gaps []ExcludedPage) string {
+	parts := make([]string, 0, len(gaps))
+	for _, gap := range gaps {
+		parts = append(parts, gap.Vault+"\x00"+gap.Name+"\x00"+gap.Reason)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "\x01")
+}
+
+// ListExcluded names every row a list answer leaves out: the index's excluded
+// pages plus the archive gaps (archive not ready, or an archived non-terminal
+// page that could not be read). A gap is visible in warnings/excluded instead
+// of failing the list or vanishing silently.
+func (i *Index) ListExcluded(
+	ctx context.Context,
+	filter TaskFilter,
+	vaults []string,
+) []ExcludedPage {
+	excluded := i.ExcludedTasks(vaults)
+	wanted := make(map[string]struct{}, len(vaults))
+	for _, vault := range vaults {
+		if vault != "" {
+			wanted[vault] = struct{}{}
+		}
+	}
+	for _, target := range i.allIndexes() {
+		if len(wanted) > 0 {
+			if _, ok := wanted[target.cfg.VaultName]; !ok {
+				continue
+			}
+		}
+		excluded = append(excluded, target.archiveGaps(ctx, filter)...)
+	}
+	return excluded
+}
+
+// QueryTasksForList answers the task list without failing on an archive gap:
+// live rows plus every readable archived non-terminal row, with the gap named in
+// the returned excluded rows. The task list must never answer 503 because of the
+// archive (spec 003 Desired Behavior 4 limits the closed answer to an id lookup
+// and a create/reopen, and the constraints keep the live task path untouched).
+func (i *Index) QueryTasksForList(
+	ctx context.Context,
+	filter TaskFilter,
+	vaults []string,
+) ([]TaskItem, []ExcludedPage, int64) {
+	items, _, age, _ := i.queryTasksChecked(ctx, filter)
+	return items, i.ListExcluded(ctx, filter, vaults), age
+}
+
+// allIndexes returns the primary index followed by every attached index.
+func (i *Index) allIndexes() []*Index {
+	return append([]*Index{i}, i.attachedIndexes()...)
+}
+
+// archiveExcludedPages turns one index's unreadable archived entries (the
+// pre-sorted list, empty when there are none) into excluded-page rows, one per
+// archived path.
+func archiveExcludedPages(vault string, entries []ArchiveEntry) []ExcludedPage {
+	if len(entries) == 0 {
+		return nil
+	}
+	excluded := make([]ExcludedPage, 0, len(entries))
+	for _, entry := range entries {
+		excluded = append(excluded, ExcludedPage{
+			Vault:  vault,
+			Name:   entry.Path,
+			Reason: "unreadable frontmatter",
+		})
+	}
+	return excluded
 }
 
 func (i *Index) filterTasks(filter TaskFilter) []TaskItem {
@@ -3418,13 +3797,81 @@ func matchesAnyVault(v string, vaults []string) bool {
 // ⚠️ It resolves by id alone, which is ambiguous when two vaults hold the same
 // identifier, so it serves the READ that follows a list row. A write names its
 // vault and resolves through GetAttachedTaskInVault instead.
-func (i *Index) GetAttachedTask(id string) (TaskItem, Config, bool) {
-	for _, extra := range i.attachedIndexes() {
-		if item, found, _ := extra.GetTask(id); found {
-			return item, extra.cfg, true
+//
+// A miss is fail-closed: when an attached vault's archive is not ready, or a
+// matching archived page is unreadable or cannot be read, invalid carries a
+// non-empty reason and found is false, so a caller never mistakes "cannot tell"
+// for "no such task".
+func (i *Index) GetAttachedTask(
+	ctx context.Context,
+	id string,
+) (TaskItem, Config, string, bool) {
+	extras := i.attachedIndexes()
+	if item, cfg, invalid, found := attachedLiveTask(extras, id); found || invalid != "" {
+		return item, cfg, invalid, found
+	}
+	return attachedArchivedTask(ctx, extras, id)
+}
+
+// attachedLiveTask resolves id against the attached vaults' live rows in attach
+// order. invalid carries the first frontmatter verdict so a caller never sees a
+// broken live page as free.
+func attachedLiveTask(extras []*Index, id string) (TaskItem, Config, string, bool) {
+	invalid := ""
+	var invalidCfg Config
+	for _, extra := range extras {
+		item, found, verdict := extra.GetTask(id)
+		if found {
+			return item, extra.cfg, "", true
+		}
+		if verdict != "" && invalid == "" {
+			invalid, invalidCfg = verdict, extra.cfg
 		}
 	}
-	return TaskItem{}, Config{}, false
+	if invalid != "" {
+		return TaskItem{}, invalidCfg, invalid, false
+	}
+	return TaskItem{}, Config{}, "", false
+}
+
+// attachedArchivedTask resolves id against the attached vaults' archive tables.
+// A vault whose archive is not ready, or a matching archived page that is
+// unreadable or cannot be read, is a fail-closed miss with a reason rather than
+// a silent "not found".
+func attachedArchivedTask(
+	ctx context.Context,
+	extras []*Index,
+	id string,
+) (TaskItem, Config, string, bool) {
+	miss := ""
+	for _, extra := range extras {
+		entry, state, found := extra.LookupArchivedTask(id)
+		if state != ArchiveReady {
+			if miss == "" {
+				miss = "archive_index_unavailable"
+			}
+			continue
+		}
+		if !found {
+			continue
+		}
+		if entry.Unreadable {
+			if miss == "" {
+				miss = "unreadable frontmatter"
+			}
+			continue
+		}
+		if item, ok := extra.archivedTaskItemFromEntry(ctx, entry); ok {
+			return item, extra.cfg, "", true
+		}
+		if miss == "" {
+			miss = "the archived page could not be read"
+		}
+	}
+	if miss != "" {
+		return TaskItem{}, Config{}, miss, false
+	}
+	return TaskItem{}, Config{}, "", false
 }
 
 // GetAttachedTaskInVault resolves id inside the ONE named attached vault and
@@ -3443,20 +3890,59 @@ func (i *Index) GetAttachedTask(id string) (TaskItem, Config, bool) {
 // The name comparison is case-insensitive, matching the list queries: a caller
 // that derives the name from a config key sends the title-cased spelling, and the
 // reads it already makes succeed with it.
-func (i *Index) GetAttachedTaskInVault(vault, id string) (
+func (i *Index) GetAttachedTaskInVault(ctx context.Context, vault, id string) (
 	item TaskItem, cfg Config, invalid string, found bool,
 ) {
 	for _, extra := range i.attachedIndexes() {
 		if !strings.EqualFold(extra.cfg.VaultName, vault) {
 			continue
 		}
-		foundItem, found, invalidFrontmatter := extra.GetTask(id)
-		if !found {
+		if foundItem, ok, invalidFrontmatter := extra.GetTask(id); ok {
+			return foundItem, extra.cfg, "", true
+		} else if invalidFrontmatter != "" {
 			return TaskItem{}, Config{}, invalidFrontmatter, false
 		}
-		return foundItem, extra.cfg, "", true
+		entry, state, archived := extra.LookupArchivedTask(id)
+		if state != ArchiveReady {
+			return TaskItem{}, extra.cfg, "archive_index_unavailable", false
+		}
+		if archived {
+			if entry.Unreadable {
+				return TaskItem{}, extra.cfg, "unreadable frontmatter", false
+			}
+			if item, ok := extra.archivedTaskItemFromEntry(ctx, entry); ok {
+				return item, extra.cfg, "", true
+			}
+			return TaskItem{}, extra.cfg, "the archived page could not be read", false
+		}
+		return TaskItem{}, Config{}, "", false
 	}
 	return TaskItem{}, Config{}, "", false
+}
+
+// AttachedIndexes returns a copy of the attached vault indexes in attach order.
+func (i *Index) AttachedIndexes() []*Index {
+	return i.attachedIndexes()
+}
+
+// VaultIndex returns the index serving the named vault: the primary when the
+// name matches it, otherwise the attached vault carrying that name. The name
+// comparison is case-insensitive, matching every other vault-name lookup.
+func (i *Index) VaultIndex(vault string) (*Index, bool) {
+	if strings.EqualFold(vault, i.cfg.VaultName) {
+		return i, true
+	}
+	for _, extra := range i.attachedIndexes() {
+		if strings.EqualFold(extra.cfg.VaultName, vault) {
+			return extra, true
+		}
+	}
+	return nil, false
+}
+
+// Config returns a copy of the configuration this index was built for.
+func (i *Index) Config() Config {
+	return i.cfg
 }
 
 // attachedIndexes snapshots the attached list under the lock, so a query never

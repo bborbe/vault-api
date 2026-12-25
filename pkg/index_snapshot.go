@@ -78,6 +78,11 @@ type IndexSnapshotBody struct {
 	// tree. Without it a page that was dirty when the snapshot was written and was
 	// reverted before the restart would be named by no diff and keep its dirty row.
 	RefreshSeen []IndexSnapshotPage
+	// Archive is the archive lookup table's distinct entries sorted by Path, and
+	// ArchiveState is whether the archive was scanned. A snapshot whose state is
+	// not ArchiveReady is rejected, so the caller full-builds and scans the archive.
+	Archive      []ArchiveEntry
+	ArchiveState ArchiveState
 }
 
 // IndexSnapshot is one persisted index.
@@ -145,9 +150,24 @@ func (i *Index) ExportSnapshot(
 			GoalWarnings:  i.goalWarnings,
 			TopicWarnings: i.topicWarnings,
 			RefreshSeen:   seen,
+			Archive:       exportArchiveEntries(i.archiveEntries),
+			ArchiveState:  i.archiveState,
 		},
 	}
 	return snap, IndexSnapshotKey{generation: i.generation, indexedHead: i.indexedHead}, true
+}
+
+// exportArchiveEntries copies the distinct archive entries sorted by Path, with
+// their raw bytes detached from the index so a saved snapshot cannot alias them.
+func exportArchiveEntries(entries []ArchiveEntry) []ArchiveEntry {
+	out := make([]ArchiveEntry, len(entries))
+	for idx, entry := range entries {
+		if entry.Raw != nil {
+			entry.Raw = append([]byte(nil), entry.Raw...)
+		}
+		out[idx] = entry
+	}
+	return out
 }
 
 // SnapshotKey reports the published state's key without copying it, so a saver
@@ -207,17 +227,7 @@ func (i *Index) ValidateSnapshotHeader(
 // directory and a bare page name, nothing that could climb or escape.
 func (i *Index) validateRestoredPages(ctx context.Context, snap *IndexSnapshot) error {
 	for _, page := range snap.Body.RefreshSeen {
-		switch page.Dir {
-		case i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir:
-			if page.Dir == "" {
-				return errors.Wrapf(
-					ctx,
-					ErrSnapshotRejected,
-					"restored page %q names an empty page directory",
-					page.Name,
-				)
-			}
-		default:
+		if !i.restoredPageDirAllowed(page.Dir, page.Name) {
 			return errors.Wrapf(
 				ctx,
 				ErrSnapshotRejected,
@@ -236,7 +246,67 @@ func (i *Index) validateRestoredPages(ctx context.Context, snap *IndexSnapshot) 
 			)
 		}
 	}
+	for _, entry := range snap.Body.Archive {
+		dateDir, name, ok := parseArchivePath(i.cfg.TasksDir, entry.Path)
+		if !ok {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored archive path %q is not an archive page path",
+				entry.Path,
+			)
+		}
+		if entry.Path != archivePath(i.cfg.TasksDir, dateDir, name) {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored archive path %q is not canonical",
+				entry.Path,
+			)
+		}
+		if entry.Title == "" || entry.Title != name {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored archive title %q is not the page name %q",
+				entry.Title,
+				name,
+			)
+		}
+		if entry.Slug != slugify(name) {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored archive slug %q is not the page slug %q",
+				entry.Slug,
+				slugify(name),
+			)
+		}
+		if entry.SourceHead != "" && !commitIDPattern.MatchString(entry.SourceHead) {
+			return errors.Wrapf(
+				ctx,
+				ErrSnapshotRejected,
+				"restored archive source commit %q is not a commit id",
+				entry.SourceHead,
+			)
+		}
+	}
 	return nil
+}
+
+// restoredPageDirAllowed reports whether a restored RefreshSeen entry names a
+// configured page directory or an exact archive date directory under the tasks
+// directory (the same rule pageFromPath enforces).
+func (i *Index) restoredPageDirAllowed(dir, name string) bool {
+	switch dir {
+	case i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir:
+		return dir != ""
+	}
+	if i.cfg.TasksDir == "" || name == "" {
+		return false
+	}
+	dateDir, parsedName, ok := parseArchivePath(i.cfg.TasksDir, dir+"/"+name+".md")
+	return ok && dateDir == dir && parsedName == name
 }
 
 // WarmStart serves the index from a snapshot instead of a full build: it
@@ -261,6 +331,23 @@ func (i *Index) WarmStart(
 	if err := i.ValidateSnapshotHeader(ctx, snap.Header, build); err != nil {
 		return 0, err
 	}
+	switch snap.Body.ArchiveState {
+	case ArchiveReady:
+	case ArchiveUnavailable, ArchiveNotLoaded:
+		return 0, errors.Wrapf(
+			ctx,
+			ErrSnapshotRejected,
+			"archive state %d is not ready; a full build must scan the archive",
+			snap.Body.ArchiveState,
+		)
+	default:
+		return 0, errors.Wrapf(
+			ctx,
+			ErrSnapshotRejected,
+			"archive state %d is not a known state",
+			snap.Body.ArchiveState,
+		)
+	}
 	if err := i.validateRestoredPages(ctx, snap); err != nil {
 		return 0, err
 	}
@@ -278,12 +365,14 @@ func (i *Index) WarmStart(
 		ctx,
 		i.cfg.VaultPath,
 		base,
+		i.cfg.TasksDir,
 		[]string{i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir},
 	)
 	if err != nil {
 		return 0, errors.Wrapf(ctx, ErrSnapshotRejected, "change set since %s: %v", base, err)
 	}
-	total := len(snap.Body.Tasks) + len(snap.Body.Goals) + len(snap.Body.Topics)
+	liveTotal := len(snap.Body.Tasks) + len(snap.Body.Goals) + len(snap.Body.Topics)
+	total := liveTotal + len(snap.Body.Archive)
 	// An empty vault's snapshot has total 0; with no changed pages it is valid
 	// and must not be discarded (0 > 0 is false). Any changed page on an empty
 	// snapshot exceeds the cap and falls back to a full build, as before.
@@ -295,10 +384,12 @@ func (i *Index) WarmStart(
 			len(changed), base, MaxCatchUpRatio*100, total,
 		)
 	}
-	// A snapshot with no rows is only valid when the vault really has no pages
-	// at that commit; an empty body against a vault whose pages exist is a
-	// corrupt snapshot and must full-build rather than serve an empty index.
-	if total == 0 {
+	// A snapshot with no live rows is only valid when the vault really has no
+	// live pages at that commit; an empty live body against a vault whose live
+	// pages exist is a corrupt snapshot and must full-build rather than serve an
+	// empty index. Archive entries do not count as live rows, so a snapshot
+	// carrying archive rows but no live rows cannot skip this guard.
+	if liveTotal == 0 {
 		if err := i.validateEmptySnapshot(ctx, base); err != nil {
 			return 0, err
 		}
@@ -334,6 +425,11 @@ func (i *Index) validateEmptySnapshot(ctx context.Context, base string) error {
 		return errors.Wrapf(ctx, ErrSnapshotRejected, "empty snapshot page check: %v", err)
 	}
 	for _, path := range strings.Split(output, "\x00") {
+		if _, _, archivePage := parseArchivePath(i.cfg.TasksDir, path); archivePage {
+			// An archived page is not a live row; an all-archived vault has no
+			// live pages to reject an empty live snapshot for.
+			continue
+		}
 		if strings.HasSuffix(path, ".md") {
 			return errors.Wrapf(
 				ctx,
@@ -370,8 +466,9 @@ func (i *Index) installSnapshot(snap *IndexSnapshot, build string) {
 	}
 	seen := make(map[changedPage]struct{}, len(body.RefreshSeen))
 	for _, page := range body.RefreshSeen {
-		seen[changedPage{dir: page.Dir, name: page.Name}] = struct{}{}
+		seen[i.snapshotChangedPage(page.Dir, page.Name)] = struct{}{}
 	}
+	archiveByPath := restoreArchive(body.Archive)
 
 	i.mu.Lock()
 	i.generation++
@@ -391,8 +488,11 @@ func (i *Index) installSnapshot(snap *IndexSnapshot, build string) {
 	i.topicByID = topicByID
 	i.invalidTopics = nonNilStringMap(body.InvalidTopics)
 	i.topicWarnings = body.TopicWarnings
+	i.setArchiveLocked(archiveByPath)
+	i.archiveState = body.ArchiveState
 	i.refreshSeen = seen
 	i.refreshStat = map[changedPage]PageFileState{}
+	i.builtAt = i.clock.Now().Time()
 	i.indexedHead = snap.Header.IndexedHead
 	i.head = snap.Header.IndexedHead
 	i.staleBuild = ""
@@ -403,9 +503,35 @@ func (i *Index) installSnapshot(snap *IndexSnapshot, build string) {
 	// scrape never sees the new counts against the old index. Without this the gauge
 	// stays empty after a warm start and a quiet vault never corrects it.
 	counts := openTasksByState(body.Tasks)
+	archiveUnreadable := len(i.archiveUnreadableList)
+	archiveNonTerminal := len(i.archiveNonTerminalList)
 	i.mu.Unlock()
 
 	i.metrics.SetOpenTasks(counts)
+	i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
+	i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
+}
+
+// restoreArchive rebuilds the path-keyed archive source table from the
+// snapshot's distinct entries.
+func restoreArchive(entries []ArchiveEntry) map[string]ArchiveEntry {
+	return archiveByPathOf(entries)
+}
+
+// snapshotChangedPage rebuilds a RefreshSeen map key from a snapshot entry,
+// recovering the archive flag from the date-directory shape so a restored archive
+// page matches the changed-set page the next diff produces.
+func (i *Index) snapshotChangedPage(dir, name string) changedPage {
+	page := changedPage{dir: dir, name: name}
+	if i.cfg.TasksDir != "" {
+		if dateDir, parsedName, ok := parseArchivePath(
+			i.cfg.TasksDir,
+			dir+"/"+name+".md",
+		); ok && dateDir == dir && parsedName == name {
+			page.archive = true
+		}
+	}
+	return page
 }
 
 // IsSnapshotRejected reports whether err is a snapshot rejection rather than a

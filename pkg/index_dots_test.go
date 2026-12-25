@@ -44,7 +44,7 @@ var _ = Describe("Index task body with an ellipsis in the page name", func() {
 		}, vaultapi.NewNoopMetrics())
 		Expect(index.Build(ctx, storage.NewPageStorage(storageConfig))).To(Succeed())
 
-		items, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		items, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(warnings).To(Equal(0))
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Title).To(Equal(name))

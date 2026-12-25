@@ -70,17 +70,17 @@ var _ = Describe("Local mode", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 
 		yes := true
-		flagged, _, _ := index.QueryTasks(vaultapi.TaskFilter{Flag: &yes})
+		flagged, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Flag: &yes})
 		Expect(flagged).To(HaveLen(1))
 		Expect(flagged[0].Title).To(Equal("Flagged"))
 		Expect(flagged[0].Flag).To(BeTrue())
 
 		no := false
-		unflagged, _, _ := index.QueryTasks(vaultapi.TaskFilter{Flag: &no})
+		unflagged, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Flag: &no})
 		Expect(unflagged).To(HaveLen(1))
 		Expect(unflagged[0].Title).To(Equal("Plain"))
 
-		all, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		all, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(all).To(HaveLen(2), "an unset Flag pointer must not filter")
 	})
 
@@ -97,13 +97,13 @@ var _ = Describe("Local mode", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 
 		now := time.Now()
-		due, _, _ := index.QueryTasks(vaultapi.TaskFilter{DueNow: true, Now: now})
+		due, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{DueNow: true, Now: now})
 		Expect(due).To(HaveLen(2))
 		titles := []string{due[0].Title, due[1].Title}
 		Expect(titles).To(ConsistOf("NoDefer", "Past"))
 
 		// The boundary is inclusive: a defer_date exactly at Now is due.
-		all, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		all, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		var past vaultapi.TaskItem
 		for _, item := range all {
 			if item.Title == "Past" {
@@ -111,7 +111,7 @@ var _ = Describe("Local mode", func() {
 			}
 		}
 		Expect(past.DeferDate).ToNot(BeNil())
-		atBoundary, _, _ := index.QueryTasks(vaultapi.TaskFilter{
+		atBoundary, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{
 			DueNow: true,
 			Now:    *past.DeferDate,
 		})
@@ -190,7 +190,7 @@ var _ = Describe("Local mode", func() {
 		// resync is outside this window, so a hit still proves the watch path.
 		Eventually(func() []vaultapi.TaskItem {
 			writeFile(tasksDir, "Fresh", taskFrontmatter("status: in_progress"))
-			items, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+			items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 			return items
 		}, 5*time.Second, 200*time.Millisecond).Should(
 			ContainElement(HaveField("Title", "Fresh")),

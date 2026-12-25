@@ -134,11 +134,11 @@ var _ = Describe("chunked task list encoding", func() {
 		}, vaultapi.NewNoopMetrics())
 		Expect(index.Build(ctx, store)).To(Succeed())
 		filter := vaultapi.TaskFilter{Statuses: []string{"next"}}
-		items, _, gen, ok := index.QueryTaskPart(filter, 0)
+		items, _, gen, ok := index.QueryTaskPart(context.Background(), filter, 0)
 		Expect(ok).To(BeTrue())
 		oldBody, ok := marshalTaskPart(items, map[string]struct{}{"id": {}, "title": {}})
 		Expect(ok).To(BeTrue())
-		tasks, indexes, _, rowGen, ok := index.TaskPartRows(filter, 0)
+		tasks, indexes, _, rowGen, ok := index.TaskPartRows(context.Background(), filter, 0)
 		Expect(ok).To(BeTrue())
 		Expect(rowGen).To(Equal(gen))
 		newBody, ok := marshalTaskPartRows(
@@ -177,9 +177,9 @@ var _ = Describe("chunked task list encoding", func() {
 		}
 		fields := map[string]struct{}{"id": {}, "title": {}, "path": {}, "status": {}}
 		for _, filter := range filters {
-			items, _, gen, ok := index.QueryTaskPart(filter, 0)
+			items, _, gen, ok := index.QueryTaskPart(context.Background(), filter, 0)
 			Expect(ok).To(BeTrue())
-			tasks, indexes, _, rowGen, ok := index.TaskPartRows(filter, 0)
+			tasks, indexes, _, rowGen, ok := index.TaskPartRows(context.Background(), filter, 0)
 			Expect(ok).To(BeTrue())
 			Expect(rowGen).To(Equal(gen))
 			Expect(indexes).To(HaveLen(len(items)))

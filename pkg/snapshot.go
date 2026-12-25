@@ -55,7 +55,11 @@ type exportFailure struct {
 // it (nil when the build reads the live working tree), and — for an export —
 // the task pages already parsed from the export stream.
 type buildRoot struct {
-	path      string
+	path string
+	// head is the commit actually exported (an export retry may re-resolve HEAD
+	// to a newer commit than the one the caller asked for). Empty for a
+	// live-working-tree root.
+	head      string
 	cleanup   func()
 	taskPages *taskPageSet
 }
@@ -110,6 +114,7 @@ func (i *Index) buildRootFor(ctx context.Context, head string) (buildRoot, *expo
 			cleanupCtx := context.WithoutCancel(ctx)
 			return buildRoot{
 				path:      dir,
+				head:      attemptHead,
 				taskPages: taskPages,
 				cleanup: func() {
 					if err := removeExportTree(cleanupCtx, dir); err != nil {
@@ -419,8 +424,10 @@ func readTarEntries(
 }
 
 // handleTarEntry validates one tar entry's target and dispatches it: a top-level
-// page file of captureDir goes to memory, a nested or non-markdown file under
-// captureDir is skipped, and every other regular file goes to the workers.
+// page file of captureDir goes to memory, an exact archive page under
+// captureDir/archive/YYYY/MM/DD/ is written to the export root for the archive
+// scan, any other nested or non-markdown file under captureDir is skipped, and
+// every other regular file goes to the workers.
 func handleTarEntry(
 	ctx context.Context,
 	reader *tar.Reader,
@@ -442,11 +449,9 @@ func handleTarEntry(
 	if header.Typeflag != tar.TypeReg {
 		return nil
 	}
-	if name, isCapture, isNested := classifyExportEntry(rel, captureDir); isCapture ||
-		isNested {
-		if !isCapture || taskPages == nil || parse == nil {
-			// Nested files under the captured directory are never listed by
-			// the task build, so they are neither written nor retained.
+	name, isCapture, isNested := classifyExportEntry(rel, captureDir)
+	if isCapture {
+		if taskPages == nil || parse == nil {
 			return nil
 		}
 		data, err := readTarPayload(reader, header.Size)
@@ -458,6 +463,12 @@ func handleTarEntry(
 			return errors.Wrap(ctx, ctx.Err(), "untar cancelled")
 		case captureJobs <- captureJob{name: name, content: data}:
 		}
+		return nil
+	}
+	if isNested && !isArchivedExportEntry(rel, captureDir) {
+		// Nested files under the captured directory are never listed by the task
+		// build, so they are neither written nor retained — except archived task
+		// pages, which the archive scan reads from the export root.
 		return nil
 	}
 	// The payload is read into a buffer before a worker opens the file, so a
@@ -510,6 +521,19 @@ func classifyExportEntry(rel, captureDir string) (name string, isCapture, isNest
 		return "", false, true
 	}
 	return strings.TrimSuffix(rest, ".md"), true, false
+}
+
+// isArchivedExportEntry reports whether a nested export entry is an archived
+// task page the archive scan reads, so the export must materialize it at its own
+// relative path. Every other nested file under the captured directory stays
+// skipped.
+func isArchivedExportEntry(rel, captureDir string) bool {
+	if captureDir == "" {
+		return false
+	}
+	vaultRel := strings.TrimPrefix(filepath.ToSlash(rel), "/")
+	_, _, ok := parseArchivePath(captureDir, vaultRel)
+	return ok
 }
 
 // writeTarEntry writes one extracted file, creating its parent directory if

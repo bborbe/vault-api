@@ -52,7 +52,13 @@ func (i *Index) RebuildFreshQuery(
 	if err := i.rebuildFreshLocked(ctx, store); err != nil {
 		return nil, 0, 0, err
 	}
-	items, warnings, age := i.QueryTasks(filter)
+	items, warnings, age, ok := i.queryTasksChecked(ctx, filter)
+	if !ok && ctx.Err() != nil {
+		return nil, 0, 0, errors.Wrap(ctx, ctx.Err(), "fresh task read interrupted")
+	}
+	// An archive gap is named in the list answer's excluded rows; the live rows
+	// stay served and the list never answers 503 because of the archive (spec 003
+	// Desired Behavior 4). Only a real freshness failure returns an error here.
 	return items, warnings, age, nil
 }
 

@@ -193,15 +193,22 @@ func (i *Index) adopt(replacement *Index, generation uint64) bool {
 	i.appliedFingerprintAt = time.Time{}
 	i.appliedFingerprintSet = false
 	i.verifiedAt = replacement.verifiedAt
+	i.builtAt = replacement.builtAt
 	i.head = replacement.head
 	i.indexedHead = replacement.indexedHead
+	i.setArchiveLocked(replacement.archiveByPath)
+	i.archiveState = replacement.archiveState
 	i.built = true
 	i.buildFailed = false
 	i.staleBuild = ""
 	tasks, goals, topics := i.tasks, i.goals, i.topics
+	archiveUnreadable := len(i.archiveUnreadableList)
+	archiveNonTerminal := len(i.archiveNonTerminalList)
 	i.mu.Unlock()
 
 	i.metrics.SetOpenTasks(openTasksByState(tasks))
+	i.metrics.SetArchiveUnreadablePages(archiveUnreadable)
+	i.metrics.SetArchiveNonterminalPages(archiveNonTerminal)
 	i.publishRebuildDelta(rebuildDeltaEvents(
 		previousTasks, tasks, previousGoals, goals, previousTopics, topics,
 	))

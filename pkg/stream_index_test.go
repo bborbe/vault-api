@@ -89,7 +89,7 @@ var _ = Describe("Index change stream", func() {
 		Expect(sink.events[1].Deleted).To(BeTrue())
 		Expect(sink.events[1].Path).To(Equal("25 Tasks/One.md"))
 
-		all, _, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		all, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(all).To(BeEmpty())
 	})
 

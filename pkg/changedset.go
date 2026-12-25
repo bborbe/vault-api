@@ -30,11 +30,15 @@ var ErrNoIndexedHead = stderrors.New("no indexed head: a full build is required"
 var ErrPartialRefresh = stderrors.New("changed-set refresh applied only part of the set")
 
 // changedPage is one entry of a changed set: the page directory it lives in
-// (vault-relative, the configured TasksDir / GoalsDir / TopicsDir) and its file
-// name without the extension.
+// (vault-relative: a configured TasksDir / GoalsDir / TopicsDir for a live page,
+// or the exact archive date directory <tasksDir>/archive/YYYY/MM/DD for an
+// archived one) and its file name without the extension. archive marks a page
+// under the archive layout so the refresh updates the archive table instead of
+// the live task rows; dir already addresses the file on disk for either kind.
 type changedPage struct {
-	dir  string
-	name string
+	dir     string
+	name    string
+	archive bool
 }
 
 // ChangedSet returns the pages that differ between indexedHead and the live
@@ -49,10 +53,16 @@ type changedPage struct {
 // reports a rename as the old path (gone -> remove) plus the new one (exists ->
 // index), which is what the index needs. `ls-files --others` adds the files a
 // writer has not committed yet; ignored files stay out.
+//
+// tasksDir is the configured tasks directory, separate from dirs (the page
+// directories to scan): it names the `<tasksDir>/archive/YYYY/MM/DD/<name>.md`
+// layout an archive page path must match, so a vault whose tasks dir is empty
+// never treats another page directory as the archive root.
 func ChangedSet(
 	ctx context.Context,
 	vaultPath string,
 	indexedHead string,
+	tasksDir string,
 	dirs []string,
 ) ([]changedPage, error) {
 	if indexedHead == "" {
@@ -78,7 +88,7 @@ func ChangedSet(
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "git ls-files --others")
 	}
-	return changedPages(scoped, changed, untracked), nil
+	return changedPages(scoped, tasksDir, changed, untracked), nil
 }
 
 // ChangedSetBetween returns the pages that differ between two commits under
@@ -87,12 +97,14 @@ func ChangedSet(
 // worktree diff and untracked scan ChangedSet runs, so a committed change is
 // visible on the next scan tick without paying a stat of the whole working
 // tree. It cannot see uncommitted or untracked files; the caller runs
-// ChangedSet on its own slower cadence for those.
+// ChangedSet on its own slower cadence for those. tasksDir has the same meaning
+// as in ChangedSet: the tasks directory whose archive layout is recognised.
 func ChangedSetBetween(
 	ctx context.Context,
 	vaultPath string,
 	fromHead string,
 	toHead string,
+	tasksDir string,
 	dirs []string,
 ) ([]changedPage, error) {
 	if fromHead == "" || toHead == "" {
@@ -119,7 +131,7 @@ func ChangedSetBetween(
 	if err != nil {
 		return nil, errors.Wrapf(ctx, err, "git diff %s..%s", fromHead, toHead)
 	}
-	return changedPages(scoped, changed), nil
+	return changedPages(scoped, tasksDir, changed), nil
 }
 
 // nonEmptyDirs drops the empty configured directories so a vault without, say,
@@ -198,11 +210,11 @@ func isLinkPagePath(rel string) bool {
 // they belong to, dropping anything outside those directories and anything that
 // is not a markdown page. The result is sorted and deduplicated, because a path
 // can be both changed and untracked in the same tick.
-func changedPages(scoped []string, outputs ...string) []changedPage {
+func changedPages(scoped []string, archiveTasksDir string, outputs ...string) []changedPage {
 	seen := make(map[changedPage]struct{})
 	for _, out := range outputs {
 		for _, rel := range strings.Split(out, "\x00") {
-			if page, ok := pageFromPath(scoped, rel); ok {
+			if page, ok := pageFromPath(scoped, archiveTasksDir, rel); ok {
 				seen[page] = struct{}{}
 			}
 		}
@@ -223,10 +235,18 @@ func changedPages(scoped []string, outputs ...string) []changedPage {
 // pageFromPath maps one vault-relative path onto the page directory it belongs
 // to. A path outside the configured directories, a non-markdown file, or a page
 // one level below the directory is not a page the index reads — the vault layout
-// is flat inside each directory.
-func pageFromPath(scoped []string, rel string) (changedPage, bool) {
+// is flat inside each directory. archiveTasksDir is the configured tasks
+// directory (empty when none is configured) and is the only one whose archive
+// layout <tasksDir>/archive/YYYY/MM/DD/<name>.md is accepted; goals and topics
+// stay one level deep.
+func pageFromPath(scoped []string, archiveTasksDir, rel string) (changedPage, bool) {
 	if rel == "" || !strings.HasSuffix(rel, ".md") {
 		return changedPage{}, false
+	}
+	if archiveTasksDir != "" {
+		if dateDir, name, ok := parseArchivePath(archiveTasksDir, rel); ok {
+			return changedPage{dir: dateDir, name: name, archive: true}, true
+		}
 	}
 	for _, dir := range scoped {
 		prefix := dir + "/"
@@ -391,6 +411,7 @@ func (i *Index) refreshChanged(
 		ctx,
 		i.cfg.VaultPath,
 		base,
+		i.cfg.TasksDir,
 		[]string{i.cfg.TasksDir, i.cfg.GoalsDir, i.cfg.TopicsDir},
 	)
 	if err != nil {
@@ -412,6 +433,7 @@ func (i *Index) refreshChanged(
 		return 0, 0, applyErr
 	}
 	i.markRefreshed(head)
+	i.retryArchiveScan(ctx)
 	if recordFingerprint {
 		i.RememberFingerprint(fingerprint)
 	}
@@ -527,13 +549,15 @@ func (i *Index) applyChangedPage(
 	batch *refreshBatch,
 ) bool {
 	path := filepath.Join(i.cfg.VaultPath, page.dir, page.name+".md")
+	if page.archive {
+		return i.applyChangedArchivePage(ctx, page, path, batch)
+	}
 	info, statErr := os.Stat(path)
 	if statErr != nil {
 		if !os.IsNotExist(statErr) {
 			glog.Warningf("refresh: stat %q failed, leaving its row: %v", path, statErr)
 			return false
 		}
-		i.forgetPageStat(page)
 		i.removeChangedPage(page, batch)
 		return true
 	}
@@ -573,6 +597,50 @@ func (i *Index) applyChangedPage(
 	}
 	i.rememberPageStat(page, info)
 	return true
+}
+
+// applyChangedArchivePage applies one changed archive path. It uses the same
+// archivePageFileStats rule as the full scan: a path that is not a regular file
+// (a symlink, a directory, a FIFO) is not an archived page, so any entry held
+// for it is removed instead of indexing a page the scan would skip.
+func (i *Index) applyChangedArchivePage(
+	ctx context.Context,
+	page changedPage,
+	path string,
+	batch *refreshBatch,
+) bool {
+	info, regular, err := archivePageFileStats(path)
+	if err != nil {
+		glog.Warningf(
+			"refresh: stat archived page %q failed, leaving its entry: %v",
+			path,
+			err,
+		)
+		return false
+	}
+	if !regular {
+		i.removeChangedPage(page, batch)
+		return true
+	}
+	if i.pageStatUnchanged(page, info) {
+		return true
+	}
+	entry, outcome := i.readArchiveEntry(ctx, page.dir, page.name, path)
+	switch outcome {
+	case archiveReadOK:
+		batch.upsertArchive(entry)
+		i.rememberPageStat(page, info)
+		return true
+	case archiveReadNotRegular:
+		i.removeChangedPage(page, batch)
+		return true
+	default:
+		glog.Warningf(
+			"refresh: reading archived page %q failed, leaving its entry for the next tick",
+			path,
+		)
+		return false
+	}
 }
 
 // applyUnparseablePage handles a page whose bytes are readable but whose
@@ -662,12 +730,18 @@ func (i *Index) rememberPageStat(page changedPage, info os.FileInfo) {
 	i.mu.Unlock()
 }
 
-// forgetPageStat drops a page's stat after it is removed, so a page that
-// reappears at the same path is read rather than skipped.
-func (i *Index) forgetPageStat(page changedPage) {
-	i.mu.Lock()
-	delete(i.refreshStat, page)
-	i.mu.Unlock()
+// forgetRemovedPathStatLocked drops the page-stat cache entry of a removed
+// vault-relative page path. Every removal path (live and archive, direct and
+// batched) calls it under i.mu, so a page restored with the same size and mtime
+// is always re-read rather than skipped by pageStatUnchanged.
+func (i *Index) forgetRemovedPathStatLocked(relPath string) {
+	if dateDir, name, ok := parseArchivePath(i.cfg.TasksDir, relPath); ok {
+		delete(i.refreshStat, changedPage{dir: dateDir, name: name, archive: true})
+		return
+	}
+	dir := filepath.ToSlash(filepath.Dir(relPath))
+	name := strings.TrimSuffix(filepath.Base(relPath), ".md")
+	delete(i.refreshStat, changedPage{dir: dir, name: name})
 }
 
 // removeChangedPage drops the row of a page that no longer exists on disk. The
@@ -675,6 +749,10 @@ func (i *Index) forgetPageStat(page changedPage) {
 // on a filesystem path: passing the absolute one matched nothing, so a deleted page
 // kept its row while the base advanced and no later diff re-listed it.
 func (i *Index) removeChangedPage(page changedPage, batch *refreshBatch) {
+	if page.archive {
+		batch.removeArchive(archivePath(i.cfg.TasksDir, page.dir, page.name))
+		return
+	}
 	relPath := filepath.Join(page.dir, page.name+".md")
 	switch page.dir {
 	case i.cfg.GoalsDir:

@@ -28,7 +28,7 @@ var _ = Describe("TaskParts", func() {
 		attached, attachedRoot := newVaultIndex(ctx, "seibert-brogrammers", metrics)
 		primary.Attach(attached)
 
-		parts := primary.TaskParts(vaultapi.TaskFilter{})
+		parts := primary.TaskParts(context.Background(), vaultapi.TaskFilter{})
 		Expect(parts).To(HaveLen(2))
 		Expect(parts[0].Vault).To(Equal("private-personal"))
 		Expect(parts[1].Vault).To(Equal("seibert-brogrammers"))
@@ -49,7 +49,7 @@ var _ = Describe("TaskParts", func() {
 			domain.Content("---\ntask_identifier: gamma-1\nstatus: in_progress\n---\nBody\n"),
 		))
 
-		after := primary.TaskParts(vaultapi.TaskFilter{})
+		after := primary.TaskParts(context.Background(), vaultapi.TaskFilter{})
 		Expect(after).To(HaveLen(2))
 		Expect(after[0].Generation).To(Equal(before[0]))
 		Expect(after[1].Generation).To(BeNumerically(">", before[1]))
@@ -65,7 +65,7 @@ var _ = Describe("TaskParts", func() {
 			},
 			domain.Content("---\ntask_identifier: delta-1\nstatus: in_progress\n---\nBody\n"),
 		))
-		final := primary.TaskParts(vaultapi.TaskFilter{})
+		final := primary.TaskParts(context.Background(), vaultapi.TaskFilter{})
 		Expect(final[0].Generation).To(BeNumerically(">", after[0].Generation))
 		Expect(final[1].Generation).To(Equal(after[1].Generation))
 		Expect(final[0].Items).To(HaveLen(2))
@@ -83,25 +83,25 @@ var _ = Describe("TaskParts", func() {
 		Expect(versions[0].Vault).To(Equal("private-personal"))
 		Expect(versions[1].Vault).To(Equal("seibert-brogrammers"))
 
-		parts := primary.TaskParts(vaultapi.TaskFilter{})
+		parts := primary.TaskParts(context.Background(), vaultapi.TaskFilter{})
 		Expect(versions[0].Generation).To(Equal(parts[0].Generation))
 		Expect(versions[1].Generation).To(Equal(parts[1].Generation))
 
-		items, _, gen, ok := primary.QueryTaskPart(vaultapi.TaskFilter{}, 0)
+		items, _, gen, ok := primary.QueryTaskPart(context.Background(), vaultapi.TaskFilter{}, 0)
 		Expect(ok).To(BeTrue())
 		Expect(gen).To(Equal(versions[0].Generation))
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Vault).To(Equal("private-personal"))
 
-		items, _, gen, ok = primary.QueryTaskPart(vaultapi.TaskFilter{}, 1)
+		items, _, gen, ok = primary.QueryTaskPart(context.Background(), vaultapi.TaskFilter{}, 1)
 		Expect(ok).To(BeTrue())
 		Expect(gen).To(Equal(versions[1].Generation))
 		Expect(items).To(HaveLen(1))
 		Expect(items[0].Vault).To(Equal("seibert-brogrammers"))
 
-		_, _, _, ok = primary.QueryTaskPart(vaultapi.TaskFilter{}, 2)
+		_, _, _, ok = primary.QueryTaskPart(context.Background(), vaultapi.TaskFilter{}, 2)
 		Expect(ok).To(BeFalse())
-		_, _, _, ok = primary.QueryTaskPart(vaultapi.TaskFilter{}, -1)
+		_, _, _, ok = primary.QueryTaskPart(context.Background(), vaultapi.TaskFilter{}, -1)
 		Expect(ok).To(BeFalse())
 	})
 })

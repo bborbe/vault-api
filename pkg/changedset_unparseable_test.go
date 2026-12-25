@@ -109,7 +109,7 @@ var _ = Describe("Incremental refresh of a page that stops parsing", func() {
 
 		_, _, err := index.RefreshChanged(ctx, store)
 		Expect(err).To(BeNil())
-		tasks, warnings, _ := index.QueryTasks(vaultapi.TaskFilter{})
+		tasks, warnings, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(tasks).To(HaveLen(1))
 		Expect(tasks[0].Status).To(Equal("next"))
 		Expect(warnings).To(Equal(0))
@@ -118,7 +118,7 @@ var _ = Describe("Incremental refresh of a page that stops parsing", func() {
 		Expect(os.WriteFile(taskPath, []byte(brokenPage), 0o600)).To(Succeed())
 		_, _, err = index.RefreshChanged(ctx, store)
 		Expect(err).To(BeNil())
-		tasks, warnings, _ = index.QueryTasks(vaultapi.TaskFilter{})
+		tasks, warnings, _ = index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 		Expect(tasks).To(BeEmpty())
 		Expect(warnings).To(Equal(1))
 	})

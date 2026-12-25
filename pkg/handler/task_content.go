@@ -236,18 +236,40 @@ func loadCommittedDocument(
 	ref string,
 ) (document, bool) {
 	item, found, invalid := deps.index.GetTask(id)
-	if !found {
-		if invalid != "" {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
-				"error":  "invalid_frontmatter",
-				"reason": invalid,
-				"path":   id,
-			})
-			return document{}, false
-		}
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+	if found {
+		return committedDocument(ctx, w, deps, item, ref)
+	}
+	if invalid != "" {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":  "invalid_frontmatter",
+			"reason": invalid,
+			"path":   id,
+		})
 		return document{}, false
 	}
+	entry, state, archived := deps.index.LookupArchivedTask(id)
+	if !archived || state != vaultapi.ArchiveReady {
+		writeArchiveMiss(w, state)
+		return document{}, false
+	}
+	// A committed read must read only at ref: build the item from the archive
+	// entry (path, title, id, status) and let committedDocument read the bytes
+	// at ref, so a missing or unparseable working-tree copy cannot fail a read
+	// whose ref holds the page.
+	archivedItem := vaultapi.TaskItem{}
+	vaultapi.ApplyArchiveEntryFields(&archivedItem, entry)
+	return committedDocument(ctx, w, deps, archivedItem, ref)
+}
+
+// committedDocument reads the indexed item's page at ref and parses its
+// frontmatter, answering the differ and parse failures itself.
+func committedDocument(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	item vaultapi.TaskItem,
+	ref string,
+) (document, bool) {
 	raw, err := deps.differ.ReadAt(ctx, ref, item.Path)
 	if err != nil {
 		// A path absent from a ref that does resolve is the ordinary
@@ -434,19 +456,7 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 			readdressRetry(ctx, w, deps, &document, previous)
 			return
 		}
-		if occupant, found := readdressOccupant(deps, document, next); found &&
-			occupant.Path != document.item.Path {
-			// A different page already answers to the target. The Path comparison
-			// is what separates that from the task's own title or slug resolving
-			// back to itself — GetTask keys identifier, name and slug in one map,
-			// so re-addressing to one's own title lands here otherwise and would
-			// answer 409 naming the task itself.
-			writeJSON(w, http.StatusConflict, map[string]string{
-				"error":           "task_exists",
-				"id":              occupant.Title,
-				"task_identifier": occupant.ID,
-				"status":          occupant.Status,
-			})
+		if readdressRefused(w, deps, document, next) {
 			return
 		}
 		document.set("task_identifier", next)
@@ -467,17 +477,91 @@ func handleReaddressTask(deps writeDeps) http.HandlerFunc {
 	}
 }
 
-// readdressOccupant resolves the page that already answers to a re-address
+// readdressOccupant resolves the live page that already answers to a re-address
 // target, inside the vault the task being moved belongs to. A primary-only lookup
 // would miss a collision in an attached vault — and would report a collision with
-// a primary page that the move never touches.
-func readdressOccupant(deps writeDeps, doc document, next string) (vaultapi.TaskItem, bool) {
-	if deps.isPrimaryVault(doc.vault) {
-		item, found, _ := deps.index.GetTask(next)
-		return item, found
+// a primary page that the move never touches. Live rows only: an archived
+// occupant is answered by readdressArchivedOccupant for every vault, so the
+// attached vault returns the same archived-occupant payload as the primary.
+func readdressOccupant(
+	deps writeDeps,
+	doc document,
+	next string,
+) (vaultapi.TaskItem, bool) {
+	target := deps.index
+	if !deps.isPrimaryVault(doc.vault) {
+		index, ok := deps.index.VaultIndex(doc.vault)
+		if !ok {
+			return vaultapi.TaskItem{}, false
+		}
+		target = index
 	}
-	item, _, _, found := deps.index.GetAttachedTaskInVault(doc.vault, next)
+	item, found, _ := target.GetTask(next)
 	return item, found
+}
+
+// readdressRefused answers the request when the new identifier may not be
+// written: the archive has not been scanned (503, the shared identifier-write
+// guard), a different live page already answers to the target (409), or an
+// archived page holds it (409). It reports whether the caller must stop.
+func readdressRefused(
+	w http.ResponseWriter,
+	deps writeDeps,
+	document document,
+	next string,
+) bool {
+	if !archiveReadyForVault(w, deps, document.vault) {
+		return true
+	}
+	if occupant, found := readdressOccupant(deps, document, next); found &&
+		occupant.Path != document.item.Path {
+		// A different page already answers to the target. The Path comparison
+		// is what separates that from the task's own title or slug resolving
+		// back to itself — GetTask keys identifier, name and slug in one map,
+		// so re-addressing to one's own title lands here otherwise and would
+		// answer 409 naming the task itself.
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":           "task_exists",
+			"id":              occupant.Title,
+			"task_identifier": occupant.ID,
+			"status":          occupant.Status,
+		})
+		return true
+	}
+	entry, state, archived := readdressArchivedOccupant(deps, document, next)
+	if state != vaultapi.ArchiveReady {
+		writeArchiveMiss(w, state)
+		return true
+	}
+	if archived {
+		// An archived page already holds the target identifier; minting it on
+		// a live page would leave two pages sharing one identifier, the live
+		// row shadowing the archived one.
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "task_exists",
+			"id":    next,
+			"path":  entry.Path,
+		})
+		return true
+	}
+	return false
+}
+
+// readdressArchivedOccupant reports an archived page that already holds the
+// target identifier, inside the vault the task being moved belongs to.
+func readdressArchivedOccupant(
+	deps writeDeps,
+	doc document,
+	next string,
+) (vaultapi.ArchiveEntry, vaultapi.ArchiveState, bool) {
+	if deps.isPrimaryVault(doc.vault) {
+		return deps.index.LookupArchivedTask(next)
+	}
+	target, ok := deps.index.VaultIndex(doc.vault)
+	if !ok {
+		return vaultapi.ArchiveEntry{}, vaultapi.ArchiveNotLoaded, false
+	}
+	return target.LookupArchivedTask(next)
 }
 
 // The metrics_ namespace is not defined here either. lib.TaskPatchFieldAdmitted
@@ -652,6 +736,9 @@ func handlePutTaskContent(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
+		if refuseArchivedWrite(w, document) {
+			return
+		}
 		if err := document.writer.WriteFile(ctx, document.item.Path, []byte(replaced)); err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]string{
 				"error":  "git_rest_failed",
@@ -715,6 +802,18 @@ func handleCreateTask(deps writeDeps) http.HandlerFunc {
 		path := filepath.ToSlash(filepath.Join(deps.tasksDir, title+".md"))
 		if _, err := os.Stat(filepath.Join(deps.vaultPath, filepath.FromSlash(path))); err == nil {
 			answerOccupiedPath(ctx, w, deps, request, title, path)
+			return
+		}
+		if !archiveReadyForVault(w, deps, "") {
+			return
+		}
+		entry, state, archived := deps.index.LookupArchivedTask(title)
+		if state != vaultapi.ArchiveReady {
+			writeArchiveMiss(w, state)
+			return
+		}
+		if archived {
+			writeTaskExists(w, entry.Path, archivedOccupant(entry), true)
 			return
 		}
 		frontmatter, ok := prepareCreateFrontmatter(w, deps, request.Frontmatter, path)
@@ -990,6 +1089,53 @@ func reopenTerminalTask(
 	})
 }
 
+// archiveReadyForIdentifierWrite reports whether a write that creates a page or
+// persists a task_identifier in the primary vault may proceed: while the archive
+// has not been scanned successfully the table is empty and cannot prove the
+// identifier is free, so the write fails closed with 503 and writes nothing. It
+// is the one guard every such write calls.
+func archiveReadyForIdentifierWrite(w http.ResponseWriter, deps writeDeps) bool {
+	return archiveReadyForVault(w, deps, "")
+}
+
+// archiveReadyForVault reports whether the archive of the vault a write targets
+// has been scanned successfully. The vault is resolved the way the write
+// resolved it — the primary for an unnamed or primary vault, otherwise the named
+// attached vault — so an attached vault's archive state is never judged by the
+// primary's.
+func archiveReadyForVault(w http.ResponseWriter, deps writeDeps, vault string) bool {
+	target := deps.index
+	if !deps.isPrimaryVault(vault) {
+		index, ok := deps.index.VaultIndex(vault)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return false
+		}
+		target = index
+	}
+	if target.ArchiveState() == vaultapi.ArchiveReady {
+		return true
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"error": "archive_index_unavailable",
+	})
+	return false
+}
+
+// archivedOccupant builds the occupant identity a create refusal names for an
+// archived page, so the caller can tell which archived record holds the title or
+// identifier.
+func archivedOccupant(entry vaultapi.ArchiveEntry) vaultapi.TaskItem {
+	// ID stays empty when the page carries no task_identifier: writeTaskExists
+	// then omits task_identifier from the payload, as the live occupant path does.
+	return vaultapi.TaskItem{
+		ID:     entry.TaskIdentifier,
+		Title:  entry.Title,
+		Path:   entry.Path,
+		Status: entry.Status,
+	}
+}
+
 // prepareCreateFrontmatter validates the caller's frontmatter and returns it
 // ready to serialise, answering the request itself when any of it is refused.
 func prepareCreateFrontmatter(
@@ -998,6 +1144,11 @@ func prepareCreateFrontmatter(
 	fields map[string]any,
 	path string,
 ) (map[string]any, bool) {
+	// Every create and reopen persists a task_identifier here, so the guard
+	// lives at this one place.
+	if !archiveReadyForIdentifierWrite(w, deps) {
+		return nil, false
+	}
 	frontmatter := fields
 	if frontmatter == nil {
 		frontmatter = map[string]any{}
@@ -1034,6 +1185,19 @@ func prepareCreateFrontmatter(
 				"error": "task_exists",
 				"id":    identifier,
 				"path":  path,
+			})
+			return nil, false
+		}
+		entry, state, archived := deps.index.LookupArchivedTask(identifier)
+		if state != vaultapi.ArchiveReady {
+			writeArchiveMiss(w, state)
+			return nil, false
+		}
+		if archived {
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": "task_exists",
+				"id":    identifier,
+				"path":  entry.Path,
 			})
 			return nil, false
 		}

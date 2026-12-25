@@ -375,4 +375,306 @@ var _ = Describe("Emitter", func() {
 			Expect(publisher.changed[0].TaskIdentifier).To(Equal(lib.TaskIdentifier("probe-task")))
 		})
 	})
+
+	Describe("Emit on archive moves", func() {
+		const (
+			livePath    = "25 Tasks/Probe Task.md"
+			archivePath = "25 Tasks/archive/2026/12/15/Probe Task.md"
+			oldHead     = "aaaaaaa1"
+			newHead     = "bbbbbbb2"
+		)
+		finished := "---\ntask_identifier: " + probeIdentifier +
+			"\nstatus: completed\n---\n# Probe\n"
+		editedArchive := "---\ntask_identifier: " + probeIdentifier +
+			"\nstatus: completed\n---\n# Probe edited\n"
+		otherIdentifier := "---\ntask_identifier: 22222222-2222-2222-2222-222222222222" +
+			"\nstatus: completed\n---\n# Probe\n"
+		reopened := "---\ntask_identifier: " + probeIdentifier +
+			"\nstatus: in_progress\n---\n# Reopened\n"
+
+		It("publishes no event for a page moved into the archive in one commit", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath:    []byte(finished),
+				newHead + ":" + archivePath: []byte(finished),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
+
+		It("publishes no event when the page is moved and changed at once", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath:    []byte(finished),
+				newHead + ":" + archivePath: []byte(editedArchive),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
+
+		It("publishes only the old tombstone when the moved page carries a new identifier", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath:    []byte(finished),
+				newHead + ":" + archivePath: []byte(otherIdentifier),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(Equal([]lib.TaskIdentifier{
+				lib.TaskIdentifier(probeIdentifier),
+			}))
+		})
+
+		It("publishes nothing for the archive add of a move split over two diffs", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				newHead + ":" + archivePath: []byte(finished),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
+
+		It(
+			"publishes one tombstone for the later live delete of a move split over two diffs",
+			func() {
+				differ.changes = []vaultapi.Change{
+					{Path: livePath, Status: vaultapi.ChangeDeleted},
+				}
+				differ.readAtByHeadPath = map[string][]byte{
+					oldHead + ":" + livePath: []byte(finished),
+				}
+
+				Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+				Expect(publisher.changed).To(BeEmpty())
+				Expect(publisher.deleted).To(Equal([]lib.TaskIdentifier{
+					lib.TaskIdentifier(probeIdentifier),
+				}))
+			},
+		)
+
+		It(
+			"publishes exactly one upsert for a page moved back from the archive to the live folder",
+			func() {
+				differ.changes = []vaultapi.Change{
+					{Path: archivePath, Status: vaultapi.ChangeDeleted},
+					{Path: livePath, Status: vaultapi.ChangeAdded},
+				}
+				differ.readAtByHeadPath = map[string][]byte{
+					oldHead + ":" + archivePath: []byte(finished),
+					newHead + ":" + livePath:    []byte(reopened),
+				}
+
+				Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+				Expect(publisher.deleted).To(BeEmpty())
+				Expect(publisher.changed).To(HaveLen(1))
+				Expect(
+					publisher.changed[0].TaskIdentifier,
+				).To(Equal(lib.TaskIdentifier(probeIdentifier)))
+				Expect(string(publisher.changed[0].Content)).To(Equal("# Reopened\n"))
+			},
+		)
+
+		It("publishes nothing for the archive delete of a move back split over two diffs", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: archivePath, Status: vaultapi.ChangeDeleted},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + archivePath: []byte(finished),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
+
+		It(
+			"publishes exactly one upsert for the live add of a move back split over two diffs",
+			func() {
+				differ.changes = []vaultapi.Change{
+					{Path: livePath, Status: vaultapi.ChangeAdded},
+				}
+				differ.readAtByHeadPath = map[string][]byte{
+					newHead + ":" + livePath: []byte(reopened),
+				}
+
+				Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+				Expect(publisher.deleted).To(BeEmpty())
+				Expect(publisher.changed).To(HaveLen(1))
+				Expect(
+					publisher.changed[0].TaskIdentifier,
+				).To(Equal(lib.TaskIdentifier(probeIdentifier)))
+			},
+		)
+
+		It("publishes nothing for changes confined to the archive folder", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: archivePath, Status: vaultapi.ChangeModified},
+				{Path: archivePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtContent = []byte(finished)
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
+
+		It(
+			"publishes the live upsert but no tombstone when a page is moved into the archive and recreated live",
+			func() {
+				differ.changes = []vaultapi.Change{
+					{Path: livePath, Status: vaultapi.ChangeDeleted},
+					{Path: archivePath, Status: vaultapi.ChangeAdded},
+					{Path: livePath, Status: vaultapi.ChangeAdded},
+				}
+				differ.readAtByHeadPath = map[string][]byte{
+					oldHead + ":" + livePath:    []byte(finished),
+					newHead + ":" + archivePath: []byte(finished),
+					newHead + ":" + livePath:    []byte(reopened),
+				}
+
+				Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+				Expect(publisher.deleted).To(BeEmpty())
+				Expect(publisher.changed).To(HaveLen(1))
+				Expect(string(publisher.changed[0].Content)).To(Equal("# Reopened\n"))
+			},
+		)
+
+		It("keeps the tombstone when the added archive page does not parse", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath:    []byte(finished),
+				newHead + ":" + archivePath: []byte("not frontmatter at all"),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(Equal([]lib.TaskIdentifier{
+				lib.TaskIdentifier(probeIdentifier),
+			}))
+		})
+
+		It(
+			"still publishes one tombstone for a deleted live page with no archive copy in the diff",
+			func() {
+				differ.changes = []vaultapi.Change{
+					{Path: livePath, Status: vaultapi.ChangeDeleted},
+				}
+				differ.readAtByHeadPath = map[string][]byte{
+					oldHead + ":" + livePath: []byte(finished),
+				}
+
+				Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+				Expect(publisher.changed).To(BeEmpty())
+				Expect(publisher.deleted).To(Equal([]lib.TaskIdentifier{
+					lib.TaskIdentifier(probeIdentifier),
+				}))
+			},
+		)
+
+		It("publishes nothing for a nested path that is neither live nor archive", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: "25 Tasks/sub/Probe Task.md", Status: vaultapi.ChangeAdded},
+				{Path: "25 Tasks/sub/Probe Task.md", Status: vaultapi.ChangeDeleted},
+			}
+			differ.readAtContent = []byte(finished)
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
+
+		It("publishes one final upsert when an open page is moved and finished at once", func() {
+			open := "---\ntask_identifier: " + probeIdentifier +
+				"\nstatus: in_progress\n---\n# Open\n"
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath:    []byte(open),
+				newHead + ":" + archivePath: []byte(finished),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.deleted).To(BeEmpty())
+			Expect(publisher.changed).To(HaveLen(1))
+			Expect(publisher.changed[0].TaskIdentifier).
+				To(Equal(lib.TaskIdentifier(probeIdentifier)))
+			Expect(publisher.changed[0].Frontmatter["status"]).To(Equal("completed"))
+		})
+
+		It("publishes nothing when an open page is moved and stays open", func() {
+			open := "---\ntask_identifier: " + probeIdentifier +
+				"\nstatus: in_progress\n---\n# Open\n"
+			openEdited := "---\ntask_identifier: " + probeIdentifier +
+				"\nstatus: in_progress\n---\n# Open edited\n"
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath:    []byte(open),
+				newHead + ":" + archivePath: []byte(openEdited),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).To(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
+
+		It("fails and publishes nothing when an added archive page cannot be read", func() {
+			differ.changes = []vaultapi.Change{
+				{Path: livePath, Status: vaultapi.ChangeDeleted},
+				{Path: archivePath, Status: vaultapi.ChangeAdded},
+			}
+			differ.readAtByHeadPath = map[string][]byte{
+				oldHead + ":" + livePath: []byte(finished),
+			}
+			differ.readAtErrByHead = map[string]error{
+				newHead: errors.New("object store read failed"),
+			}
+
+			Expect(emitter.Emit(ctx, oldHead, newHead)).NotTo(Succeed())
+
+			Expect(publisher.changed).To(BeEmpty())
+			Expect(publisher.deleted).To(BeEmpty())
+		})
+	})
 })

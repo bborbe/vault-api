@@ -162,7 +162,7 @@ var _ = Describe("fingerprint reuse", func() {
 			Expect(scans).To(Equal(0))
 			Expect(index.Idle(ctx)).To(BeFalse())
 
-			items, _, _ := index.QueryTasks(TaskFilter{})
+			items, _, _ := index.QueryTasks(context.Background(), TaskFilter{})
 			Expect(items).To(HaveLen(1))
 			Expect(items[0].Status).To(Equal("completed"))
 		},

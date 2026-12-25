@@ -44,6 +44,10 @@ func (m *countingMetrics) SetOpenTasks(map[vaultapi.OpenTaskKey]int) {}
 
 func (m *countingMetrics) SetGitRestWriteStalled(bool) {}
 
+func (m *countingMetrics) SetArchiveUnreadablePages(int) {}
+
+func (m *countingMetrics) SetArchiveNonterminalPages(int) {}
+
 var _ = Describe("Task content endpoints", func() {
 	const secret = "test-secret"
 	const contentBody = "## Notes\n\nwritten by the API\n"
@@ -73,6 +77,8 @@ var _ = Describe("Task content endpoints", func() {
 			TasksDir:  "25 Tasks",
 			GoalsDir:  "24 Goals",
 		}, fakeMetrics{})
+		// Scan the empty archive once so a miss answers 404 rather than 503.
+		Expect(index.Build(ctx, newTestStore())).To(Succeed())
 
 		writer = &fakeWriter{}
 		publisher = &recordingPublisher{}
