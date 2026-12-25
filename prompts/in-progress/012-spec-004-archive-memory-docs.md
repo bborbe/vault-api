@@ -25,7 +25,7 @@ Read docs/dod.md and .golangci.yml for project conventions (no repo-root CLAUDE.
 Repo facts verified for this work:
 - `go test ./pkg -run TestArchiveIndexMemory -count=1 -v` matches a plain top-level Go test in `pkg` (the Ginkgo suite there is `TestVaultApi`, not `TestSuite`); add the named function `TestArchiveIndexMemory` in `pkg` (`package vaultapi_test`, which may import `pkg/handler` for the list path).
 - `CHANGELOG.md` may already carry an `## Unreleased` section above the released sections (v0.97.x); add the bullet under the existing `## Unreleased` (create it above the top section only if absent) and keep every archive bullet there.
-- The byte-identical list assertion drives the real router list path (`handler.NewHandler` + `GET /api/v1/tasks` via `httptest`) for the same fixture with and without the archive folder.
+- The byte-identical list assertion drives the real router list path (`handler.NewHandler` + `GET /api/v1/tasks` via `httptest`) for the same fixture with and without the archive folder. `handler.NewHandler` takes 13 arguments and no existing `pkg` test constructs it; for `GET /api/v1/tasks` the minimal deps are the index, the store and the clock — pass nil for publisher, refs and links.
 
 Read before changing anything:
 - `pkg/build_peak_allocation_test.go` — `buildPeakBaselineBytes` (115186736), `TestBuildPeakAllocation`, the `/memory/classes/heap/objects:bytes` sampling via `runtime/metrics`, `runtime.GC()`, and the git-committed fixture pattern so the build takes the production export path.
@@ -45,7 +45,7 @@ Lessons from spec 003's ten review rounds: take time from the injected clock (ne
    - Build a temp vault fixture with 40,000 small archived pages under `25 Tasks/archive/2026/12/01/` (minimal frontmatter: `status: completed`, `task_identifier`, no body) and 2,000 live pages of ~15 KB each under `25 Tasks/`, committed to git so the build takes the export path (same fixture shape as `pkg/build_peak_allocation_test.go`).
    - Measure the retained heap delta after `Build` and `runtime.GC()`, read from `/memory/classes/heap/objects:bytes` (the measured value, never a constant), against the same fixture without archived pages: must be ≤ 32 MiB. Measure each fixture with the other index dropped and `runtime.GC()` before reading (or in separate runs), so both indexes are not counted in one delta.
    - Measure the full-build peak live heap and assert it is within the existing bar: `buildPeakBaselineBytes * 60 / 100` (the same expression `TestBuildPeakAllocation` uses).
-   - Assert `QueryTasks(TaskFilter{})` returns exactly the 2,000 live rows and no archived title.
+   - Assert `QueryTasks(ctx, TaskFilter{})` returns exactly the 2,000 live rows and no archived title.
    - Drive the router list path (`handler.NewHandler` + `GET /api/v1/tasks` via `httptest`) and assert the response does not contain any archived page title and is byte-identical with and without the archive pages (normalize `index_age_seconds`, as `pkg/handler/archive_test.go`'s `normalizedListBody` does, or pin the index clock with `SetClock`, because the field is a wall-clock reading).
    - Print the measured retained delta, build peak and row count with `t.Logf`, so `-v` shows them.
    - The test must fail if archived pages are held in the live task slice (the row count and retained delta assertions catch it).
@@ -59,7 +59,7 @@ Lessons from spec 003's ten review rounds: take time from the injected clock (ne
    - a failed move-back delete answers 500 `{"error":"archive_move_failed","archived_path":"<archived path>"}`.
    - The literal phrases `archived task pages` and `archive_index_unavailable` must each appear at least once.
 
-3. `CHANGELOG.md`: add one `- feat: **...**` bullet under the existing `## Unreleased` section at the top of the file (currently above `## v0.97.2`), describing the archive table, lookup fallback, list visibility, fail-closed 503 and the two gauges (matching the style of the existing bullets, naming the changed files). Create `## Unreleased` above the newest version section only if it is absent; do not add a second `## Unreleased` section. The bullet must contain the substring `archiv` so `awk '/^## /{sec=$0} /archiv/{print sec}' CHANGELOG.md` prints only `## Unreleased`.
+3. `CHANGELOG.md`: add one `- feat: **...**` bullet under the existing `## Unreleased` section at the top of the file (currently above `## v0.97.2`; the part 1 archive table, lookup fallback, list visibility, 503 and gauges are already recorded there by the earlier prompts — do not duplicate them). The new bullet describes this prompt's work: the archived-page write side (reopen/move-back/heal, sweep of stale archive copies), the 40,000-page memory bound with `pkg/archive_memory_test.go`, and the README documentation, naming the changed files in the existing bullet style. Create `## Unreleased` above the newest version section only if it is absent; do not add a second `## Unreleased` section. The bullet must contain the substring `archiv` so `awk '/^## /{sec=$0} /archiv/{print sec}' CHANGELOG.md` prints only `## Unreleased`, and it must contain `archive_memory_test.go` or `40,000` so the verification grep finds it.
 
 4. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criteria AC4 (40,000 archived pages ≤ 32 MiB retained heap, build peak within the bar, QueryTasks returns exactly the live rows, list excludes archived titles and is byte-identical) and AC5 (no archive folder means no behaviour change; precommit green; CHANGELOG under `## Unreleased`; README carries `archived task pages` and `archive_index_unavailable`) against the change.
 </requirements>
@@ -82,7 +82,7 @@ Run `go test -mod=mod ./pkg -run '^TestArchiveIndexMemory$' -count=1 -v` — mus
 
 Run `go test -mod=mod ./pkg -run TestBuildPeakAllocation -count=1 -v` — the existing peak bar must still pass.
 
-Run `awk '/^## /{sec=$0} /archiv/ && sec=="## Unreleased"{found=1} END{print found?"## Unreleased":"MISSING"}' CHANGELOG.md` — must print `## Unreleased`, and confirm the new bullet is present by grepping the `## Unreleased` section for a distinctive phrase from requirement 3 (for example `archive_memory_test.go` or `40,000`).
+Run `awk '/^## /{sec=$0} /archiv/ && sec=="## Unreleased"{found=1} END{print found?"## Unreleased":"MISSING"}' CHANGELOG.md` — must print `## Unreleased`. Then `awk '/^## /{sec=$0} /archive_memory_test\.go|40,000/{if (sec=="## Unreleased") print "bullet found under: " sec}' CHANGELOG.md` — must print `bullet found under: ## Unreleased`.
 
 Run `grep -c 'archived task pages' README.md` and `grep -c 'archive_index_unavailable' README.md` — each must print a number ≥ 1.
 </verification>
