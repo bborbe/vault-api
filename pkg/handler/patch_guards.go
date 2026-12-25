@@ -215,6 +215,14 @@ func resolveDeferHold(
 // guardCompleteGate refuses a write that sets status: completed unless the task's
 // Success Criteria are all ticked and an evidence section exists. It reads the
 // body, which is where the boxes live.
+//
+// An agent task (frontmatter task_type non-empty) that carries no Success
+// Criteria section is exempt from the evidence-section requirement: the
+// controller's result writer completes it from the agent's own result sections
+// (## Result / ## Review / ## Verdict), so demanding "# Results" or
+// "# Pull Requests" refused every agent result with complete_gate_failed and
+// left the task in ai_review to be re-triggered. A page with a Success Criteria
+// section keeps the full gate, and a page without task_type keeps it too.
 func guardCompleteGate(w http.ResponseWriter, request map[string]any, doc document) bool {
 	raw, present := request["status"]
 	if !present {
@@ -228,25 +236,60 @@ func guardCompleteGate(w http.ResponseWriter, request map[string]any, doc docume
 	if replaced, ok := request["body"].(string); ok {
 		body = replaced
 	}
-	if completeGateOpen(body) {
+	if completeGateOpen(body, isAgentTask(doc.frontmatter)) {
 		writeRefusalError(w, rules.RefuseCompleteGate(), doc.item.Path)
 		return false
 	}
 	return true
 }
 
+// isAgentTask reports whether the page is an agent task: its frontmatter
+// carries a non-empty task_type (pr-review, github-release, ...). A page
+// without task_type is a human page and keeps the full complete gate.
+func isAgentTask(frontmatter map[string]any) bool {
+	raw, present := frontmatter["task_type"]
+	if !present {
+		return false
+	}
+	value, ok := raw.(string)
+	return ok && strings.TrimSpace(value) != ""
+}
+
 // completeGateOpen reports whether the complete gate refuses: an open box or a
 // missing evidence section. It counts the Success Criteria boxes only, so a
 // checkbox elsewhere in the body neither passes nor fails the gate.
-func completeGateOpen(body string) bool {
-	section := markdownSection(body, "# Success Criteria")
-	for _, line := range strings.Split(section, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "- [ ]") || strings.HasPrefix(trimmed, "- [/]") {
+//
+// agentTask is the page's frontmatter verdict (see isAgentTask). An agent task
+// with no Success Criteria section is not gated on an evidence section; every
+// other page (a Success Criteria section present, or no task_type) keeps the
+// evidence-section requirement.
+func completeGateOpen(body string, agentTask bool) bool {
+	hasCriteria := hasMarkdownSection(body, "# Success Criteria")
+	if hasCriteria {
+		section := markdownSection(body, "# Success Criteria")
+		for _, line := range strings.Split(section, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "- [ ]") || strings.HasPrefix(trimmed, "- [/]") {
+				return true
+			}
+		}
+	}
+	if agentTask && !hasCriteria {
+		return false
+	}
+	return !strings.Contains(body, "# Results") && !strings.Contains(body, "# Pull Requests")
+}
+
+// hasMarkdownSection reports whether the body carries an H1 heading line that
+// equals heading. markdownSection returns an empty string both for a missing
+// heading and for a present-but-empty section, so presence needs its own test.
+func hasMarkdownSection(body, heading string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		if strings.TrimSpace(line) == heading {
 			return true
 		}
 	}
-	return !strings.Contains(body, "# Results") && !strings.Contains(body, "# Pull Requests")
+	return false
 }
 
 // markdownSection returns the text under the given heading up to the next H1.

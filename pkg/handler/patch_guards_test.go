@@ -148,6 +148,51 @@ var _ = Describe("Patch and delete guards", func() {
 		Expect(writer.calls).To(HaveLen(1))
 	})
 
+	It("allows an agent task with no Success Criteria section to complete without an evidence section", func() {
+		seed(
+			"status: in_progress\nphase: ai_review\ntask_type: pr-review\n",
+			"## Review\n\nverdict approve\n",
+		)
+		recorder := call(http.MethodPatch, taskPath, `{"status":"completed"}`)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+	})
+
+	It("still refuses an agent task with an open Success Criteria box", func() {
+		seed(
+			"status: in_progress\nphase: execution\ntask_type: pr-review\n",
+			"# Success Criteria\n\n- [ ] open\n",
+		)
+		recorder := call(http.MethodPatch, taskPath, `{"status":"completed"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("complete_gate_failed"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("still refuses a human page with no Success Criteria section and no evidence section", func() {
+		seed("status: in_progress\nphase: execution\n", "just some notes\n")
+		recorder := call(http.MethodPatch, taskPath, `{"status":"completed"}`)
+		Expect(recorder.Code).To(Equal(http.StatusConflict))
+		Expect(decode(recorder)["error"]).To(Equal("complete_gate_failed"))
+		Expect(writer.calls).To(BeEmpty())
+	})
+
+	It("allows the controller result PATCH to complete an agent task with body and status", func() {
+		seed(
+			"status: in_progress\nphase: ai_review\ntask_type: pr-review\nassignee: pr-reviewer-agent\n",
+			"## Plan\n\nplan\n",
+		)
+		recorder := call(
+			http.MethodPatch,
+			taskPath,
+			`{"status":"completed","phase":"done","last_result_status":"done","current_job":"","assignee":"pr-reviewer-agent","trigger_count":2,"trigger_scope":"ai_review:9ba0f185","body":"## Plan\n\nplan\n\n## Review\n\nverdict approve\n"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusOK))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).To(ContainSubstring("status: completed"))
+		Expect(writer.calls[0].content).To(ContainSubstring("## Review"))
+	})
+
 	It("refuses a TDR decision field on a generic PATCH", func() {
 		seed("type: Trading Decision Record\nstatus: in_progress\n", taskBody)
 		recorder := call(http.MethodPatch, taskPath, `{"selected_option":"x"}`)
