@@ -454,7 +454,9 @@ var _ = Describe("listCache row reuse", func() {
 		})
 		Expect(mapPointer(first.base)).To(Equal(mapPointer(base)))
 		Expect(first.overlay).To(HaveLen(1))
-		Expect(first.size).To(Equal(1002))
+		// The shadowed base entry still holds its body and map slot until the
+		// fold, so the budget charges both entries.
+		Expect(first.size).To(Equal(1012))
 		row, ok := first.get("row-001")
 		Expect(ok).To(BeTrue())
 		Expect(row.hash).To(Equal(uint64(1001)))
@@ -479,6 +481,27 @@ var _ = Describe("listCache row reuse", func() {
 		row, ok = cur.get("row-099")
 		Expect(ok).To(BeTrue())
 		Expect(row.hash).To(Equal(uint64(2099)))
+		// The folded set charges each row once, plus the rows encoded since.
+		compacted := 0
+		for _, row := range cur.base {
+			compacted += row.size
+		}
+		Expect(cur.size).To(BeNumerically(">=", compacted))
+		Expect(cur.size).To(BeNumerically("<=", compacted+len(cur.overlay)*12))
+	})
+
+	It("refreshes the eviction order when every row matches its cached content", func() {
+		cache := newListCache()
+		tasks := makeRows(exportTime())
+		indexes := allIndexes(len(tasks))
+		_, ok := cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		_, ok = cache.marshalTaskPartRows("1\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowOrder).To(Equal([]string{"0\x00*", "1\x00*"}))
+		_, ok = cache.marshalTaskPartRows("0\x00*", tasks, indexes, nil)
+		Expect(ok).To(BeTrue())
+		Expect(cache.rowOrder).To(Equal([]string{"1\x00*", "0\x00*"}))
 	})
 })
 

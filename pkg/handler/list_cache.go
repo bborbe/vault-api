@@ -245,7 +245,11 @@ func (s *rowSet) withEncoded(encoded map[string]cachedRow) *rowSet {
 	}
 	size := s.size
 	for rowKey, cached := range encoded {
-		if old, ok := s.get(rowKey); ok {
+		// A row encoded again shadows its previous entry. When that entry sits
+		// in the overlay it is dropped with this copy, so its charge goes; when
+		// it sits in the base the base map keeps its body and slot until the
+		// overlay is folded into a fresh base, so the budget charges both.
+		if old, ok := s.overlay[rowKey]; ok {
 			size -= old.size
 		}
 		overlay[rowKey] = cached
@@ -259,7 +263,11 @@ func (s *rowSet) withEncoded(encoded map[string]cachedRow) *rowSet {
 		for rowKey, old := range overlay {
 			merged[rowKey] = old
 		}
-		return &rowSet{base: merged, size: size}
+		compacted := 0
+		for _, row := range merged {
+			compacted += row.size
+		}
+		return &rowSet{base: merged, size: compacted}
 	}
 	return &rowSet{base: s.base, overlay: overlay, size: size}
 }
@@ -770,11 +778,25 @@ func (c *listCache) marshalTaskPartRows(
 	if encoded == nil {
 		// Every row matched its cached content: the stored set already holds
 		// exactly these rows, so the rebuild stores nothing and allocates no
-		// map.
+		// map — only its eviction order is refreshed, as a store would.
+		c.touchRowSet(key)
 		return buf, true
 	}
 	c.storeRowSet(key, previous.withEncoded(encoded))
 	return buf, true
+}
+
+// touchRowSet moves key to the end of the row-set eviction order without
+// replacing its set: a rebuild whose rows all matched still counts as a use,
+// so an actively rebuilt set is not the next one evicted.
+func (c *listCache) touchRowSet(key string) {
+	c.rowsMu.Lock()
+	defer c.rowsMu.Unlock()
+	if _, ok := c.rowSets[key]; !ok {
+		return
+	}
+	c.dropRowOrderLocked(key)
+	c.rowOrder = append(c.rowOrder, key)
 }
 
 // rowAppend is one appendRow result: the row's cache key, the entry the row
