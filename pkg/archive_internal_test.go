@@ -468,8 +468,17 @@ var _ = Describe("Fresh read with an unreadable archived row", func() {
 		}, "")
 		_, _, _, ok := index.queryTasksChecked(ctx, TaskFilter{})
 		Expect(ok).To(BeFalse())
+		// The cached path keeps serving the live rows while naming the gap in
+		// excluded/warnings (the task list never answers 503 because of the
+		// archive; spec 003 Desired Behavior 4).
 		_, _, _, _, ok = index.TaskPartRows(ctx, TaskFilter{}, 0)
-		Expect(ok).To(BeFalse())
+		Expect(ok).To(BeTrue())
+		_, excluded, _ := index.QueryTasksForList(ctx, TaskFilter{}, nil)
+		Expect(excluded).To(ContainElement(ExcludedPage{
+			Vault:  "test",
+			Name:   "25 Tasks/archive/2026/12/01/Delta.md",
+			Reason: "archived page could not be read",
+		}))
 	})
 })
 

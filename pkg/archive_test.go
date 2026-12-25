@@ -271,7 +271,7 @@ var _ = Describe("Archive index state", func() {
 		Expect(items[0].Assignee).To(Equal("head-assignee"))
 	})
 
-	It("reports no generation and ok=false when an archived row cannot be read", func() {
+	It("serves live rows with the gap named and reports no generation when an archived row cannot be read", func() {
 		writeArchived(
 			"2026/12/01",
 			"Delta",
@@ -288,10 +288,16 @@ var _ = Describe("Archive index state", func() {
 			filepath.Join(tasksDir, "archive", "2026", "12", "01", "Delta.md"),
 		)).To(Succeed())
 		_, _, _, _, ok = index.TaskPartRows(ctx, vaultapi.TaskFilter{}, 0)
-		Expect(ok).To(BeFalse())
+		Expect(ok).To(BeTrue())
 		_, _, gen, ok := index.QueryTaskPart(ctx, vaultapi.TaskFilter{}, 0)
 		Expect(ok).To(BeTrue())
 		Expect(gen).To(Equal(uint64(0)))
+		_, excluded, _ := index.QueryTasksForList(ctx, vaultapi.TaskFilter{}, nil)
+		Expect(excluded).To(ContainElement(vaultapi.ExcludedPage{
+			Vault:  "test",
+			Name:   "25 Tasks/archive/2026/12/01/Delta.md",
+			Reason: "archived page could not be read",
+		}))
 	})
 
 })
