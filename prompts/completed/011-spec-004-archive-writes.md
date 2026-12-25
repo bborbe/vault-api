@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [004-archive-task-writes]
+summary: 'Implemented archive write safety: git-rest DeleteFile/ListFiles with FileClient writers, create/reopen/heal against archived occupants, shared move-back before every id-addressed write, stale-index sweep with race and two-clone heal tests, and CHANGELOG update; make precommit passes.'
+execution_id: 0f442755-31cc-5a31-a46b-329a129c5272-exec-011-spec-004-archive-writes
+dark-factory-version: dev
 created: "2026-12-23T22:30:00Z"
 queued: "2026-12-23T21:41:16Z"
+started: "2026-12-25T07:56:42Z"
+completed: "2026-12-25T08:31:41Z"
 ---
 
 # Reopen and write move-back: archive occupant checks, git-rest delete, heal and race safety

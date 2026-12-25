@@ -67,6 +67,14 @@ type ArchiveEntry struct {
 	SourceHead string
 }
 
+// ParseArchivePath matches one vault-relative path against the exact archive
+// layout <tasksDir>/archive/YYYY/MM/DD/<name>.md. It returns the vault-relative
+// date directory, the bare filename stem and whether the path matched. Anything
+// else under the tasks directory is rejected.
+func ParseArchivePath(tasksDir, rel string) (dateDir, name string, ok bool) {
+	return parseArchivePath(tasksDir, rel)
+}
+
 // parseArchivePath matches one vault-relative path against the exact archive
 // layout <tasksDir>/archive/YYYY/MM/DD/<name>.md. It returns the vault-relative
 // date directory, the bare filename stem and whether the path matched. Anything
@@ -408,10 +416,10 @@ func (i *Index) upsertArchiveEntry(entry ArchiveEntry) {
 	batch.commit()
 }
 
-// removeArchivePath removes one archived page's lookup entries and publishes the
+// RemoveArchivePath removes one archived page's lookup entries and publishes the
 // archive gauges. It is the single-event counterpart of the refresh batch's
-// archive removal.
-func (i *Index) removeArchivePath(path string) {
+// archive removal and goes through it so the page stat is forgotten.
+func (i *Index) RemoveArchivePath(path string) {
 	batch := i.newRefreshBatch()
 	batch.removeArchive(path)
 	batch.commit()
@@ -525,17 +533,30 @@ func (i *Index) GetArchivedTaskByKey(id string) (ArchiveEntry, bool) {
 // write taking an archived identifier as free). Every fail-closed caller uses
 // this pair instead of ArchiveState() + GetArchivedTask().
 func (i *Index) LookupArchivedTask(id string) (ArchiveEntry, ArchiveState, bool) {
+	return i.LookupArchivedTaskAny(id)
+}
+
+// LookupArchivedTaskAny resolves the first archived page matching any of keys
+// (identifier, title, slug or path) together with the archive state under one
+// read lock. It lets a create match an archived occupant by its title and by the
+// slug of that title without reading the table twice.
+func (i *Index) LookupArchivedTaskAny(keys ...string) (ArchiveEntry, ArchiveState, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	if entry, ok := i.archivedEntryByKeyLocked(id); ok {
-		return entry, i.archiveState, true
-	}
-	if id == "" || i.archiveUnreadable == 0 {
-		return ArchiveEntry{}, i.archiveState, false
-	}
-	for _, entry := range i.archiveUnreadableList {
-		if archiveFrontmatterHasIdentifier(entry.Raw, id) {
+	for _, id := range keys {
+		if id == "" {
+			continue
+		}
+		if entry, ok := i.archivedEntryByKeyLocked(id); ok {
 			return entry, i.archiveState, true
+		}
+		if i.archiveUnreadable == 0 {
+			continue
+		}
+		for _, entry := range i.archiveUnreadableList {
+			if archiveFrontmatterHasIdentifier(entry.Raw, id) {
+				return entry, i.archiveState, true
+			}
 		}
 	}
 	return ArchiveEntry{}, i.archiveState, false
@@ -561,6 +582,33 @@ func (i *Index) archivedEntryByKeyLocked(id string) (ArchiveEntry, bool) {
 func (i *Index) GetArchivedTask(id string) (ArchiveEntry, bool) {
 	entry, _, ok := i.LookupArchivedTask(id)
 	return entry, ok
+}
+
+// ArchivedEntriesForIdentifier returns every archived page whose task_identifier
+// equals id — readable entries by TaskIdentifier, unreadable entries by an exact
+// task_identifier line in their frontmatter region — together with the archive
+// state, under one read lock. Entries are returned in path order, so a caller
+// checking that a reopened entry is the only holder of an identifier sees every
+// collision deterministically.
+func (i *Index) ArchivedEntriesForIdentifier(id string) ([]ArchiveEntry, ArchiveState) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if id == "" {
+		return nil, i.archiveState
+	}
+	var matches []ArchiveEntry
+	for _, entry := range i.archiveEntries {
+		if entry.Unreadable {
+			if archiveFrontmatterHasIdentifier(entry.Raw, id) {
+				matches = append(matches, entry)
+			}
+			continue
+		}
+		if entry.TaskIdentifier == id {
+			matches = append(matches, entry)
+		}
+	}
+	return matches, i.archiveState
 }
 
 // archiveFrontmatterHasIdentifier reports whether the frontmatter region carries

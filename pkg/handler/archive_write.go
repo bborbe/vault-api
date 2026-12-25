@@ -1,0 +1,400 @@
+// Copyright (c) 2026 Benjamin Borbe All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package handler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"path"
+	"path/filepath"
+	"strings"
+
+	libtime "github.com/bborbe/time"
+	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/golang/glog"
+
+	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/gitrest"
+)
+
+// ArchiveSweepLog records one Warning line per sweep condition the sweep could
+// not act on. It is a variable rather than a direct glog call, matching
+// MergeCallerLog, so specs can assert the line without depending on glog's
+// sinks. Production never reassigns it.
+var ArchiveSweepLog = glog.Warningf
+
+// taskIdentifierFromMap returns a page's task_identifier frontmatter value, or
+// "" when the key is absent or nil. It never renders a missing value as
+// "<nil>".
+func taskIdentifierFromMap(frontmatter map[string]any) string {
+	raw, present := frontmatter["task_identifier"]
+	if !present || raw == nil {
+		return ""
+	}
+	return fmt.Sprint(raw)
+}
+
+// deleteArchivedCopy deletes an archived page through writer. A 404 counts as
+// success because the copy is already gone.
+func deleteArchivedCopy(ctx context.Context, writer gitrest.Client, archivedPath string) error {
+	err := writer.DeleteFile(ctx, archivedPath)
+	if err == nil || isNotFoundStatus(err) {
+		return nil
+	}
+	return err
+}
+
+// isNotFoundStatus reports whether err is a git-rest StatusError with status 404.
+func isNotFoundStatus(err error) bool {
+	var statusErr *gitrest.StatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound
+}
+
+// indexWrittenTask upserts the page a write just landed into index, parsing the
+// bytes that landed so the row matches what a build would read.
+func indexWrittenTask(
+	ctx context.Context,
+	index *vaultapi.Index,
+	clock libtime.CurrentDateTime,
+	livePath string,
+	rendered []byte,
+) {
+	if index == nil {
+		return
+	}
+	frontmatter, err := storage.ParseFrontmatterMap(ctx, rendered)
+	if err != nil {
+		glog.Warningf(
+			"index write-through: parsing %q failed, leaving it to the next build: %v",
+			livePath,
+			err,
+		)
+		return
+	}
+	cfg := index.Config()
+	modified := clock.Now().Time()
+	index.UpsertTask(ctx, domain.NewPage(
+		frontmatter,
+		domain.FileMetadata{
+			Name:         strings.TrimSuffix(path.Base(livePath), ".md"),
+			FilePath:     filepath.Join(cfg.VaultPath, filepath.FromSlash(livePath)),
+			ModifiedDate: &modified,
+		},
+		domain.Content(string(rendered)),
+	))
+}
+
+// sweepArchiveAfterWrite deletes leftover archived copies of a live page that
+// the index may still describe. force skips the index gate for a reopen or a
+// move-back, where an archive copy is known or possible even when the index is
+// stale. A ListFiles failure is logged and the write still succeeds.
+func sweepArchiveAfterWrite(
+	ctx context.Context,
+	index *vaultapi.Index,
+	writer gitrest.Client,
+	livePath string,
+	taskIdentifier string,
+	force bool,
+) {
+	if index == nil || writer == nil {
+		return
+	}
+	title := strings.TrimSuffix(path.Base(livePath), ".md")
+	if !force {
+		if _, state, found := index.LookupArchivedTask(title); !found ||
+			state != vaultapi.ArchiveReady {
+			return
+		}
+	}
+	tasksDir := index.Config().TasksDir
+	glob := path.Join(tasksDir, "archive", "*", "*", "*", "*.md")
+	files, err := writer.ListFiles(ctx, glob)
+	if err != nil {
+		ArchiveSweepLog("archive sweep for %s failed: %v", livePath, err)
+		return
+	}
+	for _, archivedPath := range files {
+		if ctx.Err() != nil {
+			return
+		}
+		_, name, ok := vaultapi.ParseArchivePath(tasksDir, archivedPath)
+		if !ok || name != title {
+			continue
+		}
+		archivedIdentifier := archivedTaskIdentifier(ctx, index, archivedPath, name)
+		if archivedIdentifier == "" || taskIdentifier == "" {
+			ArchiveSweepLog(
+				"archive sweep for %s: %s has no task_identifier on one side; leaving it",
+				livePath,
+				archivedPath,
+			)
+			continue
+		}
+		if archivedIdentifier != taskIdentifier {
+			continue
+		}
+		if err := deleteArchivedCopy(ctx, writer, archivedPath); err != nil {
+			ArchiveSweepLog(
+				"archive sweep for %s: delete %s failed: %v",
+				livePath,
+				archivedPath,
+				err,
+			)
+			continue
+		}
+		index.RemoveArchivePath(archivedPath)
+	}
+}
+
+// archivedTaskIdentifier resolves the task_identifier of one archived page from
+// the index by path, falling back to reading the page from the working tree
+// when the index is stale.
+func archivedTaskIdentifier(
+	ctx context.Context,
+	index *vaultapi.Index,
+	archivedPath, name string,
+) string {
+	if entry, ok := index.GetArchivedTaskByKey(archivedPath); ok {
+		if entry.Unreadable {
+			return ""
+		}
+		return entry.TaskIdentifier
+	}
+	page, err := index.ArchivedPage(
+		ctx, vaultapi.ArchiveEntry{Path: archivedPath, Title: name},
+	)
+	if err != nil {
+		ArchiveSweepLog("archive sweep: read %s failed: %v", archivedPath, err)
+		return ""
+	}
+	return taskIdentifierFromMap(page.RawMap())
+}
+
+// writeDocumentPage writes rendered to the document's page, moving an archived
+// page back to the live folder first (write live, then delete archive). It
+// answers failures itself and returns whether the caller should answer success.
+func (d *document) writeDocumentPage(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	rendered []byte,
+) bool {
+	moving := d.archivedPath != ""
+	targetPath := d.item.Path
+	if moving {
+		targetPath = d.livePath
+	}
+	if err := d.writer.WriteFile(ctx, targetPath, rendered); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"error":  "git_rest_failed",
+			"reason": err.Error(),
+			"path":   targetPath,
+		})
+		return false
+	}
+	index := deps.indexFor(d.vault)
+	if moving {
+		indexWrittenTask(context.WithoutCancel(ctx), index, deps.clock, targetPath, rendered)
+		if err := deleteArchivedCopy(ctx, d.writer, d.archivedPath); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{
+				"error":         "archive_move_failed",
+				"archived_path": d.archivedPath,
+			})
+			return false
+		}
+		if index != nil {
+			index.RemoveArchivePath(d.archivedPath)
+		}
+		d.markMovedLive(index, targetPath)
+	}
+	sweepArchiveAfterWrite(
+		ctx,
+		index,
+		d.writer,
+		targetPath,
+		taskIdentifierFromMap(d.frontmatter),
+		moving,
+	)
+	return true
+}
+
+// markMovedLive records that the page now lives at livePath, so the response
+// and every later step name the live path rather than the archived one.
+func (d *document) markMovedLive(index *vaultapi.Index, livePath string) {
+	d.item.Path = livePath
+	d.archivedPath = ""
+	d.livePath = ""
+	if index != nil {
+		vaultPath := index.Config().VaultPath
+		d.absPath = workingTreeDocumentAbsPath(vaultPath, livePath)
+		d.absStat = statDocumentPage(d.absPath)
+	}
+}
+
+// moveArchivedPageToLive writes rendered to livePath, deletes the archived copy
+// and updates the index, answering failures itself. It returns false when the
+// caller must stop (a 502 write failure or a 500 delete failure).
+func moveArchivedPageToLive(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	index *vaultapi.Index,
+	writer gitrest.Client,
+	entry vaultapi.ArchiveEntry,
+	livePath string,
+	rendered []byte,
+	frontmatter map[string]any,
+) bool {
+	if err := writer.WriteFile(ctx, livePath, rendered); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{
+			"error":  "git_rest_failed",
+			"reason": err.Error(),
+			"path":   livePath,
+		})
+		return false
+	}
+	indexWrittenTask(context.WithoutCancel(ctx), index, deps.clock, livePath, rendered)
+	if err := deleteArchivedCopy(ctx, writer, entry.Path); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":         "archive_move_failed",
+			"archived_path": entry.Path,
+		})
+		return false
+	}
+	if index != nil {
+		index.RemoveArchivePath(entry.Path)
+	}
+	sweepArchiveAfterWrite(
+		ctx,
+		index,
+		writer,
+		livePath,
+		taskIdentifierFromMap(frontmatter),
+		true,
+	)
+	return true
+}
+
+// renderCreateDocument serialises a create's frontmatter and joins the body,
+// answering 500 render_failed itself.
+func renderCreateDocument(
+	ctx context.Context,
+	w http.ResponseWriter,
+	frontmatter map[string]any,
+	body string,
+) (string, bool) {
+	head, err := storage.SerializeFrontmatter(ctx, frontmatter, "")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  "render_failed",
+			"reason": err.Error(),
+		})
+		return "", false
+	}
+	return head + "\n" + body, true
+}
+
+// answerArchivedOccupant answers a create whose title resolves to an archived
+// page: refuse an unreadable or non-reopened match, reopen a terminal match,
+// heal a non-terminal match and refuse naming the now-live path.
+func answerArchivedOccupant(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	request createRequest,
+	title, livePath string,
+	entry vaultapi.ArchiveEntry,
+) {
+	if entry.Unreadable {
+		writeTaskExists(w, entry.Path, archivedOccupant(entry), true)
+		return
+	}
+	reopen := request.Reopen == reopenTerminal
+	if !vaultapi.IsTerminalStatus(entry.Status) {
+		if !reopen {
+			writeTaskExists(w, entry.Path, archivedOccupant(entry), true)
+			return
+		}
+		healArchivedTask(ctx, w, deps, entry, livePath)
+		return
+	}
+	if !reopen {
+		writeTaskExists(w, entry.Path, archivedOccupant(entry), true)
+		return
+	}
+	reopenArchivedTask(ctx, w, deps, request, title, livePath, entry)
+}
+
+// healArchivedTask moves a non-terminal archived page back to the live folder
+// as-is, then answers 409 naming the live path and its non-terminal status.
+func healArchivedTask(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	entry vaultapi.ArchiveEntry,
+	livePath string,
+) {
+	page, _, ok := resolveArchivedTaskItem(ctx, w, deps.index, entry)
+	if !ok {
+		return
+	}
+	frontmatter := maps.Clone(page.RawMap())
+	if !moveArchivedPageToLive(
+		ctx, w, deps, deps.index, deps.writer, entry, livePath,
+		[]byte(page.Content), frontmatter,
+	) {
+		return
+	}
+	evictDocumentPath(deps, deps.vaultPath, livePath)
+	writeTaskExists(w, livePath, archivedOccupant(entry), true)
+}
+
+// reopenArchivedTask reopens a terminal archived page: it writes the request's
+// frontmatter and body to the live path, deletes the archived copy and answers
+// 200 with reopened true.
+func reopenArchivedTask(
+	ctx context.Context,
+	w http.ResponseWriter,
+	deps writeDeps,
+	request createRequest,
+	title, livePath string,
+	entry vaultapi.ArchiveEntry,
+) {
+	fields := request.Frontmatter
+	if fields == nil {
+		fields = map[string]any{}
+	}
+	if _, present := fields["task_identifier"]; !present && entry.TaskIdentifier != "" {
+		fields["task_identifier"] = entry.TaskIdentifier
+	}
+	frontmatter, ok := prepareCreateFrontmatter(w, deps, fields, livePath, entry.Path)
+	if !ok {
+		return
+	}
+	rendered, ok := renderCreateDocument(ctx, w, frontmatter, request.Body)
+	if !ok {
+		return
+	}
+	if !moveArchivedPageToLive(
+		ctx, w, deps, deps.index, deps.writer, entry, livePath,
+		[]byte(rendered), frontmatter,
+	) {
+		return
+	}
+	evictDocumentPath(deps, deps.vaultPath, livePath)
+	writeJSON(w, http.StatusOK, TaskDocument{
+		ID:              fmt.Sprint(frontmatter["task_identifier"]),
+		Title:           title,
+		Path:            livePath,
+		Frontmatter:     frontmatter,
+		Body:            request.Body,
+		Reopened:        true,
+		WikilinkTargets: frontmatterWikilinkTargets(frontmatter),
+	})
+}

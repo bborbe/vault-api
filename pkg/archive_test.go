@@ -229,76 +229,82 @@ var _ = Describe("Archive index state", func() {
 		Expect(found).To(BeFalse())
 	})
 
-	It("reads an archived row from the commit its entry was scanned from, not the dirty working tree", func() {
-		initGitRepo(vaultPath)
-		writeArchived(
-			"2026/12/01",
-			"Beta",
-			taskFrontmatter(
-				"task_identifier: task-beta",
-				"status: in_progress",
-				"assignee: head-assignee",
-			),
-		)
-		commitAll(vaultPath, "commit beta")
-		// Dirty working tree: uncommitted content for the same archived page.
-		writeArchived(
-			"2026/12/01",
-			"Beta",
-			taskFrontmatter(
-				"task_identifier: task-beta",
-				"status: in_progress",
-				"assignee: dirty-assignee",
-			),
-		)
-		Expect(index.Build(ctx, store)).To(Succeed())
+	It(
+		"reads an archived row from the commit its entry was scanned from, not the dirty working tree",
+		func() {
+			initGitRepo(vaultPath)
+			writeArchived(
+				"2026/12/01",
+				"Beta",
+				taskFrontmatter(
+					"task_identifier: task-beta",
+					"status: in_progress",
+					"assignee: head-assignee",
+				),
+			)
+			commitAll(vaultPath, "commit beta")
+			// Dirty working tree: uncommitted content for the same archived page.
+			writeArchived(
+				"2026/12/01",
+				"Beta",
+				taskFrontmatter(
+					"task_identifier: task-beta",
+					"status: in_progress",
+					"assignee: dirty-assignee",
+				),
+			)
+			Expect(index.Build(ctx, store)).To(Succeed())
 
-		entries := index.ArchivedEntries()
-		Expect(entries).To(HaveLen(1))
-		Expect(entries[0].SourceHead).NotTo(BeEmpty())
-		items, _, _ := index.QueryTasks(ctx, vaultapi.TaskFilter{})
-		Expect(items).To(HaveLen(1))
-		Expect(items[0].Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
-		Expect(items[0].Assignee).To(Equal("head-assignee"))
+			entries := index.ArchivedEntries()
+			Expect(entries).To(HaveLen(1))
+			Expect(entries[0].SourceHead).NotTo(BeEmpty())
+			items, _, _ := index.QueryTasks(ctx, vaultapi.TaskFilter{})
+			Expect(items).To(HaveLen(1))
+			Expect(items[0].Path).To(Equal("25 Tasks/archive/2026/12/01/Beta.md"))
+			Expect(items[0].Assignee).To(Equal("head-assignee"))
 
-		// Even with the page removed from the working tree, the row still comes
-		// from the commit the entry was scanned from.
-		Expect(os.Remove(
-			filepath.Join(tasksDir, "archive", "2026", "12", "01", "Beta.md"),
-		)).To(Succeed())
-		items, _, _ = index.QueryTasks(ctx, vaultapi.TaskFilter{})
-		Expect(items).To(HaveLen(1))
-		Expect(items[0].Assignee).To(Equal("head-assignee"))
-	})
+			// Even with the page removed from the working tree, the row still comes
+			// from the commit the entry was scanned from.
+			Expect(os.Remove(
+				filepath.Join(tasksDir, "archive", "2026", "12", "01", "Beta.md"),
+			)).To(Succeed())
+			items, _, _ = index.QueryTasks(ctx, vaultapi.TaskFilter{})
+			Expect(items).To(HaveLen(1))
+			Expect(items[0].Assignee).To(Equal("head-assignee"))
+		},
+	)
 
-	It("serves readable rows with the gap named and keeps the real generation when an archived row cannot be read", func() {
-		writeArchived(
-			"2026/12/01",
-			"Delta",
-			taskFrontmatter("task_identifier: task-delta", "status: in_progress"),
-		)
-		Expect(index.Build(ctx, store)).To(Succeed())
+	It(
+		"serves readable rows with the gap named and keeps the real generation when an archived row cannot be read",
+		func() {
+			writeArchived(
+				"2026/12/01",
+				"Delta",
+				taskFrontmatter("task_identifier: task-delta", "status: in_progress"),
+			)
+			Expect(index.Build(ctx, store)).To(Succeed())
 
-		cancelled, cancel := context.WithCancel(ctx)
-		cancel()
-		_, _, _, _, ok := index.TaskPartRows(cancelled, vaultapi.TaskFilter{}, 0)
-		Expect(ok).To(BeFalse())
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			_, _, _, _, ok := index.TaskPartRows(cancelled, vaultapi.TaskFilter{}, 0)
+			Expect(ok).To(BeFalse())
 
-		Expect(os.Remove(
-			filepath.Join(tasksDir, "archive", "2026", "12", "01", "Delta.md"),
-		)).To(Succeed())
-		_, _, _, _, ok = index.TaskPartRows(ctx, vaultapi.TaskFilter{}, 0)
-		Expect(ok).To(BeTrue())
-		_, _, gen, ok := index.QueryTaskPart(ctx, vaultapi.TaskFilter{}, 0)
-		Expect(ok).To(BeTrue())
-		Expect(gen).NotTo(Equal(uint64(0)))
-		_, excluded, _ := index.QueryTasksForList(ctx, vaultapi.TaskFilter{}, nil)
-		Expect(excluded).To(ContainElement(vaultapi.ExcludedPage{
-			Vault:  "test",
-			Name:   "25 Tasks/archive/2026/12/01/Delta.md",
-			Reason: "archived page could not be read",
-		}))
-	})
+			Expect(os.Remove(
+				filepath.Join(tasksDir, "archive", "2026", "12", "01", "Delta.md"),
+			)).To(Succeed())
+			_, _, _, _, ok = index.TaskPartRows(ctx, vaultapi.TaskFilter{}, 0)
+			Expect(ok).To(BeTrue())
+			_, _, gen, ok := index.QueryTaskPart(ctx, vaultapi.TaskFilter{}, 0)
+			Expect(ok).To(BeTrue())
+			Expect(gen).NotTo(Equal(uint64(0)))
+			_, excluded, _ := index.QueryTasksForList(ctx, vaultapi.TaskFilter{}, nil)
+			Expect(excluded).To(ContainElement(vaultapi.ExcludedPage{
+				Vault:  "test",
+				Name:   "25 Tasks/archive/2026/12/01/Delta.md",
+				Reason: "archived page could not be read",
+			}))
+		},
+	)
 
 })
 

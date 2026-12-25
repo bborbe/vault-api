@@ -7,6 +7,7 @@ package vaultapi_test
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 
@@ -14,13 +15,14 @@ import (
 	. "github.com/onsi/gomega"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/gitrest"
 )
 
 var _ = Describe("LocalFileWriter", func() {
 	var (
 		ctx    context.Context
 		root   string
-		writer vaultapi.FileWriter
+		writer vaultapi.FileClient
 	)
 
 	BeforeEach(func() {
@@ -93,5 +95,49 @@ var _ = Describe("LocalFileWriter", func() {
 
 		_, err := os.Stat(outside)
 		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
+	It("deletes an existing page", func() {
+		target := filepath.Join(root, "25 Tasks", "Alpha.md")
+		Expect(os.MkdirAll(filepath.Dir(target), 0o755)).To(Succeed())
+		Expect(os.WriteFile(target, []byte("x"), 0o644)).To(Succeed())
+
+		Expect(writer.DeleteFile(ctx, "25 Tasks/Alpha.md")).To(Succeed())
+
+		_, err := os.Stat(target)
+		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
+	It("answers a wrapped 404 StatusError for a missing page", func() {
+		err := writer.DeleteFile(ctx, "25 Tasks/Missing.md")
+		Expect(err).To(HaveOccurred())
+		var statusErr *gitrest.StatusError
+		Expect(errors.As(err, &statusErr)).To(BeTrue())
+		Expect(statusErr.StatusCode).To(Equal(http.StatusNotFound))
+	})
+
+	It("refuses to delete a path outside the vault", func() {
+		err := writer.DeleteFile(ctx, "../outside.md")
+		Expect(errors.Is(err, vaultapi.ErrWritePathInvalid)).To(BeTrue(), "got %v", err)
+	})
+
+	It("lists files matching the glob with vault-relative paths", func() {
+		for _, rel := range []string{
+			"25 Tasks/Alpha.md",
+			"25 Tasks/archive/2026/12/01/Beta.md",
+			"25 Tasks/archive/2026/12/01/Nested/Gamma.md",
+		} {
+			target := filepath.Join(root, filepath.FromSlash(rel))
+			Expect(os.MkdirAll(filepath.Dir(target), 0o755)).To(Succeed())
+			Expect(os.WriteFile(target, []byte("x"), 0o644)).To(Succeed())
+		}
+
+		files, err := writer.ListFiles(ctx, "25 Tasks/archive/*/*/*/*.md")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(files).To(Equal([]string{"25 Tasks/archive/2026/12/01/Beta.md"}))
+
+		top, err := writer.ListFiles(ctx, "25 Tasks/*.md")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(top).To(Equal([]string{"25 Tasks/Alpha.md"}))
 	})
 })

@@ -9,10 +9,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	lib "github.com/bborbe/agent"
@@ -22,6 +24,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/handler"
 	"github.com/bborbe/vault-api/pkg/publisher"
 )
@@ -50,19 +53,96 @@ type writeCall struct {
 }
 
 // fakeWriter records what the handler asked git-rest to write. It is the seam
-// these tests assert on: the rendered bytes never reach a real git-rest.
+// these tests assert on: the rendered bytes never reach a real git-rest. When
+// diskRoot is set the writer also lands writes, deletes and listings in that
+// vault tree, so a spec can assert the files on disk.
 type fakeWriter struct {
-	calls []writeCall
-	err   error
+	calls     []writeCall
+	err       error
+	deletes   []string
+	deleteErr error
+	files     []string
+	listGlobs []string
+	listErr   error
+	diskRoot  string
 }
 
 func (f *fakeWriter) WriteFile(_ context.Context, path string, content []byte) error {
 	if f.err != nil {
 		return f.err
 	}
+	if f.diskRoot != "" {
+		full := filepath.Join(f.diskRoot, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(full, content, 0o600); err != nil {
+			return err
+		}
+	}
 	f.calls = append(f.calls, writeCall{path: path, content: string(content)})
 	return nil
 }
+
+func (f *fakeWriter) DeleteFile(_ context.Context, path string) error {
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
+	if f.diskRoot != "" {
+		full := filepath.Join(f.diskRoot, filepath.FromSlash(path))
+		if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	f.deletes = append(f.deletes, path)
+	return nil
+}
+
+func (f *fakeWriter) ListFiles(_ context.Context, glob string) ([]string, error) {
+	f.listGlobs = append(f.listGlobs, glob)
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	if f.diskRoot != "" {
+		return listDiskFiles(f.diskRoot, glob)
+	}
+	return f.files, nil
+}
+
+func listDiskFiles(root, glob string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(
+		root,
+		func(p string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			matched, err := filepath.Match(glob, rel)
+			if err != nil {
+				return err
+			}
+			if matched {
+				files = append(files, rel)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+var _ gitrest.Client = (*fakeWriter)(nil)
 
 // recordingPublisher records the change events a write produced. It is the seam
 // that proves a landed write reaches the task topic without a broker in the test.

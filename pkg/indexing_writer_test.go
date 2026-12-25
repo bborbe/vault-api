@@ -6,8 +6,10 @@ package vaultapi_test
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/storage"
@@ -21,8 +23,10 @@ import (
 // git-rest client. It is deliberately trivial: the subject of these specs is what
 // the decorator does AFTER the write, not the transport.
 type diskWriter struct {
-	root   string
-	writes int
+	root       string
+	writes     int
+	listGlobs  []string
+	listResult []string
 }
 
 func (w *diskWriter) WriteFile(_ context.Context, path string, content []byte) error {
@@ -32,6 +36,44 @@ func (w *diskWriter) WriteFile(_ context.Context, path string, content []byte) e
 		return err
 	}
 	return os.WriteFile(full, content, 0o600)
+}
+
+func (w *diskWriter) DeleteFile(_ context.Context, path string) error {
+	return os.Remove(filepath.Join(w.root, filepath.FromSlash(path)))
+}
+
+func (w *diskWriter) ListFiles(_ context.Context, glob string) ([]string, error) {
+	w.listGlobs = append(w.listGlobs, glob)
+	if w.listResult != nil {
+		return w.listResult, nil
+	}
+	var files []string
+	err := filepath.WalkDir(w.root, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(w.root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		matched, err := filepath.Match(glob, rel)
+		if err != nil {
+			return err
+		}
+		if matched {
+			files = append(files, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	return files, nil
 }
 
 var _ = Describe("IndexingWriter", func() {
@@ -122,10 +164,74 @@ var _ = Describe("IndexingWriter", func() {
 		Expect(found).To(BeTrue())
 		Expect(after.Status).To(Equal("in_progress"))
 	})
+
+	It("drops the archive entry when an archived page is deleted", func() {
+		archivePath := "25 Tasks/archive/2026/12/01/Beta.md"
+		archiveDir := filepath.Join(vaultPath, "25 Tasks", "archive", "2026", "12", "01")
+		Expect(os.MkdirAll(archiveDir, 0o700)).To(Succeed())
+		writeFile(archiveDir, "Beta", taskFrontmatter(
+			"status: completed",
+			"task_identifier: 33333333-3333-3333-3333-333333333333",
+		))
+		Expect(index.Build(ctx, storage.NewPageStorage(storageConfig()))).To(Succeed())
+		Expect(index.ArchivedEntries()).To(HaveLen(1))
+
+		writer := vaultapi.NewIndexingWriter(inner, index, libtime.NewCurrentDateTime())
+		Expect(writer.DeleteFile(ctx, archivePath)).To(Succeed())
+
+		Expect(index.ArchivedEntries()).To(BeEmpty())
+		_, err := os.Stat(filepath.Join(vaultPath, filepath.FromSlash(archivePath)))
+		Expect(os.IsNotExist(err)).To(BeTrue())
+	})
+
+	It("removes the task row when a live task page is deleted", func() {
+		writer := vaultapi.NewIndexingWriter(inner, index, libtime.NewCurrentDateTime())
+		Expect(writer.DeleteFile(ctx, "25 Tasks/Alpha.md")).To(Succeed())
+
+		_, found, _ := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(found).To(BeFalse())
+	})
+
+	It("leaves the index untouched when a path is neither an archive nor a task page", func() {
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "00 Inbox"), 0o700)).To(Succeed())
+		Expect(os.WriteFile(
+			filepath.Join(vaultPath, "00 Inbox", "note.md"), []byte("---\nx: 1\n---\n"), 0o600,
+		)).To(Succeed())
+		writer := vaultapi.NewIndexingWriter(inner, index, libtime.NewCurrentDateTime())
+		Expect(writer.DeleteFile(ctx, "00 Inbox/note.md")).To(Succeed())
+
+		after, found, _ := index.GetTask("11111111-1111-1111-1111-111111111111")
+		Expect(found).To(BeTrue())
+		Expect(after.Status).To(Equal("in_progress"))
+	})
+
+	It("delegates ListFiles to the inner writer", func() {
+		inner.listResult = []string{"25 Tasks/archive/2026/12/01/Beta.md"}
+		writer := vaultapi.NewIndexingWriter(inner, index, libtime.NewCurrentDateTime())
+		files, err := writer.ListFiles(ctx, "25 Tasks/archive/*/*/*/*.md")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(files).To(Equal([]string{"25 Tasks/archive/2026/12/01/Beta.md"}))
+		Expect(inner.listGlobs).To(Equal([]string{"25 Tasks/archive/*/*/*/*.md"}))
+	})
 })
+
+func storageConfig() *storage.Config {
+	config := storage.DefaultConfig()
+	config.TasksDir = "25 Tasks"
+	config.GoalsDir = "24 Goals"
+	return config
+}
 
 type refusedWriter struct{}
 
 func (refusedWriter) WriteFile(context.Context, string, []byte) error {
 	return os.ErrPermission
+}
+
+func (refusedWriter) DeleteFile(context.Context, string) error {
+	return os.ErrPermission
+}
+
+func (refusedWriter) ListFiles(context.Context, string) ([]string, error) {
+	return nil, os.ErrPermission
 }

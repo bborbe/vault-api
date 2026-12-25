@@ -250,7 +250,11 @@ var _ = Describe("GitDiffer ReadManyAt", func() {
 		Expect(errors.Is(err, vaultapi.ErrNotAtRef)).To(BeTrue(), "err=%v", err)
 
 		// Two spaces in the path must still classify as a missing path.
-		_, err = batch.ReadManyAt(ctx, head, []string{"25 Tasks/archive/2026/12/01/Missing Page.md"})
+		_, err = batch.ReadManyAt(
+			ctx,
+			head,
+			[]string{"25 Tasks/archive/2026/12/01/Missing Page.md"},
+		)
 		Expect(errors.Is(err, vaultapi.ErrNotAtRef)).To(BeTrue(), "err=%v", err)
 
 		// A directory path is a tree object, not a blob.

@@ -18,6 +18,20 @@ import (
 	"github.com/bborbe/vault-api/pkg/gitrest"
 )
 
+// FileClient is the file surface the indexing decorator wraps: write, delete and
+// list vault-relative files. It is wider than FileWriter so the decorator can
+// satisfy gitrest.Client while the pull resolver still depends on WriteFile only.
+//
+//counterfeiter:generate -o ../mocks/file-client.go --fake-name FileClient . FileClient
+type FileClient interface {
+	// WriteFile replaces path with content.
+	WriteFile(ctx context.Context, path string, content []byte) error
+	// DeleteFile removes the vault-relative file at path.
+	DeleteFile(ctx context.Context, path string) error
+	// ListFiles returns the vault-relative paths matching glob.
+	ListFiles(ctx context.Context, glob string) ([]string, error)
+}
+
 // NewIndexingWriter wraps a writer so every file it lands is also applied to the
 // index in the same call.
 //
@@ -40,15 +54,15 @@ import (
 // what YAML carried — so feeding the map would make an upserted row disagree
 // with the same row after the next build.
 func NewIndexingWriter(
-	inner FileWriter,
+	inner FileClient,
 	index *Index,
 	clock libtime.CurrentDateTime,
-) FileWriter {
+) FileClient {
 	return &indexingWriter{inner: inner, index: index, clock: clock}
 }
 
 type indexingWriter struct {
-	inner FileWriter
+	inner FileClient
 	index *Index
 	clock libtime.CurrentDateTime
 }
@@ -66,6 +80,36 @@ func (w *indexingWriter) WriteFile(ctx context.Context, filePath string, content
 	// the file holds.
 	w.apply(context.WithoutCancel(ctx), filePath, content)
 	return nil
+}
+
+// DeleteFile deletes the file through the inner writer and then applies the
+// deletion to the index. An archived page drops its archive entry; a live task
+// page removes the task row. The removal functions forget the page stat
+// themselves, so a restored page with the same size and mtime is re-read.
+func (w *indexingWriter) DeleteFile(ctx context.Context, filePath string) error {
+	if err := w.inner.DeleteFile(ctx, filePath); err != nil {
+		return err
+	}
+	w.applyDelete(filePath)
+	return nil
+}
+
+// ListFiles delegates to the inner writer. Listing is a read: it changes nothing
+// in the index.
+func (w *indexingWriter) ListFiles(ctx context.Context, glob string) ([]string, error) {
+	return w.inner.ListFiles(ctx, glob)
+}
+
+// applyDelete removes the index row a deleted path described. A path that is
+// neither an archived page nor a live task page is a no-op.
+func (w *indexingWriter) applyDelete(filePath string) {
+	if _, _, ok := parseArchivePath(w.index.cfg.TasksDir, filePath); ok {
+		w.index.RemoveArchivePath(filePath)
+		return
+	}
+	if w.kindOf(filePath) == "task" {
+		w.index.RemoveTask(filePath)
+	}
 }
 
 // apply upserts the written bytes into the index under the directory the path
@@ -127,5 +171,7 @@ func (w *indexingWriter) kindOf(filePath string) string {
 // Ensure the decorator satisfies the interface both the handlers and the pull
 // resolver accept.
 var _ FileWriter = &indexingWriter{}
+
+var _ FileClient = &indexingWriter{}
 
 var _ gitrest.Client = &indexingWriter{}

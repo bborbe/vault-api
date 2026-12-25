@@ -107,15 +107,7 @@ func handlePatchTaskAnswers(deps writeDeps) http.HandlerFunc {
 			})
 			return
 		}
-		if refuseArchivedWrite(w, document) {
-			return
-		}
-		if err := document.writer.WriteFile(ctx, document.item.Path, []byte(replaced)); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{
-				"error":  "git_rest_failed",
-				"reason": err.Error(),
-				"path":   document.item.Path,
-			})
+		if !document.writeDocumentPage(ctx, w, deps, []byte(replaced)) {
 			return
 		}
 		document.raw = []byte(replaced)

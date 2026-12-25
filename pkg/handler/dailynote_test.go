@@ -7,10 +7,12 @@ package handler_test
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	libtime "github.com/bborbe/time"
@@ -18,6 +20,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
+	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/handler"
 )
 
@@ -39,6 +42,49 @@ func (d *dailyNoteDiskWriter) WriteFile(_ context.Context, path string, content 
 	}
 	return os.WriteFile(full, content, 0o600)
 }
+
+func (d *dailyNoteDiskWriter) DeleteFile(_ context.Context, path string) error {
+	full := filepath.Join(d.vaultPath, path)
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (d *dailyNoteDiskWriter) ListFiles(_ context.Context, glob string) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(
+		d.vaultPath,
+		func(p string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(d.vaultPath, p)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			matched, err := filepath.Match(glob, rel)
+			if err != nil {
+				return err
+			}
+			if matched {
+				files = append(files, rel)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+var _ gitrest.Client = (*dailyNoteDiskWriter)(nil)
 
 var _ = Describe("Daily-note write endpoint", func() {
 	const secret = "test-secret"
