@@ -558,7 +558,6 @@ func (i *Index) applyChangedPage(
 			glog.Warningf("refresh: stat %q failed, leaving its row: %v", path, statErr)
 			return false
 		}
-		i.forgetPageStat(page)
 		i.removeChangedPage(page, batch)
 		return true
 	}
@@ -620,7 +619,6 @@ func (i *Index) applyChangedArchivePage(
 		return false
 	}
 	if !regular {
-		i.forgetPageStat(page)
 		i.removeChangedPage(page, batch)
 		return true
 	}
@@ -634,7 +632,6 @@ func (i *Index) applyChangedArchivePage(
 		i.rememberPageStat(page, info)
 		return true
 	case archiveReadNotRegular:
-		i.forgetPageStat(page)
 		i.removeChangedPage(page, batch)
 		return true
 	default:
@@ -733,12 +730,18 @@ func (i *Index) rememberPageStat(page changedPage, info os.FileInfo) {
 	i.mu.Unlock()
 }
 
-// forgetPageStat drops a page's stat after it is removed, so a page that
-// reappears at the same path is read rather than skipped.
-func (i *Index) forgetPageStat(page changedPage) {
-	i.mu.Lock()
-	delete(i.refreshStat, page)
-	i.mu.Unlock()
+// forgetRemovedPathStatLocked drops the page-stat cache entry of a removed
+// vault-relative page path. Every removal path (live and archive, direct and
+// batched) calls it under i.mu, so a page restored with the same size and mtime
+// is always re-read rather than skipped by pageStatUnchanged.
+func (i *Index) forgetRemovedPathStatLocked(relPath string) {
+	if dateDir, name, ok := parseArchivePath(i.cfg.TasksDir, relPath); ok {
+		delete(i.refreshStat, changedPage{dir: dateDir, name: name, archive: true})
+		return
+	}
+	dir := filepath.ToSlash(filepath.Dir(relPath))
+	name := strings.TrimSuffix(filepath.Base(relPath), ".md")
+	delete(i.refreshStat, changedPage{dir: dir, name: name})
 }
 
 // removeChangedPage drops the row of a page that no longer exists on disk. The

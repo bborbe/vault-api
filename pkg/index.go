@@ -1641,6 +1641,7 @@ func (i *Index) upsertTaskItem(item TaskItem) {
 // re-read of the whole vault.
 func (i *Index) RemoveTask(path string) (TaskItem, bool) {
 	i.mu.Lock()
+	i.forgetRemovedPathStatLocked(path)
 	tasks, removed, at := removeByPath(i.tasks, func(t TaskItem) string { return t.Path }, path)
 	if at < 0 {
 		i.mu.Unlock()
@@ -2428,6 +2429,7 @@ func (i *Index) upsertGoalPage(ctx context.Context, page *domain.Page, batch *re
 // RemoveGoal removes the goal whose Path is path and announces the deletion.
 func (i *Index) RemoveGoal(path string) (GoalItem, bool) {
 	i.mu.Lock()
+	i.forgetRemovedPathStatLocked(path)
 	goals, removed, at := removeByPath(i.goals, func(g GoalItem) string { return g.Path }, path)
 	if at < 0 {
 		i.mu.Unlock()
@@ -2550,6 +2552,7 @@ func (i *Index) upsertTopicPage(page *domain.Page, batch *refreshBatch) {
 // RemoveTopic removes the topic whose Path is path and announces the deletion.
 func (i *Index) RemoveTopic(path string) (TopicItem, bool) {
 	i.mu.Lock()
+	i.forgetRemovedPathStatLocked(path)
 	topics, removed, at := removeByPath(i.topics, func(t TopicItem) string { return t.Path }, path)
 	if at < 0 {
 		i.mu.Unlock()

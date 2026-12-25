@@ -6,6 +6,7 @@ package vaultapi_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -246,5 +247,41 @@ var _ = Describe("GitDiffer ReadManyAt", func() {
 
 		_, err = batch.ReadManyAt(ctx, head, []string{"25 Tasks/Missing.md"})
 		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, vaultapi.ErrNotAtRef)).To(BeTrue(), "err=%v", err)
+
+		// Two spaces in the path must still classify as a missing path.
+		_, err = batch.ReadManyAt(ctx, head, []string{"25 Tasks/archive/2026/12/01/Missing Page.md"})
+		Expect(errors.Is(err, vaultapi.ErrNotAtRef)).To(BeTrue(), "err=%v", err)
+
+		// A directory path is a tree object, not a blob.
+		_, err = batch.ReadManyAt(ctx, head, []string{"25 Tasks"})
+		Expect(err).To(HaveOccurred())
+		Expect(errors.Is(err, vaultapi.ErrNotAtRef)).To(BeFalse(), "err=%v", err)
+
+		// An empty path list is a no-op, not an error.
+		empty, err := batch.ReadManyAt(ctx, head, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(empty).To(BeEmpty())
+	})
+
+	It("falls back to ReadAt for a path containing a newline", func() {
+		ctx := context.Background()
+		vaultPath, err := os.MkdirTemp("", "vault-api-batch-newline")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(vaultPath) })
+		Expect(os.MkdirAll(filepath.Join(vaultPath, "25 Tasks"), 0o700)).To(Succeed())
+		path := "25 Tasks/New\nLine.md"
+		Expect(os.WriteFile(
+			filepath.Join(vaultPath, "25 Tasks", "New\nLine.md"), []byte("newline\n"), 0o600,
+		)).To(Succeed())
+		initGitRepo(vaultPath)
+		commitAll(vaultPath, "seed")
+		head := vaultapi.ResolveHead(vaultPath)
+
+		batch, ok := vaultapi.NewGitDiffer(vaultPath).(vaultapi.BatchReader)
+		Expect(ok).To(BeTrue())
+		contents, err := batch.ReadManyAt(ctx, head, []string{path})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(contents[path])).To(Equal("newline\n"))
 	})
 })

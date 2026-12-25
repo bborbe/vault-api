@@ -549,7 +549,6 @@ func applyOnePageChange(
 	if index.cfg.TasksDir != "" {
 		if dateDir, name, matched := parseArchivePath(index.cfg.TasksDir, rel); matched {
 			if change.Deleted {
-				index.forgetPageStat(changedPage{dir: dateDir, name: name, archive: true})
 				batch.removeArchive(archivePath(index.cfg.TasksDir, dateDir, name))
 				return true
 			}
@@ -562,7 +561,6 @@ func applyOnePageChange(
 		return false
 	}
 	if change.Deleted {
-		index.forgetPageStat(page)
 		index.removeChangedPage(page, batch)
 		return true
 	}

@@ -257,6 +257,7 @@ func (c *batchCommit) upsertTask(item TaskItem) {
 }
 
 func (c *batchCommit) removeTask(path string) {
+	c.i.forgetRemovedPathStatLocked(path)
 	c.ensureTasks()
 	for idx := range c.tasks {
 		if c.tasks[idx].Path == path {
@@ -270,6 +271,7 @@ func (c *batchCommit) removeTaskMovedFrom(id, path string) {
 	c.ensureTasks()
 	for idx := range c.tasks {
 		if c.tasks[idx].ID == id && c.tasks[idx].Path != path {
+			c.i.forgetRemovedPathStatLocked(c.tasks[idx].Path)
 			c.removeTaskIndex(idx)
 			return
 		}
@@ -278,6 +280,7 @@ func (c *batchCommit) removeTaskMovedFrom(id, path string) {
 
 func (c *batchCommit) removeTaskIndex(at int) {
 	removed := c.tasks[at]
+	c.i.forgetRemovedPathStatLocked(removed.Path)
 	copy(c.tasks[at:], c.tasks[at+1:])
 	c.tasks[len(c.tasks)-1] = TaskItem{}
 	c.tasks = c.tasks[:len(c.tasks)-1]
@@ -362,6 +365,7 @@ func (c *batchCommit) upsertGoal(name string, item GoalItem, rejected bool) {
 }
 
 func (c *batchCommit) removeGoal(path string) {
+	c.i.forgetRemovedPathStatLocked(path)
 	c.ensureGoals()
 	for idx := range c.goals {
 		if c.goals[idx].Path != path {
@@ -424,6 +428,7 @@ func (c *batchCommit) upsertTopic(name string, item TopicItem) {
 }
 
 func (c *batchCommit) removeTopic(path string) {
+	c.i.forgetRemovedPathStatLocked(path)
 	c.ensureTopics()
 	for idx := range c.topics {
 		if c.topics[idx].Path != path {
@@ -474,6 +479,7 @@ func (c *batchCommit) upsertArchive(entry ArchiveEntry) {
 }
 
 func (c *batchCommit) removeArchive(path string) {
+	c.i.forgetRemovedPathStatLocked(path)
 	if _, exists := c.i.archiveByPath[path]; !exists {
 		return
 	}

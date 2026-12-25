@@ -1175,6 +1175,42 @@ var _ = Describe("Watch event batches", func() {
 		}
 	})
 
+	It("forgets the page stat on a watch archive delete so a restored page is re-added", func() {
+		ctx := context.Background()
+		index, vaultPath := newWatchIndex()
+		archiveDir := filepath.Join(vaultPath, "25 Tasks", "archive", "2026", "12", "01")
+		beta := filepath.Join(archiveDir, "Beta.md")
+		info, err := os.Stat(beta)
+		Expect(err).To(BeNil())
+		// Remember the stat through the attached/refresh path.
+		Expect(ApplyPageChanges(ctx, index, storageForArchiveTest(), []PageChange{
+			{Name: "Beta", Path: "25 Tasks/archive/2026/12/01/Beta.md"},
+		})).To(BeTrue())
+
+		Expect(os.Remove(beta)).To(Succeed())
+		Expect(handleChanges(
+			ctx, index, storageForArchiveTest(),
+			[]ops.WatchEvent{{Event: "deleted", Type: "task", Name: "Beta", Path: "25 Tasks/archive/2026/12/01/Beta.md"}},
+			make(chan ops.WatchEvent, 1), func() {}, nil,
+		)).To(BeTrue())
+		_, found := index.GetArchivedTask("task-beta")
+		Expect(found).To(BeFalse())
+
+		Expect(os.WriteFile(
+			beta,
+			[]byte("---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n"),
+			0o600,
+		)).To(Succeed())
+		Expect(os.Chtimes(beta, info.ModTime(), info.ModTime())).To(Succeed())
+		Expect(handleChanges(
+			ctx, index, storageForArchiveTest(),
+			[]ops.WatchEvent{{Event: "created", Type: "task", Name: "Beta", Path: "25 Tasks/archive/2026/12/01/Beta.md"}},
+			make(chan ops.WatchEvent, 1), func() {}, nil,
+		)).To(BeTrue())
+		_, found = index.GetArchivedTask("task-beta")
+		Expect(found).To(BeTrue())
+	})
+
 	It("falls back to the refresh and requests a rebuild when an archive read fails", func() {
 		ctx := context.Background()
 		index, vaultPath := newWatchIndex()

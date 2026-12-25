@@ -252,11 +252,13 @@ func loadCommittedDocument(
 		writeArchiveMiss(w, state)
 		return document{}, false
 	}
-	_, item, ok := resolveArchivedTaskItem(ctx, w, deps.index, entry)
-	if !ok {
-		return document{}, false
-	}
-	return committedDocument(ctx, w, deps, item, ref)
+	// A committed read must read only at ref: build the item from the archive
+	// entry (path, title, id, status) and let committedDocument read the bytes
+	// at ref, so a missing or unparseable working-tree copy cannot fail a read
+	// whose ref holds the page.
+	archivedItem := vaultapi.TaskItem{}
+	vaultapi.ApplyArchiveEntryFields(&archivedItem, entry)
+	return committedDocument(ctx, w, deps, archivedItem, ref)
 }
 
 // committedDocument reads the indexed item's page at ref and parses its
@@ -526,7 +528,12 @@ func readdressRefused(
 		})
 		return true
 	}
-	if entry, archived := readdressArchivedOccupant(deps, document, next); archived {
+	entry, state, archived := readdressArchivedOccupant(deps, document, next)
+	if state != vaultapi.ArchiveReady {
+		writeArchiveMiss(w, state)
+		return true
+	}
+	if archived {
 		// An archived page already holds the target identifier; minting it on
 		// a live page would leave two pages sharing one identifier, the live
 		// row shadowing the archived one.
@@ -546,15 +553,15 @@ func readdressArchivedOccupant(
 	deps writeDeps,
 	doc document,
 	next string,
-) (vaultapi.ArchiveEntry, bool) {
+) (vaultapi.ArchiveEntry, vaultapi.ArchiveState, bool) {
 	if deps.isPrimaryVault(doc.vault) {
-		return deps.index.GetArchivedTask(next)
+		return deps.index.LookupArchivedTask(next)
 	}
 	target, ok := deps.index.VaultIndex(doc.vault)
 	if !ok {
-		return vaultapi.ArchiveEntry{}, false
+		return vaultapi.ArchiveEntry{}, vaultapi.ArchiveNotLoaded, false
 	}
-	return target.GetArchivedTask(next)
+	return target.LookupArchivedTask(next)
 }
 
 // The metrics_ namespace is not defined here either. lib.TaskPatchFieldAdmitted

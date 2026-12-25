@@ -456,6 +456,10 @@ func handleChanges(
 	archiveChanges := make([]archiveEventChange, 0, len(events))
 	applied := true
 	for _, ev := range events {
+		if ctx.Err() != nil {
+			applied = false
+			break
+		}
 		if ev.Type == "task" {
 			dateDir, name, archive, ignored := index.taskEventPath(ev)
 			if ignored {
@@ -506,6 +510,10 @@ func applyArchiveEventChanges(
 	batch := index.newRefreshBatch()
 	ok := true
 	for _, change := range changes {
+		if ctx.Err() != nil {
+			ok = false
+			break
+		}
 		path := archivePath(index.cfg.TasksDir, change.dateDir, change.name)
 		if change.deleted {
 			batch.removeArchive(path)

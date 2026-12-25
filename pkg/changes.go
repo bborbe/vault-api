@@ -8,7 +8,6 @@ import (
 	"bufio"
 	"context"
 	stderrors "errors"
-	"fmt"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +64,8 @@ type Differ interface {
 	// drop such a baseline before it can wedge publishing.
 	Exists(ctx context.Context, commit string) (bool, error)
 }
+
+//counterfeiter:generate -o ../mocks/batch-reader.go --fake-name BatchReader . BatchReader
 
 // BatchReader is an optional Differ extension: ReadManyAt reads several paths at
 // one commit in ONE git process, so a bulk archive move (thousands of added
@@ -298,6 +299,13 @@ func (d *gitDiffer) ReadManyAt(
 	if !validRef(head) {
 		return nil, errors.Wrapf(ctx, ErrInvalidRef, "ref %q is not a ref-safe name", head)
 	}
+	exists, err := d.Exists(ctx, head)
+	if err != nil {
+		return nil, errors.Wrapf(ctx, err, "check commit %s", head)
+	}
+	if !exists {
+		return nil, errors.Errorf(ctx, "read at %s: commit does not resolve", head)
+	}
 	out := make(map[string][]byte, len(paths))
 	batchPaths := make([]string, 0, len(paths))
 	fallback := make([]string, 0)
@@ -350,8 +358,11 @@ func (d *gitDiffer) readBatchAt(
 	if err := cmd.Start(); err != nil {
 		return nil, errors.Wrapf(ctx, err, "git cat-file --batch start")
 	}
+	glog.V(2).Infof("git cat-file --batch read %d path(s) at %s", len(paths), head)
+	start := time.Now()
 	reader := bufio.NewReaderSize(stdout, 64*1024)
 	out := make(map[string][]byte, len(paths))
+	totalBytes := 0
 	var parseErr error
 	for _, p := range paths {
 		var content []byte
@@ -359,6 +370,7 @@ func (d *gitDiffer) readBatchAt(
 		if parseErr != nil {
 			break
 		}
+		totalBytes += len(content)
 		out[p] = content
 	}
 	if parseErr != nil {
@@ -373,6 +385,10 @@ func (d *gitDiffer) readBatchAt(
 			ctx, err, "git cat-file --batch: %s", strings.TrimSpace(stderr.String()),
 		)
 	}
+	glog.V(2).Infof(
+		"git cat-file --batch: %d path(s), %d bytes, %s",
+		len(paths), totalBytes, time.Since(start).Round(time.Millisecond),
+	)
 	return out, nil
 }
 
@@ -384,27 +400,33 @@ func readCatFileEntry(
 	head string,
 	path string,
 ) ([]byte, error) {
+	if path == "" {
+		return nil, errors.Errorf(ctx, "read at %s: empty path", head)
+	}
 	line, err := reader.ReadString('\n')
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrapf(ctx, err, "read cat-file header for %s", path)
 	}
-	fields := strings.Fields(strings.TrimSuffix(line, "\n"))
-	if len(fields) == 2 && fields[1] == "missing" {
+	trimmed := strings.TrimSuffix(line, "\n")
+	if strings.HasSuffix(trimmed, " missing") {
+		// git echoes "<head>:<path> missing"; a path with spaces makes the line
+		// more than two fields, so the suffix is the reliable marker.
 		return nil, errors.Wrapf(ctx, ErrNotAtRef, "read %s at %s", path, head)
 	}
-	if len(fields) != 3 {
-		return nil, fmt.Errorf("unexpected cat-file header %q", line)
+	fields := strings.Fields(trimmed)
+	if len(fields) != 3 || fields[1] != "blob" {
+		return nil, errors.Errorf(ctx, "unexpected cat-file header %q for %s", line, path)
 	}
 	size, err := strconv.Atoi(fields[2])
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrapf(ctx, err, "cat-file size %q for %s", fields[2], path)
 	}
 	buf := make([]byte, size)
 	if _, err := io.ReadFull(reader, buf); err != nil {
-		return nil, err
+		return nil, errors.Wrapf(ctx, err, "read %d bytes of %s", size, path)
 	}
 	if _, err := reader.ReadByte(); err != nil {
-		return nil, err
+		return nil, errors.Wrapf(ctx, err, "read trailing newline of %s", path)
 	}
 	return buf, nil
 }

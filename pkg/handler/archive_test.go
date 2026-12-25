@@ -1125,6 +1125,13 @@ var _ = Describe("Archived committed read", func() {
 		code, body = read("HEAD")
 		Expect(code).To(Equal(http.StatusOK))
 		Expect(body["body"]).To(Equal("Second\n"))
+
+		// A committed read must not need the working-tree copy: with the page
+		// removed from disk the ref still answers 200.
+		Expect(os.Remove(archiveFile)).To(Succeed())
+		code, body = read(first)
+		Expect(code).To(Equal(http.StatusOK))
+		Expect(body["body"]).To(Equal("First\n"))
 	})
 })
 
