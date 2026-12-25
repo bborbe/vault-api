@@ -117,7 +117,6 @@ var _ = Describe("Lock answer deadline", func() {
 		}, fakeMetrics{})
 		Expect(index.Build(ctx, newTestStore())).To(Succeed())
 		clock = libtime.NewCurrentDateTime()
-		clock.SetNow(libtime.NewDateTime(2026, 12, 24, 12, 0, 0, 0, time.UTC))
 		client = &slowLockClient{delay: 350 * time.Millisecond}
 	})
 
@@ -178,7 +177,7 @@ var _ = Describe("Lock answer deadline", func() {
 			router := newRouter(handler.LockDeps{
 				Enabled: true,
 				Client:  client,
-				Timeout: 250 * time.Millisecond,
+				Timeout: libtime.Duration(250 * time.Millisecond),
 			})
 			if wrap {
 				router = withUnwrap(router)

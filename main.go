@@ -1198,7 +1198,7 @@ func (a *application) boot(ctx context.Context, gate *handler.BootGate) error {
 		handler.LockDeps{
 			Client:  lockClient,
 			Enabled: a.LockEnabled,
-			Timeout: a.LockTimeout.Duration(),
+			Timeout: a.LockTimeout,
 		}, changes,
 	))
 	glog.V(1).Infof("boot gate opened: first index published")
