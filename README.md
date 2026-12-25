@@ -82,7 +82,7 @@ Archived task pages are scanned into a small lookup table at build time. Until t
 
 Two gauges report archive health: `vault_api_archive_unreadable_pages` counts archived pages whose frontmatter could not be parsed or whose status is unknown, and `vault_api_archive_nonterminal_pages` counts readable archived pages whose status is neither `completed` nor `aborted`.
 
-A write addressed to an archived task moves the page back to the live tasks folder before rewriting it. If the live write succeeds but deleting the archived copy fails, the write answers `500 {"error":"archive_move_failed","archived_path":"<archived path>"}` naming the copy that remains.
+A write addressed to an archived task moves the page back to the live tasks folder first — it writes the live page and then deletes the archived copy — and only then rewrites it. A non-terminal archived page is healed back into the live tasks folder by its first write or reopen. A create without `reopen: "terminal"` is refused with `409 task_exists` naming the archived path, and a reopen of a terminal archived page answers `200` with `reopened: true`. If the live write succeeds but deleting the archived copy fails, the write answers `500 {"error":"archive_move_failed","archived_path":"<archived path>"}` naming the copy that remains, and the next write removes the leftover copy.
 
 ## Readiness
 

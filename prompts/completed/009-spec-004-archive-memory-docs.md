@@ -1,7 +1,13 @@
 ---
-status: draft
+status: completed
 spec: [004-archive-task-writes]
+summary: Added the archived-page lock isolation guard, completed the README write-side documentation, updated the Unreleased CHANGELOG bullet, and verified the 40,000-page memory/peak test with make precommit passing.
+execution_id: 0f442755-31cc-5a31-a46b-329a129c5272-exec-009-spec-004-archive-memory-docs
+dark-factory-version: dev
 created: "2026-12-25T08:30:00Z"
+queued: "2026-12-25T08:46:46Z"
+started: "2026-12-25T08:46:51Z"
+completed: "2026-12-25T08:51:37Z"
 branch: dark-factory/archive-task-writes
 task: 0f442755-31cc-5a31-a46b-329a129c5272
 ---

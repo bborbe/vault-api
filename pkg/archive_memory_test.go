@@ -233,12 +233,21 @@ func TestArchiveIndexMemory(t *testing.T) {
 	items, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{})
 	t.Logf("query row count: %d", len(items))
 	assertArchiveMemoryRows(t, items)
+	if got := len(index.ArchivedEntries()); got != archiveMemoryPages {
+		t.Fatalf("archive table holds %d entries, want %d", got, archiveMemoryPages)
+	}
 
 	listBody := serveTaskList(t, vaultWith, index)
 	assertArchiveMemoryList(t, listBody)
 
 	indexWithout := newArchiveMemoryIndex(t, vaultWithout)
+	if got := len(indexWithout.ArchivedEntries()); got != 0 {
+		t.Fatalf("bare fixture archive table holds %d entries, want 0", got)
+	}
+	bareItems, _, _ := indexWithout.QueryTasks(context.Background(), vaultapi.TaskFilter{})
+	assertArchiveMemoryRows(t, bareItems)
 	bareListBody := serveTaskList(t, vaultWithout, indexWithout)
+	assertArchiveMemoryList(t, bareListBody)
 	if normalizedArchiveMemoryListBody(t, listBody) !=
 		normalizedArchiveMemoryListBody(t, bareListBody) {
 		t.Fatalf(
