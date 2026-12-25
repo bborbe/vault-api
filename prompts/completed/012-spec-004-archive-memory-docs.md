@@ -1,8 +1,13 @@
 ---
-status: approved
+status: completed
 spec: [004-archive-task-writes]
+summary: Added the 40,000-archived-page memory/peak/list test in pkg/archive_memory_test.go, removed per-entry allocations in archive key-map construction to keep the build peak within the bar, and documented archived task pages in README.md and CHANGELOG.md.
+execution_id: 0f442755-31cc-5a31-a46b-329a129c5272-exec-012-spec-004-archive-memory-docs
+dark-factory-version: dev
 created: "2026-12-23T22:30:00Z"
 queued: "2026-12-23T21:41:16Z"
+started: "2026-12-25T08:31:42Z"
+completed: "2026-12-25T08:43:05Z"
 ---
 
 # Archive memory bound, build-peak test, README and CHANGELOG

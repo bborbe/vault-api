@@ -1,7 +1,8 @@
 ---
-status: draft
+status: approved
 spec: [004-archive-task-writes]
 created: "2026-12-25T08:30:00Z"
+queued: "2026-12-25T08:39:06Z"
 branch: dark-factory/archive-task-writes
 task: 0f442755-31cc-5a31-a46b-329a129c5272
 ---
