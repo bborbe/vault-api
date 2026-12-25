@@ -741,6 +741,44 @@ var _ = Describe("Archive move-back", func() {
 		Expect(*lines).To(BeEmpty())
 		Expect(fixture.index.ArchivedEntries()).To(BeEmpty())
 	})
+
+	It("answers 500 read_failed when the live path cannot be read", func() {
+		fixture := newArchiveDiskFixture(ctx, "archive-occupant-read-error")
+		defer fixture.cleanup()
+		fixture.writeArchived(
+			"2026/12/01", "Beta", archivedBetaContent(moveBackBetaID, "completed", "Beta"),
+		)
+		Expect(os.MkdirAll(filepath.Join(fixture.tasksDir, "Beta.md"), 0o700)).To(Succeed())
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPatch, "/api/v1/tasks/"+moveBackBetaID, `{"assignee":"operator"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusInternalServerError))
+		body := fixture.decode(recorder)
+		Expect(body["error"]).To(Equal("read_failed"))
+		Expect(body["path"]).To(Equal("25 Tasks/Beta.md"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+	})
+
+	It("answers 500 read_failed when the live occupant frontmatter cannot be parsed", func() {
+		fixture := newArchiveDiskFixture(ctx, "archive-occupant-parse-error")
+		defer fixture.cleanup()
+		fixture.writeLive("Beta", "---\nbad: [unclosed\n---\n\nBroken\n")
+		fixture.writeArchived(
+			"2026/12/01", "Beta", archivedBetaContent(moveBackBetaID, "completed", "Beta"),
+		)
+		fixture.build()
+
+		recorder := fixture.call(
+			http.MethodPatch, "/api/v1/tasks/"+moveBackBetaID, `{"assignee":"operator"}`,
+		)
+		Expect(recorder.Code).To(Equal(http.StatusInternalServerError))
+		body := fixture.decode(recorder)
+		Expect(body["error"]).To(Equal("read_failed"))
+		Expect(body["path"]).To(Equal("25 Tasks/Beta.md"))
+		Expect(fixture.writer.calls).To(BeEmpty())
+	})
 })
 
 func assertMovedBack(fixture *archiveFixture, name string, status int) {

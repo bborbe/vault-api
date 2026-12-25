@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-package vaultapi_test
+package archivememory_test
 
 import (
 	"context"
@@ -11,9 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,7 +103,7 @@ func newArchiveMemoryIndex(t *testing.T, vaultPath string) *vaultapi.Index {
 		VaultName: "test",
 		TasksDir:  "25 Tasks",
 		GoalsDir:  "24 Goals",
-	}, &testMetrics{reads: map[string]int64{}})
+	}, vaultapi.NewNoopMetrics())
 	if err := index.Build(context.Background(), store); err != nil {
 		t.Fatalf("build index for %s: %v", vaultPath, err)
 	}
@@ -191,7 +194,7 @@ func normalizedArchiveMemoryListBody(t *testing.T, body []byte) string {
 // TestArchiveIndexMemory pins the archive table's retained memory, the build
 // peak and the list behaviour on a vault with 40,000 archived pages. Run with:
 //
-//	go test ./pkg -run TestArchiveIndexMemory -count=1 -v
+//	go test ./pkg/archivememory -run TestArchiveIndexMemory -count=1 -v
 func TestArchiveIndexMemory(t *testing.T) {
 	vaultWithout, vaultWith := archiveMemoryFixtures(t)
 	baselineHeap := measureRetainedIndexHeap(t, vaultWithout)
@@ -300,5 +303,74 @@ func assertArchiveMemoryList(t *testing.T, body []byte) {
 	}
 	if strings.Contains(string(body), "archive/") {
 		t.Fatalf("list response contains an archived path")
+	}
+}
+
+// buildPeakBaselineBytes is the peak live heap (heap/objects) sampled during a
+// full Build on the generated fixture at origin/master 1234b3c, before the
+// peak-memory change (median of three runs: 111.7, 97.4, 109.9 MiB). SC1
+// requires the rebuild peak to be at most 60% of it.
+const buildPeakBaselineBytes uint64 = 115186736
+
+// peakHeapSampler samples the live heap objects every millisecond until stopped
+// and reports the maximum observed.
+type peakHeapSampler struct {
+	done chan struct{}
+	peak atomic.Uint64
+}
+
+func startPeakHeapSampler() *peakHeapSampler {
+	s := &peakHeapSampler{done: make(chan struct{})}
+	go func() {
+		samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.done:
+				return
+			case <-ticker.C:
+				metrics.Read(samples)
+				v := samples[0].Value.Uint64()
+				for {
+					old := s.peak.Load()
+					if v <= old || s.peak.CompareAndSwap(old, v) {
+						break
+					}
+				}
+			}
+		}
+	}()
+	return s
+}
+
+func (s *peakHeapSampler) stop() uint64 {
+	close(s.done)
+	return s.peak.Load()
+}
+
+// readHeapObjects returns the current live heap objects in bytes.
+func readHeapObjects() uint64 {
+	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(samples)
+	return samples[0].Value.Uint64()
+}
+
+// gitCommitFixture makes vaultPath a git repository and commits its contents.
+func gitCommitFixture(t *testing.T, vaultPath string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "-A"},
+		{"commit", "-q", "-m", "fixture"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", vaultPath}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, string(out))
+		}
 	}
 }

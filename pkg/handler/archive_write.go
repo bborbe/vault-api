@@ -267,7 +267,7 @@ func moveArchivedPageWithIdentity(
 	oldContent, rendered []byte,
 	identityChanged bool,
 ) bool {
-	if !archiveLiveOccupantFree(ctx, w, deps, livePath, archivedIdentifier) {
+	if !archiveLiveOccupantFree(ctx, w, deps, index, livePath, archivedIdentifier) {
 		return false
 	}
 	if identityChanged {
@@ -306,28 +306,47 @@ func moveArchivedPageWithIdentity(
 // task's own page (matching task_identifier). A live page with another identity
 // is refused with 409 task_exists naming the page that is there, so a move-back
 // never overwrites another task. The file itself is checked, not only the index.
+// The path is read from the target vault's root: an attached vault's page lives
+// in the attached tree, not under the primary vault path.
 func archiveLiveOccupantFree(
 	ctx context.Context,
 	w http.ResponseWriter,
 	deps writeDeps,
+	index *vaultapi.Index,
 	livePath, archivedIdentifier string,
 ) bool {
-	absPath := filepath.Join(deps.vaultPath, filepath.FromSlash(livePath))
+	root := deps.vaultPath
+	if index != nil {
+		if vaultPath := index.Config().VaultPath; vaultPath != "" {
+			root = vaultPath
+		}
+	}
+	absPath := filepath.Join(root, filepath.FromSlash(livePath))
 	content, err := os.ReadFile(absPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return true
 		}
-		writeTaskExists(w, livePath, vaultapi.TaskItem{}, false)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  "read_failed",
+			"reason": err.Error(),
+			"path":   livePath,
+		})
 		return false
 	}
-	occupantID := ""
+	fm, parseErr := storage.ParseFrontmatterMap(ctx, content)
+	if parseErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  "read_failed",
+			"reason": parseErr.Error(),
+			"path":   livePath,
+		})
+		return false
+	}
+	occupantID := taskIdentifierFromMap(fm)
 	status := ""
-	if fm, parseErr := storage.ParseFrontmatterMap(ctx, content); parseErr == nil {
-		occupantID = taskIdentifierFromMap(fm)
-		if raw, ok := fm["status"]; ok {
-			status = fmt.Sprint(raw)
-		}
+	if raw, ok := fm["status"]; ok {
+		status = fmt.Sprint(raw)
 	}
 	if archivedIdentifier != "" && occupantID == archivedIdentifier {
 		return true

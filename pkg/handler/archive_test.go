@@ -904,6 +904,59 @@ var _ = Describe("Attached vault archive lookups", func() {
 		Expect(json.Unmarshal(missing.Body.Bytes(), &body)).To(Succeed())
 		Expect(body["error"]).To(Equal("archive_index_unavailable"))
 	})
+
+	It(
+		"refuses an attached-vault move-back onto an occupied live path and keeps the attached page",
+		func() {
+			ctx := context.Background()
+			metrics, _ := sharedArchiveMetrics()
+			const occupant = "---\ntask_identifier: task-other\nstatus: in_progress\n---\n\nOther\n"
+			router, _, roots := newAttachedArchiveRouter(
+				ctx, metrics, func(attachedRoot string) {
+					Expect(os.WriteFile(
+						filepath.Join(attachedRoot, "25 Tasks", "Beta.md"),
+						[]byte(occupant),
+						0o600,
+					)).To(Succeed())
+					dir := filepath.Join(attachedRoot, "25 Tasks", "archive", "2026", "12", "01")
+					Expect(os.MkdirAll(dir, 0o700)).To(Succeed())
+					Expect(os.WriteFile(
+						filepath.Join(dir, "Beta.md"),
+						[]byte(
+							"---\ntask_identifier: task-beta\nstatus: completed\n---\n\nBeta\n",
+						),
+						0o600,
+					)).To(Succeed())
+				},
+			)
+			DeferCleanup(func() {
+				for _, root := range roots {
+					_ = os.RemoveAll(root)
+				}
+			})
+
+			write := serveAttached(
+				router, http.MethodPatch, "/api/v1/tasks/task-beta?vault=attached",
+				`{"assignee":"operator"}`,
+			)
+			Expect(write.Code).To(Equal(http.StatusConflict))
+			var body map[string]any
+			Expect(json.Unmarshal(write.Body.Bytes(), &body)).To(Succeed())
+			Expect(body["error"]).To(Equal("task_exists"))
+			Expect(body["path"]).To(Equal("25 Tasks/Beta.md"))
+			Expect(body["task_identifier"]).To(Equal("task-other"))
+
+			live, err := os.ReadFile(filepath.Join(roots[1], "25 Tasks", "Beta.md"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(live)).To(Equal(occupant))
+			_, err = os.Stat(filepath.Join(
+				roots[1], "25 Tasks", "archive", "2026", "12", "01", "Beta.md",
+			))
+			Expect(err).NotTo(HaveOccurred())
+			_, err = os.Stat(filepath.Join(roots[0], "25 Tasks", "Beta.md"))
+			Expect(os.IsNotExist(err)).To(BeTrue())
+		},
+	)
 })
 
 var _ = Describe("Archived move-back writes and incomplete list answers", func() {

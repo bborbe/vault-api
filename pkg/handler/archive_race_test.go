@@ -18,17 +18,27 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	libtime "github.com/bborbe/time"
 	"github.com/bborbe/vault-cli/pkg/storage"
+	. "github.com/onsi/ginkgo/v2"
 	"github.com/prometheus/client_golang/prometheus"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
 	"github.com/bborbe/vault-api/pkg/gitrest"
 	"github.com/bborbe/vault-api/pkg/handler"
 )
+
+// raceTestingT is the part of *testing.T and GinkgoT() the race helpers use, so
+// the specs run inside the Ginkgo suite instead of as top-level *testing.T tests.
+type raceTestingT interface {
+	Helper()
+	Fatalf(format string, args ...any)
+	Fatal(args ...any)
+	Logf(format string, args ...any)
+	TempDir() string
+}
 
 func gitTestEnv() []string {
 	return append(os.Environ(),
@@ -39,7 +49,7 @@ func gitTestEnv() []string {
 	)
 }
 
-func runGitTest(t *testing.T, dir string, args ...string) string {
+func runGitTest(t raceTestingT, dir string, args ...string) string {
 	t.Helper()
 	full := args
 	if dir != "" {
@@ -54,7 +64,7 @@ func runGitTest(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func runGitTestAllowFail(t *testing.T, dir string, args ...string) (string, error) {
+func runGitTestAllowFail(t raceTestingT, dir string, args ...string) (string, error) {
 	t.Helper()
 	full := args
 	if dir != "" {
@@ -66,7 +76,7 @@ func runGitTestAllowFail(t *testing.T, dir string, args ...string) (string, erro
 	return strings.TrimSpace(string(out)), err
 }
 
-func findTestFiles(t *testing.T, root, pattern string) []string {
+func findTestFiles(t raceTestingT, root, pattern string) []string {
 	t.Helper()
 	cmd := exec.Command("find", root, "-path", pattern)
 	out, err := cmd.CombinedOutput()
@@ -80,7 +90,7 @@ func findTestFiles(t *testing.T, root, pattern string) []string {
 	return strings.Split(trimmed, "\n")
 }
 
-func findTestByName(t *testing.T, root, name string) []string {
+func findTestByName(t raceTestingT, root, name string) []string {
 	t.Helper()
 	cmd := exec.Command("find", root, "-name", name)
 	out, err := cmd.CombinedOutput()
@@ -94,7 +104,7 @@ func findTestByName(t *testing.T, root, name string) []string {
 	return strings.Split(trimmed, "\n")
 }
 
-func gatherGaugeValueT(t *testing.T, name, vault string) float64 {
+func gatherGaugeValueT(t raceTestingT, name, vault string) float64 {
 	t.Helper()
 	families, err := prometheus.DefaultGatherer.Gather()
 	if err != nil {
@@ -206,7 +216,7 @@ func (w *gitRestRepoWriter) ListFiles(_ context.Context, glob string) ([]string,
 
 var _ gitrest.Client = (*gitRestRepoWriter)(nil)
 
-func initTestVaultRepo(t *testing.T, title string) string {
+func initTestVaultRepo(t raceTestingT, title string) string {
 	t.Helper()
 	repo := t.TempDir()
 	runGitTest(t, repo, "init", "-q")
@@ -219,7 +229,7 @@ func initTestVaultRepo(t *testing.T, title string) string {
 	return repo
 }
 
-func writeTestPage(t *testing.T, repo, rel, content string) {
+func writeTestPage(t raceTestingT, repo, rel, content string) {
 	t.Helper()
 	full := filepath.Join(repo, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
@@ -232,7 +242,7 @@ func writeTestPage(t *testing.T, repo, rel, content string) {
 
 // moveFinishedPage models the cleanup runner's guarded move: it moves a page
 // into the archive only when the live page is terminal, and skips otherwise.
-func moveFinishedPage(t *testing.T, repo, title string) bool {
+func moveFinishedPage(t raceTestingT, repo, title string) bool {
 	t.Helper()
 	live := filepath.Join(repo, "25 Tasks", title+".md")
 	content, err := os.ReadFile(live)
@@ -258,7 +268,7 @@ func moveFinishedPage(t *testing.T, repo, title string) bool {
 }
 
 func newRaceRouter(
-	t *testing.T,
+	t raceTestingT,
 	repo string,
 	index *vaultapi.Index,
 	writer gitrest.Client,
@@ -280,7 +290,7 @@ func postJSON(router http.Handler, method, path, body string) *httptest.Response
 	return recorder
 }
 
-func buildRaceIndex(t *testing.T, repo string) *vaultapi.Index {
+func buildRaceIndex(t raceTestingT, repo string) *vaultapi.Index {
 	t.Helper()
 	index := vaultapi.NewIndex(vaultapi.Config{
 		VaultPath: repo,
@@ -294,12 +304,17 @@ func buildRaceIndex(t *testing.T, repo string) *vaultapi.Index {
 	return index
 }
 
-func TestArchiveMoveRacesReopenLeavesOneCopy(t *testing.T) {
-	t.Run("move-commits-first-stale-index", runMoveFirstInterleaving)
-	t.Run("reopen-commits-first", runReopenFirstInterleaving)
-}
+var _ = Describe("Archive move races reopen", func() {
+	It("leaves one copy when the move commits first on a stale index", func() {
+		runMoveFirstInterleaving(GinkgoT())
+	})
 
-func runMoveFirstInterleaving(t *testing.T) {
+	It("leaves one copy when the reopen commits first", func() {
+		runReopenFirstInterleaving(GinkgoT())
+	})
+})
+
+func runMoveFirstInterleaving(t raceTestingT) {
 	repo := initTestVaultRepo(t, "Race")
 	index := buildRaceIndex(t, repo)
 	if !moveFinishedPage(t, repo, "Race") {
@@ -324,7 +339,7 @@ func runMoveFirstInterleaving(t *testing.T) {
 	)
 }
 
-func runReopenFirstInterleaving(t *testing.T) {
+func runReopenFirstInterleaving(t raceTestingT) {
 	repo := initTestVaultRepo(t, "Race")
 	index := buildRaceIndex(t, repo)
 	writer := &gitRestRepoWriter{repo: repo}
@@ -350,7 +365,7 @@ func runReopenFirstInterleaving(t *testing.T) {
 	)
 }
 
-func assertOneRaceCopy(t *testing.T, repo, body string) string {
+func assertOneRaceCopy(t raceTestingT, repo, body string) string {
 	t.Helper()
 	matches := findTestFiles(t, repo, "*Race.md")
 	if len(matches) != 1 {
@@ -370,48 +385,51 @@ func assertOneRaceCopy(t *testing.T, repo, body string) string {
 	return live
 }
 
-func TestArchivedReopenFromAnotherClusterIsHealed(t *testing.T) {
-	ctx := context.Background()
-	cloneB := setupTwoCloneHealedVault(t)
-	router, vaultName := newHealRouter(ctx, t, cloneB)
+var _ = Describe("Archived reopen from another cluster", func() {
+	It("is healed back to the live folder on the next write", func() {
+		t := GinkgoT()
+		ctx := context.Background()
+		cloneB := setupTwoCloneHealedVault(t)
+		router, vaultName := newHealRouter(ctx, t, cloneB)
 
-	total, _ := listInProgressDelta(t, router)
-	gaugeBefore := gatherGaugeValueT(t, "vault_api_archive_nonterminal_pages", vaultName)
-	if gaugeBefore != 1 {
-		t.Fatalf("gauge before=%v want 1", gaugeBefore)
-	}
+		total, _ := listInProgressDelta(t, router)
+		gaugeBefore := gatherGaugeValueT(t, "vault_api_archive_nonterminal_pages", vaultName)
+		if gaugeBefore != 1 {
+			t.Fatalf("gauge before=%v want 1", gaugeBefore)
+		}
 
-	read := postJSON(router, http.MethodGet, "/api/v1/tasks/Delta", "")
-	if read.Code != http.StatusOK {
-		t.Fatalf("read status=%d body=%s", read.Code, read.Body.String())
-	}
-	if !strings.Contains(read.Body.String(), "reopened from another cluster") {
-		t.Fatalf("read missing reopened content: %s", read.Body.String())
-	}
+		read := postJSON(router, http.MethodGet, "/api/v1/tasks/Delta", "")
+		if read.Code != http.StatusOK {
+			t.Fatalf("read status=%d body=%s", read.Code, read.Body.String())
+		}
+		if !strings.Contains(read.Body.String(), "reopened from another cluster") {
+			t.Fatalf("read missing reopened content: %s", read.Body.String())
+		}
 
-	patch := postJSON(router, http.MethodPatch, "/api/v1/tasks/Delta", `{"assignee":"operator"}`)
-	if patch.Code != http.StatusOK {
-		t.Fatalf("patch status=%d body=%s", patch.Code, patch.Body.String())
-	}
-	live := assertLiveDelta(t, cloneB)
-	gaugeAfter := gatherGaugeValueT(t, "vault_api_archive_nonterminal_pages", vaultName)
-	if gaugeAfter != 0 {
-		t.Fatalf("gauge after=%v want 0", gaugeAfter)
-	}
+		patch := postJSON(router, http.MethodPatch, "/api/v1/tasks/Delta", `{"assignee":"operator"}`)
+		if patch.Code != http.StatusOK {
+			t.Fatalf("patch status=%d body=%s", patch.Code, patch.Body.String())
+		}
+		live := assertLiveDelta(t, cloneB)
+		gaugeAfter := gatherGaugeValueT(t, "vault_api_archive_nonterminal_pages", vaultName)
+		if gaugeAfter != 0 {
+			t.Fatalf("gauge after=%v want 0", gaugeAfter)
+		}
 
-	second := postJSON(router, http.MethodPatch, "/api/v1/tasks/Delta", `{"assignee":"second"}`)
-	if second.Code != http.StatusOK {
-		t.Fatalf("second write status=%d body=%s", second.Code, second.Body.String())
-	}
-	t.Logf(
-		"heal find=1 live=%s gauge_before=%v gauge_after=%v list_total=%d "+
-			"read_status=%d patch_status=%d second_status=%d",
-		live, gaugeBefore, gaugeAfter, total,
-		read.Code, patch.Code, second.Code,
-	)
-}
+		second := postJSON(router, http.MethodPatch, "/api/v1/tasks/Delta", `{"assignee":"second"}`)
+		if second.Code != http.StatusOK {
+			t.Fatalf("second write status=%d body=%s", second.Code, second.Body.String())
+		}
+		t.Logf(
+			"heal find=1 live=%s gauge_before=%v gauge_after=%v list_total=%d "+
+				"read_status=%d patch_status=%d second_status=%d",
+			live, gaugeBefore, gaugeAfter, total,
+			read.Code, patch.Code, second.Code,
+		)
+	})
+})
 
-func setupTwoCloneHealedVault(t *testing.T) string {
+func setupTwoCloneHealedVault(t raceTestingT) string {
 	t.Helper()
 	tmp := t.TempDir()
 	origin := filepath.Join(tmp, "origin.git")
@@ -462,7 +480,7 @@ func setupTwoCloneHealedVault(t *testing.T) string {
 	return cloneB
 }
 
-func newHealRouter(ctx context.Context, t *testing.T, cloneB string) (http.Handler, string) {
+func newHealRouter(ctx context.Context, t raceTestingT, cloneB string) (http.Handler, string) {
 	t.Helper()
 	metrics, vaultName := sharedArchiveMetrics()
 	index := vaultapi.NewIndex(vaultapi.Config{
@@ -484,7 +502,7 @@ func newHealRouter(ctx context.Context, t *testing.T, cloneB string) (http.Handl
 	return router, vaultName
 }
 
-func listInProgressDelta(t *testing.T, router http.Handler) (int, bool) {
+func listInProgressDelta(t raceTestingT, router http.Handler) (int, bool) {
 	t.Helper()
 	list := postJSON(router, http.MethodGet, "/api/v1/tasks?status=in_progress", "")
 	if list.Code != http.StatusOK {
@@ -515,7 +533,7 @@ func listInProgressDelta(t *testing.T, router http.Handler) (int, bool) {
 	return listBody.Total, found
 }
 
-func assertLiveDelta(t *testing.T, cloneB string) string {
+func assertLiveDelta(t raceTestingT, cloneB string) string {
 	t.Helper()
 	after := findTestByName(t, cloneB, "Delta.md")
 	if len(after) != 1 {

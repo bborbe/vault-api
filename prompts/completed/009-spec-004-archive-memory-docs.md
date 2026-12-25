@@ -32,7 +32,7 @@ Read `docs/dod.md` and `.golangci.yml` for project conventions (there is no repo
 
 Repo facts verified at HEAD for this work:
 - `pkg/build_peak_allocation_test.go` (package `vaultapi_test`) already defines `buildPeakBaselineBytes uint64 = 115186736`, `startPeakHeapSampler()` / `(*peakHeapSampler).stop()`, `readHeapObjects()` reading `/memory/classes/heap/objects:bytes`, `gitCommitFixture(t, vaultPath)`, `writePeakFixture(t, vaultPath)` (2,000 live pages of ~15 KB, committed once), and `TestBuildPeakAllocation` using the bar `buildPeakBaselineBytes * 60 / 100`. `testMetrics` (`pkg/index_test.go`) and `vaultapi.NewNoopMetrics()` are available in the same package.
-- `go test ./pkg -run TestArchiveIndexMemory -count=1 -v` matches a plain top-level Go test in `pkg` (`package vaultapi_test`, which may import `pkg/handler`); the Ginkgo suite there is `TestVaultApi`, not `TestSuite`. Add `TestArchiveIndexMemory` in `pkg/archive_memory_test.go`.
+- `go test ./pkg/archivememory -run TestArchiveIndexMemory -count=1 -v` matches a plain top-level Go test in `pkg/archivememory` (`package archivememory_test`, which may import `pkg/handler`), outside the Ginkgo-suite package `pkg`. Add `TestArchiveIndexMemory` in `pkg/archivememory/archive_memory_test.go`.
 - `handler.NewHandler` signature is `NewHandler(ctx, index, store, gatewaySecret, vaultPath, tasksDir, vaultName, writer, clock, taskPublisher, refs, links, changes ...*stream.Hub) http.Handler`. For `GET /api/v1/tasks` the minimal deps are index, store and clock; pass `""` for gatewaySecret (no auth middleware), `nil` for writer, taskPublisher, refs and links. The list path (`handleListTasks`) uses the index, store, clock and its internal list cache.
 - `pkg/archive_cost_internal_test.go` already pins lookup cost over 40,000 archive entries in memory (no allocs for a miss); `TestArchiveIndexMemory` complements it with the real-build retained heap and peak bar.
 - `pkg/archive.go` and `pkg/index.go`: the archive table stores one small `ArchiveEntry` per page (identifier, title, slug, path, status; `Raw` only for unreadable pages), `Build` reads the export/git path, `QueryTasks(ctx, TaskFilter{}) ([]TaskItem, int, int64)` returns live rows plus readable archived non-terminal rows, and `ArchivedEntries()` returns the table sorted by `Path`.
@@ -49,7 +49,7 @@ Lessons from spec 003's review rounds: take time from the injected clock (never 
 </context>
 
 <requirements>
-1. Add `func TestArchiveIndexMemory(t *testing.T)` in `pkg/archive_memory_test.go` (package `vaultapi_test`, plain `testing` like `TestBuildPeakAllocation`):
+1. Add `func TestArchiveIndexMemory(t *testing.T)` in `pkg/archivememory/archive_memory_test.go` (package `archivememory_test`, plain `testing`):
    - Build a temp vault fixture with 40,000 small archived pages under `25 Tasks/archive/2026/12/01/` (minimal frontmatter: `status: completed`, `task_identifier`, no body; use distinct names such as `Archived-00000` so an archived title never collides with a live title) and 2,000 live pages of ~15 KB each under `25 Tasks/` (same fixture shape as `pkg/build_peak_allocation_test.go`), committed to git with `gitCommitFixture` so the build takes the production export path. Write the files directly and commit once (no per-file git commit) so the fixture stays fast enough for `make precommit`.
    - Build a second fixture with only the 2,000 live pages and no `archive/` folder as the baseline.
    - Measure the retained heap delta after `Build` and `runtime.GC()`, read from `/memory/classes/heap/objects:bytes` with the existing `readHeapObjects()` helper (the measured value, never a constant), against the same fixture without archived pages: must be ≤ 32 MiB. Measure each fixture with the other index dropped (`index = nil`) and `runtime.GC()` before reading, so both indexes are not counted in one delta.
@@ -73,7 +73,7 @@ Lessons from spec 003's review rounds: take time from the injected clock (never 
    - the two gauges `vault_api_archive_unreadable_pages` and `vault_api_archive_nonterminal_pages`.
    - The literal phrases `archived task pages` and `archive_index_unavailable` must each appear at least once.
 
-4. `CHANGELOG.md`: create `## Unreleased` above the existing `## v0.98.0` heading (it is currently absent) and add one `- feat: **...**` bullet under it describing this spec's work: the archived-page write side (reopen/move-back/heal, stale-index sweep, `archive_move_failed`), the 40,000-page memory bound with `pkg/archive_memory_test.go`, the lock isolation guard, and the README documentation, naming the changed files in the existing bullet style. Do not duplicate the spec 003 archive bullets already under `## v0.98.0`; do not add a second `## Unreleased`. The bullet must contain the substring `archiv` so `awk '/^## /{sec=$0} /archiv/ && sec=="## Unreleased"{found=1} END{print found?"## Unreleased":"MISSING"}' CHANGELOG.md` prints `## Unreleased`, and it must contain `archive_memory_test.go` or `40,000` so the second verification awk finds it under `## Unreleased`.
+4. `CHANGELOG.md`: create `## Unreleased` above the existing `## v0.98.0` heading (it is currently absent) and add one `- feat: **...**` bullet under it describing this spec's work: the archived-page write side (reopen/move-back/heal, stale-index sweep, `archive_move_failed`), the 40,000-page memory bound with `pkg/archivememory/archive_memory_test.go`, the lock isolation guard, and the README documentation, naming the changed files in the existing bullet style. Do not duplicate the spec 003 archive bullets already under `## v0.98.0`; do not add a second `## Unreleased`. The bullet must contain the substring `archiv` so `awk '/^## /{sec=$0} /archiv/ && sec=="## Unreleased"{found=1} END{print found?"## Unreleased":"MISSING"}' CHANGELOG.md` prints `## Unreleased`, and it must contain `archive_memory_test.go` or `40,000` so the second verification awk finds it under `## Unreleased`.
 
 5. Before finishing: re-run `<verification>` and confirm it passes; walk acceptance criteria AC4 (40,000 archived pages ≤ 32 MiB retained heap, build peak within the bar, `QueryTasks` returns exactly the live rows, list excludes archived titles and is byte-identical) and AC5 (no archive folder means no behaviour change; precommit green; CHANGELOG under `## Unreleased`; README carries `archived task pages` and `archive_index_unavailable`) against the change.
 </requirements>
@@ -92,7 +92,7 @@ Lessons from spec 003's review rounds: take time from the injected clock (never 
 <verification>
 Run `make precommit` — must pass.
 
-Run `go test -mod=mod ./pkg -run '^TestArchiveIndexMemory$' -count=1 -v` — must pass, contain `--- PASS: TestArchiveIndexMemory`, and print the measured retained delta, build peak and row count.
+Run `go test -mod=mod ./pkg/archivememory -run '^TestArchiveIndexMemory$' -count=1 -v` — must pass, contain `--- PASS: TestArchiveIndexMemory`, and print the measured retained delta, build peak and row count.
 
 Run `go test -mod=mod ./pkg -run TestBuildPeakAllocation -count=1 -v` — the existing peak bar must still pass.
 
