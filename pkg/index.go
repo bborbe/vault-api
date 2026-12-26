@@ -19,9 +19,9 @@ import (
 	"github.com/bborbe/errors"
 	"github.com/bborbe/run"
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-cli/pkg/domain"
-	pageindex "github.com/bborbe/vault-cli/pkg/index"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	pageindex "github.com/bborbe/vault/pkg/index"
+	"github.com/bborbe/vault/pkg/storage"
 	"github.com/golang/glog"
 
 	"github.com/bborbe/vault-api/pkg/gitrest"

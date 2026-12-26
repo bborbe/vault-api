@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/bborbe/errors"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/storage"
 )
 
 // PageState is a per-file change signal for one vault's page directories: each

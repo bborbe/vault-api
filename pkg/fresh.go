@@ -8,7 +8,7 @@ import (
 	"context"
 
 	"github.com/bborbe/errors"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/storage"
 )
 
 // maxFreshAttempts bounds the rebuild retries: a tree under constant commit

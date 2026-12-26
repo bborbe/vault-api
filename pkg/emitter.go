@@ -13,8 +13,8 @@ import (
 
 	lib "github.com/bborbe/agent"
 	"github.com/bborbe/errors"
-	"github.com/bborbe/vault-cli/pkg/domain"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	"github.com/bborbe/vault/pkg/storage"
 	"github.com/golang/glog"
 
 	"github.com/bborbe/vault-api/pkg/publisher"

@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 )
 
 // RefusalError codes. Each names one refusal class; the HTTP layer maps a code to a

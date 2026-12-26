@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/storage"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"
 )
