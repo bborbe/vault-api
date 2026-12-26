@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/bborbe/vault-cli/pkg/domain"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	"github.com/bborbe/vault/pkg/storage"
 	"github.com/gorilla/mux"
 
 	"github.com/bborbe/vault-api/pkg/gitrest"

@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/bborbe/errors"
-	"github.com/bborbe/vault-cli/pkg/domain"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	"github.com/bborbe/vault/pkg/storage"
 	"github.com/golang/glog"
 )
 
@@ -65,6 +65,14 @@ type ArchiveEntry struct {
 	// came from a git export; empty when it came from the working tree. On-demand
 	// reads use the same source the entry was scanned from.
 	SourceHead string
+}
+
+// ParseArchivePath matches one vault-relative path against the exact archive
+// layout <tasksDir>/archive/YYYY/MM/DD/<name>.md. It returns the vault-relative
+// date directory, the bare filename stem and whether the path matched. Anything
+// else under the tasks directory is rejected.
+func ParseArchivePath(tasksDir, rel string) (dateDir, name string, ok bool) {
+	return parseArchivePath(tasksDir, rel)
 }
 
 // parseArchivePath matches one vault-relative path against the exact archive
@@ -364,38 +372,36 @@ func buildArchiveEntry(
 	return entry
 }
 
-// archiveKeys returns the lookup keys an archived page registers, deduplicated
-// and omitting the empty task_identifier an unreadable page does not carry. The
-// path is always a key, so two archived pages sharing a title and carrying no
-// identifier both stay in the table: one resolves by title, the other by path.
-func archiveKeys(entry ArchiveEntry) []string {
-	shared := archiveSharedKeys(entry)
-	keys := make([]string, 0, len(shared)+1)
-	seen := make(map[string]struct{}, len(shared)+1)
-	for _, key := range append(shared, entry.Path) {
-		if key == "" {
+// registerArchiveKeys records one archived page's lookup keys at idx: the
+// identifier, title and slug it competes for with other pages, plus its path.
+// Keys are deduplicated and the empty task_identifier an unreadable page does
+// not carry is omitted. The path is always a key, so two archived pages sharing
+// a title and carrying no identifier both stay in the table: one resolves by
+// title, the other by path. It uses a stack array and allocates nothing, so a
+// 40,000-page archive scan does not leave a per-entry map and slices behind.
+func registerArchiveKeys(byID map[string]int, idx int, entry ArchiveEntry) {
+	var keys [4]string
+	count := 0
+	for _, key := range [4]string{entry.TaskIdentifier, entry.Title, entry.Slug, entry.Path} {
+		if key == "" || archiveKeyPresent(keys[:count], key) {
 			continue
 		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
+		keys[count] = key
+		count++
 	}
-	return keys
+	for i := 0; i < count; i++ {
+		byID[keys[i]] = idx
+	}
 }
 
-// archiveSharedKeys returns the identifier, title and slug keys a page competes
-// for with other pages. Unlike the path key these can be shared by two pages;
-// the later path wins the key and a removal restores it to a surviving page.
-func archiveSharedKeys(entry ArchiveEntry) []string {
-	keys := make([]string, 0, 3)
-	for _, key := range []string{entry.TaskIdentifier, entry.Title, entry.Slug} {
-		if key != "" {
-			keys = append(keys, key)
+// archiveKeyPresent reports whether key is already in keys.
+func archiveKeyPresent(keys []string, key string) bool {
+	for _, existing := range keys {
+		if existing == key {
+			return true
 		}
 	}
-	return keys
+	return false
 }
 
 // upsertArchiveEntry replaces one archived page's lookup entries and publishes
@@ -408,10 +414,10 @@ func (i *Index) upsertArchiveEntry(entry ArchiveEntry) {
 	batch.commit()
 }
 
-// removeArchivePath removes one archived page's lookup entries and publishes the
+// RemoveArchivePath removes one archived page's lookup entries and publishes the
 // archive gauges. It is the single-event counterpart of the refresh batch's
-// archive removal.
-func (i *Index) removeArchivePath(path string) {
+// archive removal and goes through it so the page stat is forgotten.
+func (i *Index) RemoveArchivePath(path string) {
 	batch := i.newRefreshBatch()
 	batch.removeArchive(path)
 	batch.commit()
@@ -443,9 +449,7 @@ func archiveSortedEntries(byPath map[string]ArchiveEntry) []ArchiveEntry {
 func archiveKeyMap(entries []ArchiveEntry) map[string]int {
 	byID := make(map[string]int, len(entries)*4)
 	for idx, entry := range entries {
-		for _, key := range archiveKeys(entry) {
-			byID[key] = idx
-		}
+		registerArchiveKeys(byID, idx, entry)
 	}
 	return byID
 }
@@ -525,17 +529,30 @@ func (i *Index) GetArchivedTaskByKey(id string) (ArchiveEntry, bool) {
 // write taking an archived identifier as free). Every fail-closed caller uses
 // this pair instead of ArchiveState() + GetArchivedTask().
 func (i *Index) LookupArchivedTask(id string) (ArchiveEntry, ArchiveState, bool) {
+	return i.LookupArchivedTaskAny(id)
+}
+
+// LookupArchivedTaskAny resolves the first archived page matching any of keys
+// (identifier, title, slug or path) together with the archive state under one
+// read lock. It lets a create match an archived occupant by its title and by the
+// slug of that title without reading the table twice.
+func (i *Index) LookupArchivedTaskAny(keys ...string) (ArchiveEntry, ArchiveState, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	if entry, ok := i.archivedEntryByKeyLocked(id); ok {
-		return entry, i.archiveState, true
-	}
-	if id == "" || i.archiveUnreadable == 0 {
-		return ArchiveEntry{}, i.archiveState, false
-	}
-	for _, entry := range i.archiveUnreadableList {
-		if archiveFrontmatterHasIdentifier(entry.Raw, id) {
+	for _, id := range keys {
+		if id == "" {
+			continue
+		}
+		if entry, ok := i.archivedEntryByKeyLocked(id); ok {
 			return entry, i.archiveState, true
+		}
+		if i.archiveUnreadable == 0 {
+			continue
+		}
+		for _, entry := range i.archiveUnreadableList {
+			if archiveFrontmatterHasIdentifier(entry.Raw, id) {
+				return entry, i.archiveState, true
+			}
 		}
 	}
 	return ArchiveEntry{}, i.archiveState, false

@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -97,7 +97,10 @@ var _ = Describe("Local mode", func() {
 		Expect(index.Build(ctx, store)).To(Succeed())
 
 		now := time.Now()
-		due, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{DueNow: true, Now: now})
+		due, _, _ := index.QueryTasks(
+			context.Background(),
+			vaultapi.TaskFilter{DueNow: true, Now: now},
+		)
 		Expect(due).To(HaveLen(2))
 		titles := []string{due[0].Title, due[1].Title}
 		Expect(titles).To(ConsistOf("NoDefer", "Past"))

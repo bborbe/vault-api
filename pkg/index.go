@@ -19,9 +19,9 @@ import (
 	"github.com/bborbe/errors"
 	"github.com/bborbe/run"
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-cli/pkg/domain"
-	pageindex "github.com/bborbe/vault-cli/pkg/index"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	pageindex "github.com/bborbe/vault/pkg/index"
+	"github.com/bborbe/vault/pkg/storage"
 	"github.com/golang/glog"
 
 	"github.com/bborbe/vault-api/pkg/gitrest"
@@ -4192,6 +4192,13 @@ func listMarkdownFiles(dir string) ([]string, error) {
 		names = append(names, strings.TrimSuffix(entry.Name(), ".md"))
 	}
 	return names, nil
+}
+
+// Slugify derives the path-based identifier: lowercase, runs of spaces,
+// underscores and hyphens collapse to one hyphen, and every other character is
+// dropped. "Broken Frontmatter Probe" becomes "broken-frontmatter-probe".
+func Slugify(name string) string {
+	return slugify(name)
 }
 
 // slugify derives the path-based identifier: lowercase, runs of spaces,

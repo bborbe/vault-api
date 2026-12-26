@@ -46,13 +46,14 @@ const (
 	// one large part does not evict the small polled queries.
 	//
 	// With a memory limit set the part cache holds at most listCacheLimitShare
-	// percent of it instead: the row cache (256 MiB) and the document cache
-	// (512 MiB) are sized to their working sets, so the three response caches
-	// together took 960 MiB of a 1 GiB GOMEMLIMIT — the live heap sat at the
-	// limit and the collector never idled (measured 2026-12-25 on v0.97.0:
-	// heap 900 MB, 3.5 GC/s, gcBgMarkWorker 91 % of one core). The part cache
-	// is derived data rebuilt from the row cache, so it is the cache that
-	// yields.
+	// percent of it instead: the row cache (128 MiB) and the document cache
+	// (128 MiB) were sized to their working sets (the row budget was 256 MiB
+	// and the document budget 512 MiB before the 2026-12-25 cut), so the three
+	// response caches together took 960 MiB of a 1 GiB GOMEMLIMIT — the live
+	// heap sat at the limit and the collector never idled (measured 2026-12-25
+	// on v0.97.0: heap 900 MB, 3.5 GC/s, gcBgMarkWorker 91 % of one core). The
+	// part cache is derived data rebuilt from the row cache, so it is the cache
+	// that yields.
 	listCacheMaxTotalBytes = 192 << 20
 	// listCacheLimitShare is the share of the process memory limit the part
 	// cache may hold when a limit is set. 10 % of 1 GiB (≈102 MiB) holds the
@@ -62,13 +63,18 @@ const (
 	// listCacheMaxRowBytes bounds the per-row JSON bytes kept for reuse across
 	// part rebuilds, counting each row's key and header as well as its body. A
 	// vault generation bump rebuilds the part; rows whose content did not change
-	// reuse their encoded bytes, so only the changed rows are marshalled. 256 MiB
-	// holds the full-row and projected row sets of the current corpus (71,864
-	// rows across 10 vaults; full-row sets alone ≈ 79 MB) together, so a rebuild
-	// finds the rows its query needs instead of evicting the sets and
-	// re-encoding them; the operator raised the bound from 64 MiB on 2026-12-24
-	// (task card f83d6f47f849c353426e81f3c2a4b5c5).
-	listCacheMaxRowBytes = 256 << 20
+	// reuse their encoded bytes, so only the changed rows are marshalled. The
+	// bound was 256 MiB from 2026-12-24 (task card f83d6f47f849c353426e81f3c2a4b5c5),
+	// which held the full-row and projected row sets of the current corpus
+	// (71,864 rows across 10 vaults; full-row sets alone ≈ 79 MB) together; the
+	// operator cut it to 128 MiB on 2026-12-25 (card
+	// f22846e5f8196295ea6c5668cb905fbe) to restore GC headroom under the 1 GiB
+	// GOMEMLIMIT: with the row cache at 301 MB (214.71 MB bodies + 86.53 MB
+	// row-set maps) the live heap sat at 871.82 MB and the GC ran 6.0
+	// collections a second. 128 MiB still holds the full-row set (~79 MB
+	// bodies) and part of a projection; a set that no longer fits is re-encoded
+	// on its next rebuild.
+	listCacheMaxRowBytes = 128 << 20
 	// listCacheMaxRowSets bounds how many distinct row sets the cache keeps —
 	// one per (vault position, projection) — so a stream of tiny sets cannot
 	// grow the map without bound even when their bytes fit the budget.
@@ -77,12 +83,11 @@ const (
 	// key's string header, the cachedRow value and the map's bucket overhead —
 	// so the byte budget reflects the memory the row cache actually holds.
 	// Measured on v0.98.0 (2026-12-25): the row-set maps alone held 103.94 MB
-	// (heap profile /tmp/va-20261225-1052-heap.pb.gz, the
-	// make(map[string]cachedRow, len(indexes)+len(previous)) allocation) while
-	// the 64-byte charge left ~58 MB of it uncounted; a 200k-entry
+	// (the make(map[string]cachedRow, len(indexes)+len(previous)) allocation)
+	// while the 64-byte charge left ~58 MB of it uncounted; a 200k-entry
 	// map[string]cachedRow measures ~195 B/entry including a 37-byte key, so
 	// ~121 B/row of map structure remains once the path string is shared with
-	// the index. 128 covers that with headroom, so the 256 MiB row budget holds
+	// the index. 128 covers that with headroom, so the 128 MiB row budget holds
 	// the rows the budget actually pays for instead of ~365 MB of real memory.
 	rowCacheEntryOverhead = 128
 	// updatedAtFieldName is the one served field the content hash excludes: the

@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bborbe/vault-cli/pkg/domain"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	"github.com/bborbe/vault/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -87,7 +87,10 @@ var _ = Describe("Index", func() {
 		Expect(items[0].Goals).To(Equal([]string{"[[Some Goal]]"}))
 		Expect(items[0].Vault).To(Equal("test"))
 
-		byGoal, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Goal: "Some Goal"})
+		byGoal, _, _ := index.QueryTasks(
+			context.Background(),
+			vaultapi.TaskFilter{Goal: "Some Goal"},
+		)
 		Expect(byGoal).To(HaveLen(1))
 	})
 
@@ -160,7 +163,10 @@ var _ = Describe("Index", func() {
 		))
 
 		Expect(index.Build(ctx, store)).To(Succeed())
-		open, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		open, _, _ := index.QueryTasks(
+			context.Background(),
+			vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
+		)
 		Expect(open).To(HaveLen(1))
 		Expect(open[0].Title).To(Equal("Alpha"))
 		// A goal read from the export must still be relativized against the export
@@ -190,7 +196,10 @@ var _ = Describe("Index", func() {
 
 		Expect(index.Built()).To(BeTrue())
 		Expect(index.Head()).To(Equal(head))
-		open, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		open, _, _ := index.QueryTasks(
+			context.Background(),
+			vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
+		)
 		Expect(open).To(HaveLen(1))
 	})
 
@@ -220,12 +229,18 @@ var _ = Describe("Index", func() {
 
 		// Abandoned: the published set is still the one read before the write.
 		Expect(index.Head()).To(Equal("aaaaaaaa"))
-		open, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		open, _, _ := index.QueryTasks(
+			context.Background(),
+			vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
+		)
 		Expect(open).To(HaveLen(1))
 
 		// The next stable build converges on what is on disk.
 		Expect(index.Build(ctx, store)).To(Succeed())
-		open, _, _ = index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+		open, _, _ = index.QueryTasks(
+			context.Background(),
+			vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
+		)
 		Expect(open).To(BeEmpty())
 	})
 
@@ -265,15 +280,24 @@ var _ = Describe("Index", func() {
 		Expect(byType[0].Title).To(Equal("Alpha"))
 		Expect(byType[0].ShortID).To(Equal("7811216784"))
 
-		byShortID, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{ShortID: "7811216784"})
+		byShortID, _, _ := index.QueryTasks(
+			context.Background(),
+			vaultapi.TaskFilter{ShortID: "7811216784"},
+		)
 		Expect(byShortID).To(HaveLen(1))
 
 		past := time.Now().Add(-time.Hour)
-		recent, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{UpdatedSince: &past})
+		recent, _, _ := index.QueryTasks(
+			context.Background(),
+			vaultapi.TaskFilter{UpdatedSince: &past},
+		)
 		Expect(recent).To(HaveLen(2))
 
 		future := time.Now().Add(time.Hour)
-		none, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{UpdatedSince: &future})
+		none, _, _ := index.QueryTasks(
+			context.Background(),
+			vaultapi.TaskFilter{UpdatedSince: &future},
+		)
 		Expect(none).To(BeEmpty())
 
 		// A typed filter matching nothing must return nothing, never fall back to

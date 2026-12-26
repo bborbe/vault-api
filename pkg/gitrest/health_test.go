@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"time"
 
+	libtime "github.com/bborbe/time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -147,7 +149,7 @@ var _ = Describe("Health", func() {
 		defer server.Close()
 
 		bounded := gitrest.NewHealthWithBounds(50*time.Millisecond, 5*time.Second)
-		client := gitrest.NewClient(server.URL, "", server.Client(), gitrest.WithHealth(bounded))
+		client := gitrest.NewClient(server.URL, "", server.Client(), libtime.NewCurrentDateTime(), gitrest.WithHealth(bounded))
 		Expect(client.WriteFile(
 			context.Background(), "25 Tasks/Alpha Task.md", []byte("x"),
 		)).To(Succeed())

@@ -15,8 +15,8 @@ import (
 	"time"
 
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-cli/pkg/domain"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	"github.com/bborbe/vault/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -208,7 +208,14 @@ var _ = Describe("ChangedSetBetween", func() {
 		write("25 Tasks/Alpha.md", "---\ntitle: Alpha\nstatus: next\n---\n")
 		write("25 Tasks/Gamma.md", "---\ntitle: Gamma\n---\n")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, "25 Tasks", []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(
+			ctx,
+			vaultPath,
+			base,
+			head,
+			"25 Tasks",
+			[]string{"25 Tasks"},
+		)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(pages)).To(ConsistOf("25 Tasks/Beta"))
 	})
@@ -218,7 +225,14 @@ var _ = Describe("ChangedSetBetween", func() {
 		git("mv", "25 Tasks/Alpha.md", "25 Tasks/AlphaRenamed.md")
 		head := commit("rename")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, "25 Tasks", []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(
+			ctx,
+			vaultPath,
+			base,
+			head,
+			"25 Tasks",
+			[]string{"25 Tasks"},
+		)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(pages)).To(ConsistOf(
 			"25 Tasks/Alpha",
@@ -231,7 +245,14 @@ var _ = Describe("ChangedSetBetween", func() {
 		Expect(os.Remove(filepath.Join(vaultPath, "25 Tasks", "Alpha.md"))).To(Succeed())
 		head := commit("delete")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, "25 Tasks", []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(
+			ctx,
+			vaultPath,
+			base,
+			head,
+			"25 Tasks",
+			[]string{"25 Tasks"},
+		)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(names(pages)).To(ConsistOf("25 Tasks/Alpha"))
 	})
@@ -240,7 +261,14 @@ var _ = Describe("ChangedSetBetween", func() {
 		base := commit("base")
 		write("25 Tasks/Beta.md", "---\ntitle: Beta\n---\n")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, base, "25 Tasks", []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(
+			ctx,
+			vaultPath,
+			base,
+			base,
+			"25 Tasks",
+			[]string{"25 Tasks"},
+		)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pages).To(BeEmpty())
 	})
@@ -251,7 +279,14 @@ var _ = Describe("ChangedSetBetween", func() {
 		write("50 Knowledge Base/Other.md", "---\ntitle: Other\n---\n")
 		head := commit("outside")
 
-		pages, err := ChangedSetBetween(ctx, vaultPath, base, head, "25 Tasks", []string{"25 Tasks"})
+		pages, err := ChangedSetBetween(
+			ctx,
+			vaultPath,
+			base,
+			head,
+			"25 Tasks",
+			[]string{"25 Tasks"},
+		)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pages).To(BeEmpty())
 	})
@@ -263,7 +298,14 @@ var _ = Describe("ChangedSetBetween", func() {
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
 		_, err = ChangedSetBetween(ctx, vaultPath, base, "", "25 Tasks", []string{"25 Tasks"})
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
-		_, err = ChangedSetBetween(ctx, vaultPath, "not-a-sha", base, "25 Tasks", []string{"25 Tasks"})
+		_, err = ChangedSetBetween(
+			ctx,
+			vaultPath,
+			"not-a-sha",
+			base,
+			"25 Tasks",
+			[]string{"25 Tasks"},
+		)
 		Expect(stderrors.Is(err, ErrNoIndexedHead)).To(BeTrue())
 	})
 })

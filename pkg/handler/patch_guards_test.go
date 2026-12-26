@@ -15,7 +15,7 @@ import (
 	"time"
 
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -148,15 +148,18 @@ var _ = Describe("Patch and delete guards", func() {
 		Expect(writer.calls).To(HaveLen(1))
 	})
 
-	It("allows an agent task with no Success Criteria section to complete without an evidence section", func() {
-		seed(
-			"status: in_progress\nphase: ai_review\ntask_type: pr-review\n",
-			"## Review\n\nverdict approve\n",
-		)
-		recorder := call(http.MethodPatch, taskPath, `{"status":"completed"}`)
-		Expect(recorder.Code).To(Equal(http.StatusOK))
-		Expect(writer.calls).To(HaveLen(1))
-	})
+	It(
+		"allows an agent task with no Success Criteria section to complete without an evidence section",
+		func() {
+			seed(
+				"status: in_progress\nphase: ai_review\ntask_type: pr-review\n",
+				"## Review\n\nverdict approve\n",
+			)
+			recorder := call(http.MethodPatch, taskPath, `{"status":"completed"}`)
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+			Expect(writer.calls).To(HaveLen(1))
+		},
+	)
 
 	It("still refuses an agent task with an open Success Criteria box", func() {
 		seed(
@@ -169,13 +172,16 @@ var _ = Describe("Patch and delete guards", func() {
 		Expect(writer.calls).To(BeEmpty())
 	})
 
-	It("still refuses a human page with no Success Criteria section and no evidence section", func() {
-		seed("status: in_progress\nphase: execution\n", "just some notes\n")
-		recorder := call(http.MethodPatch, taskPath, `{"status":"completed"}`)
-		Expect(recorder.Code).To(Equal(http.StatusConflict))
-		Expect(decode(recorder)["error"]).To(Equal("complete_gate_failed"))
-		Expect(writer.calls).To(BeEmpty())
-	})
+	It(
+		"still refuses a human page with no Success Criteria section and no evidence section",
+		func() {
+			seed("status: in_progress\nphase: execution\n", "just some notes\n")
+			recorder := call(http.MethodPatch, taskPath, `{"status":"completed"}`)
+			Expect(recorder.Code).To(Equal(http.StatusConflict))
+			Expect(decode(recorder)["error"]).To(Equal("complete_gate_failed"))
+			Expect(writer.calls).To(BeEmpty())
+		},
+	)
 
 	It("allows the controller result PATCH to complete an agent task with body and status", func() {
 		seed(

@@ -18,8 +18,8 @@ import (
 
 	lib "github.com/bborbe/agent"
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-cli/pkg/domain"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	"github.com/bborbe/vault/pkg/storage"
 	"github.com/golang/glog"
 	"github.com/gorilla/mux"
 
@@ -132,6 +132,19 @@ func (d writeDeps) writerFor(vault string) (gitrest.Client, bool) {
 		return d.writer, true
 	}
 	return d.index.AttachedWriter(vault)
+}
+
+// indexFor returns the index that owns a vault, or nil when this instance does
+// not serve it. It resolves the primary for an empty or primary vault name.
+func (d writeDeps) indexFor(vault string) *vaultapi.Index {
+	if d.isPrimaryVault(vault) {
+		return d.index
+	}
+	index, ok := d.index.VaultIndex(vault)
+	if !ok {
+		return nil
+	}
+	return index
 }
 
 // phaseRequest is the body of PATCH /api/v1/tasks/{id}/phase. ApprovedBy is a
@@ -342,10 +355,12 @@ type document struct {
 	// "leave the body alone" — the same distinction PatchFrontmatter makes for
 	// absent versus empty frontmatter values.
 	body *string
-	// archived marks a document loaded from the archive folder. The archive-aware
-	// index resolves archived ids on reads; until the write side moves a page back
-	// before writing, a write to it is refused so it can never land in archive/.
-	archived bool
+	// archivedPath is the archived page's vault-relative path when the document
+	// was loaded from the archive folder, empty for a live page. A write moves the
+	// page back to livePath before rewriting it.
+	archivedPath string
+	// livePath is the target live page path a write moves an archived document to.
+	livePath string
 }
 
 // set records a frontmatter change. Reads keep going through frontmatter; the
@@ -766,32 +781,17 @@ func loadArchivedDocument(
 		return document{}, false
 	}
 	return document{
-		item:        item,
-		raw:         []byte(page.Content),
-		frontmatter: maps.Clone(page.RawMap()),
-		changed:     map[string]any{},
-		vault:       vault,
-		writer:      writer,
-		absPath:     absPath,
-		absStat:     absStat,
-		archived:    true,
+		item:         item,
+		raw:          []byte(page.Content),
+		frontmatter:  maps.Clone(page.RawMap()),
+		changed:      map[string]any{},
+		vault:        vault,
+		writer:       writer,
+		absPath:      absPath,
+		absStat:      absStat,
+		archivedPath: entry.Path,
+		livePath:     path.Join(index.Config().TasksDir, entry.Title+".md"),
 	}, true
-}
-
-// refuseArchivedWrite answers a write to a task page that still lives in the
-// archive folder. The archive-aware index resolves archived ids on reads; the
-// write side that moves a page back before writing replaces this refusal, so a
-// write can never land in archive/.
-func refuseArchivedWrite(w http.ResponseWriter, d document) bool {
-	if !d.archived {
-		return false
-	}
-	writeJSON(w, http.StatusConflict, map[string]string{
-		"error":  "archive_task_read_only",
-		"reason": "the task page lives in the archive folder and this build cannot move it back",
-		"path":   d.item.Path,
-	})
-	return true
 }
 
 // resolveArchivedTaskItem reads one archived page through the index's
@@ -957,9 +957,6 @@ func (d *document) persist(ctx context.Context, w http.ResponseWriter, deps writ
 		})
 		return false
 	}
-	if refuseArchivedWrite(w, *d) {
-		return false
-	}
 	content, bodyOK := d.withBody()
 	if !bodyOK {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
@@ -990,12 +987,7 @@ func (d *document) persist(ctx context.Context, w http.ResponseWriter, deps writ
 		}
 		rendered = string(renderedBytes)
 	}
-	if err := d.writer.WriteFile(ctx, d.item.Path, []byte(rendered)); err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{
-			"error":  "git_rest_failed",
-			"reason": err.Error(),
-			"path":   d.item.Path,
-		})
+	if !d.writeDocumentPage(ctx, w, deps, []byte(rendered)) {
 		return false
 	}
 	// The bytes just written are the document's new truth: the response view and

@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/storage"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -128,7 +128,10 @@ var _ = Describe("snapshot export", func() {
 			Expect(index.Build(ctx, moving)).To(Succeed())
 			Expect(index.Built()).To(BeTrue())
 			Expect(index.Readiness().ExportError).NotTo(BeEmpty())
-			open, _, _ := index.QueryTasks(context.Background(), vaultapi.TaskFilter{Statuses: []string{"in_progress"}})
+			open, _, _ := index.QueryTasks(
+				context.Background(),
+				vaultapi.TaskFilter{Statuses: []string{"in_progress"}},
+			)
 			Expect(open).To(HaveLen(1))
 			Expect(open[0].Title).To(Equal("Alpha"))
 		},
