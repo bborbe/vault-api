@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 )
 
 // LockSkewMargin is the constant skew margin S that absorbs clock skew between

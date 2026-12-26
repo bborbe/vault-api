@@ -7,7 +7,7 @@ package vaultapi
 import (
 	"time"
 
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 )
 
 // TaskItem is the typed projection of one task page. It is served by

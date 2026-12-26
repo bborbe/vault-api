@@ -19,8 +19,8 @@ import (
 	libsentry "github.com/bborbe/sentry"
 	"github.com/bborbe/service"
 	libtime "github.com/bborbe/time"
-	"github.com/bborbe/vault-cli/pkg/config"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/config"
+	"github.com/bborbe/vault/pkg/storage"
 	"github.com/golang/glog"
 
 	vaultapi "github.com/bborbe/vault-api/pkg"

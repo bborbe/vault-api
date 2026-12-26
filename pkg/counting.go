@@ -7,8 +7,8 @@ package vaultapi
 import (
 	"context"
 
-	"github.com/bborbe/vault-cli/pkg/domain"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	"github.com/bborbe/vault/pkg/storage"
 )
 
 // NewCountingPageStorage wraps a PageStorage so every file it reads increments
@@ -30,6 +30,16 @@ func (c *countingPageStorage) ListPages(
 	pagesDir string,
 ) ([]*domain.Page, error) {
 	pages, err := c.next.ListPages(ctx, vaultPath, pagesDir)
+	c.metrics.AddFileReads(FileReadKindList, int64(len(pages)))
+	return pages, err
+}
+
+func (c *countingPageStorage) ListArchivedPages(
+	ctx context.Context,
+	vaultPath string,
+	pagesDir string,
+) ([]*domain.Page, error) {
+	pages, err := c.next.ListArchivedPages(ctx, vaultPath, pagesDir)
 	c.metrics.AddFileReads(FileReadKindList, int64(len(pages)))
 	return pages, err
 }

@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/bborbe/errors"
-	"github.com/bborbe/vault-cli/pkg/domain"
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/domain"
+	"github.com/bborbe/vault/pkg/storage"
 )
 
 // parsedExportPage is one exported task page's parse result, produced while the

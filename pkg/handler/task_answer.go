@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/bborbe/vault-cli/pkg/storage"
+	"github.com/bborbe/vault/pkg/storage"
 	"github.com/gorilla/mux"
 
 	"github.com/bborbe/vault-api/pkg/rules"

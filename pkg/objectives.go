@@ -7,7 +7,7 @@ package vaultapi
 import (
 	"path/filepath"
 
-	"github.com/bborbe/vault-cli/pkg/domain"
+	"github.com/bborbe/vault/pkg/domain"
 )
 
 // ObjectiveItemFromPage projects one objective page into the typed ObjectiveItem
