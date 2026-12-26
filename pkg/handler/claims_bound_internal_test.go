@@ -19,10 +19,14 @@ import (
 	"github.com/bborbe/vault-api/pkg/gitrest"
 )
 
-// blockingRefClient holds every call until its context ends, standing in for a
-// git-rest claim call that never answers inside the handler bound.
+// blockingRefClient holds the configured calls until their context ends,
+// standing in for a git-rest claim call that never answers inside the handler
+// bound.
 type blockingRefClient struct {
-	canceled bool
+	blockList   bool
+	blockPut    bool
+	blockDelete bool
+	canceled    bool
 }
 
 func (b *blockingRefClient) PutClaimRef(
@@ -30,24 +34,33 @@ func (b *blockingRefClient) PutClaimRef(
 	_ string,
 	_ gitrest.ClaimRefRequest,
 ) (gitrest.ClaimRef, error) {
-	<-ctx.Done()
-	b.canceled = true
-	return gitrest.ClaimRef{}, ctx.Err()
+	if b.blockPut {
+		<-ctx.Done()
+		b.canceled = true
+		return gitrest.ClaimRef{}, ctx.Err()
+	}
+	return gitrest.ClaimRef{Ref: "refs/claims/task/task-1", SHA: "sha-from-git-rest"}, nil
 }
 
 func (b *blockingRefClient) ListClaimRefs(
 	ctx context.Context,
 	_ string,
 ) ([]gitrest.ClaimRef, error) {
-	<-ctx.Done()
-	b.canceled = true
-	return nil, ctx.Err()
+	if b.blockList {
+		<-ctx.Done()
+		b.canceled = true
+		return nil, ctx.Err()
+	}
+	return nil, nil
 }
 
 func (b *blockingRefClient) DeleteClaimRef(ctx context.Context, _ string, _ string) error {
-	<-ctx.Done()
-	b.canceled = true
-	return ctx.Err()
+	if b.blockDelete {
+		<-ctx.Done()
+		b.canceled = true
+		return ctx.Err()
+	}
+	return nil
 }
 
 var _ = Describe("Claim write bound", func() {
@@ -62,32 +75,72 @@ var _ = Describe("Claim write bound", func() {
 		).To(Equal(50 * time.Millisecond))
 	})
 
-	It("cancels a stuck claim write at ClaimDeps.Timeout", func() {
-		refs := &blockingRefClient{}
+	scope := func(_ *http.Request) (ClaimScope, bool) {
+		return NewClaimScope("task", "task-1", "claims/task/task-1"), true
+	}
+
+	serve := func(refs *blockingRefClient, method, target, body string) (*httptest.ResponseRecorder, time.Duration) {
 		deps := ClaimDeps{
 			Refs:    refs,
 			Clock:   libtime.NewCurrentDateTime(),
 			Timeout: libtime.Duration(50 * time.Millisecond),
 		}
-		scope := func(_ *http.Request) (ClaimScope, bool) {
-			return NewClaimScope("task", "task-1", "claims/task/task-1"), true
-		}
 		r := mux.NewRouter()
-		r.Path("/api/v1/tasks/{id}/claim").Methods(http.MethodPost).
+		api := r.PathPrefix("/api/v1").Subrouter()
+		api.Path("/tasks/{id}/claim").Methods(http.MethodPost).
 			HandlerFunc(AcquireClaimHandler(deps, scope))
+		api.Path("/tasks/{id}/claim/renew").Methods(http.MethodPost).
+			HandlerFunc(RenewClaimHandler(deps, scope))
+		api.Path("/tasks/{id}/claim").Methods(http.MethodDelete).
+			HandlerFunc(ReleaseClaimHandler(deps, scope))
 		rec := httptest.NewRecorder()
 		start := time.Now()
-		r.ServeHTTP(
+		api.ServeHTTP(
 			rec,
-			httptest.NewRequest(
-				http.MethodPost,
-				"/api/v1/tasks/task-1/claim",
-				bytes.NewBufferString(`{"holder":"nukedev","ttl_seconds":300}`),
-			),
+			httptest.NewRequest(method, target, bytes.NewBufferString(body)),
 		)
-		Expect(time.Since(start)).To(BeNumerically("<", 2*time.Second))
-		Expect(rec.Code).To(Equal(http.StatusInternalServerError))
-		Expect(rec.Body.String()).To(ContainSubstring("claim_read_failed"))
-		Expect(refs.canceled).To(BeTrue())
-	})
+		return rec, time.Since(start)
+	}
+
+	DescribeTable("cancels a stuck claim write at ClaimDeps.Timeout",
+		func(refs *blockingRefClient, method, target, body, want string) {
+			rec, elapsed := serve(refs, method, target, body)
+			Expect(elapsed).To(BeNumerically("<", 2*time.Second))
+			Expect(rec.Code).To(Equal(http.StatusInternalServerError))
+			Expect(rec.Body.String()).To(ContainSubstring(want))
+			Expect(refs.canceled).To(BeTrue())
+		},
+		Entry(
+			"acquire listing",
+			&blockingRefClient{blockList: true},
+			http.MethodPost,
+			"/api/v1/tasks/task-1/claim",
+			`{"holder":"nukedev","ttl_seconds":300}`,
+			"claim_read_failed",
+		),
+		Entry(
+			"acquire push",
+			&blockingRefClient{blockPut: true},
+			http.MethodPost,
+			"/api/v1/tasks/task-1/claim",
+			`{"holder":"nukedev","ttl_seconds":300}`,
+			"claim_write_failed",
+		),
+		Entry(
+			"renew listing",
+			&blockingRefClient{blockList: true},
+			http.MethodPost,
+			"/api/v1/tasks/task-1/claim/renew",
+			`{"holder":"nukedev","lease_token":"tok"}`,
+			"claim_read_failed",
+		),
+		Entry(
+			"release delete",
+			&blockingRefClient{blockDelete: true},
+			http.MethodDelete,
+			"/api/v1/tasks/task-1/claim",
+			`{"lease_token":"tok"}`,
+			"claim_write_failed",
+		),
+	)
 })

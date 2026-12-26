@@ -354,7 +354,7 @@ func claimWriteHandler(
 		now := deps.Clock.Now().Time().UTC()
 		leaseUntil := now.Add(time.Duration(ttl) * time.Second)
 
-		spawnedAt, ok := claimWriteSpawnedAt(w, r, deps, claimed, request, renew)
+		spawnedAt, ok := claimWriteSpawnedAt(ctx, w, deps, claimed, request, renew)
 		if !ok {
 			return
 		}
@@ -524,8 +524,8 @@ func acquireToken(
 //
 // ok is false once a response has been written.
 func claimWriteSpawnedAt(
+	ctx context.Context,
 	w http.ResponseWriter,
-	r *http.Request,
 	deps ClaimDeps,
 	claimed ClaimScope,
 	request claimRequest,
@@ -534,7 +534,7 @@ func claimWriteSpawnedAt(
 	if !renew {
 		return "", true
 	}
-	preserved, err := renewSpawnedAt(r.Context(), deps.Refs, claimed.Key, request.SpawnedAt)
+	preserved, err := renewSpawnedAt(ctx, deps.Refs, claimed.Key, request.SpawnedAt)
 	if err != nil {
 		writeJSON(
 			w,

@@ -1034,7 +1034,10 @@ func (a *application) gitRestOptions() []gitrest.Option {
 
 // refClient returns the claim-ref client, sharing the write-stall tracker with
 // the file writer. It uses claimRefTimeout, not gitRestTimeout, because a claim
-// write is a push.
+// write is a push. The shared tracker's 8 s threshold is deliberate: a claim
+// push that takes 10.6–12.7 s records as stalled and the gauge reports it, but
+// /readiness keeps answering 200 with write_stall set — a slow write is a
+// signal, not a readiness failure.
 func (a *application) refClient() gitrest.RefClient {
 	return gitrest.NewRefClient(
 		a.GitRestURL,
