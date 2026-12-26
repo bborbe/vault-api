@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.99.2
 
 - refactor: switch vault library imports from github.com/bborbe/vault-cli/pkg/... to github.com/bborbe/vault/pkg/... and bump github.com/bborbe/agent to v0.159.1 (adds ListArchivedPages to countingPageStorage to satisfy vault/pkg/storage.PageStorage)
 
