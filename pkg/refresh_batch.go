@@ -161,6 +161,10 @@ type batchCommit struct {
 	archiveChanged bool
 
 	events []stream.Event
+
+	// changedKeys names the task rows this commit touched, so finishLocked can
+	// log their final positions for the list cache's incremental part update.
+	changedKeys map[string]struct{}
 }
 
 func (c *batchCommit) apply(op refreshOp) {
@@ -250,10 +254,19 @@ func (c *batchCommit) upsertTask(item TaskItem) {
 		c.i.taskWarnings--
 	}
 	c.i.generation++
+	c.recordChangedKey(TaskRowKey(item))
 	c.events = append(
 		c.events,
 		stream.Event{Kind: "task", ID: item.ID, Path: item.Path, Item: item},
 	)
+}
+
+// recordChangedKey names one task row touched by this commit.
+func (c *batchCommit) recordChangedKey(key string) {
+	if c.changedKeys == nil {
+		c.changedKeys = map[string]struct{}{}
+	}
+	c.changedKeys[key] = struct{}{}
 }
 
 func (c *batchCommit) removeTask(path string) {
@@ -288,6 +301,7 @@ func (c *batchCommit) removeTaskIndex(at int) {
 		c.i.taskWarnings--
 	}
 	c.i.generation++
+	c.recordChangedKey(TaskRowKey(removed))
 	c.events = append(
 		c.events,
 		stream.Event{Kind: "task", ID: removed.ID, Path: removed.Path, Deleted: true},
@@ -492,14 +506,7 @@ func (c *batchCommit) removeArchive(path string) {
 // touched kind, and returns the open-task counts when the task set changed.
 func (c *batchCommit) finishLocked() (map[OpenTaskKey]int, bool) {
 	if c.tasksCopied {
-		c.i.tasks = c.tasks
-		byID := make(map[string]int, len(c.tasks)*3)
-		sets := newTaskSets()
-		for idx, task := range c.tasks {
-			registerTask(byID, sets, task, idx)
-		}
-		c.i.taskByID = byID
-		c.i.taskSets = sets
+		c.publishTasksLocked()
 	}
 	if c.goalsCopied {
 		c.i.goals = c.goals
@@ -524,4 +531,32 @@ func (c *batchCommit) finishLocked() (map[OpenTaskKey]int, bool) {
 		return nil, false
 	}
 	return openTasksByState(c.tasks), true
+}
+
+// publishTasksLocked publishes the working task slice, rebuilds its lookup
+// maps, and logs each changed row's final position for the list cache's
+// incremental part update. The caller holds i.mu.
+func (c *batchCommit) publishTasksLocked() {
+	c.i.tasks = c.tasks
+	byID := make(map[string]int, len(c.tasks)*3)
+	sets := newTaskSets()
+	positions := make(map[string]int, len(c.changedKeys))
+	for idx, task := range c.tasks {
+		registerTask(byID, sets, task, idx)
+		key := TaskRowKey(task)
+		if _, changed := c.changedKeys[key]; changed {
+			positions[key] = idx
+		}
+	}
+	c.i.taskByID = byID
+	c.i.taskSets = sets
+	changes := make([]TaskRowChange, 0, len(c.changedKeys))
+	for key := range c.changedKeys {
+		if pos, ok := positions[key]; ok {
+			changes = append(changes, TaskRowChange{Key: key, Index: pos})
+			continue
+		}
+		changes = append(changes, TaskRowChange{Key: key, Index: -1, Removed: true})
+	}
+	c.i.bumpTaskChangesLocked(changes)
 }

@@ -136,11 +136,17 @@ var _ = Describe("listCache shared encode", func() {
 		started := make(chan struct{})
 		release := make(chan struct{})
 		var builds atomic.Int32
-		build := func() ([]byte, int, uint64, int64, bool) {
+		build := func() listPartResult {
 			builds.Add(1)
 			close(started)
 			<-release
-			return []byte(`[{"id":"a"}]`), 1, 7, 3, true
+			return listPartResult{
+				body:       []byte(`[{"id":"a"}]`),
+				total:      1,
+				generation: 7,
+				partAge:    3,
+				ok:         true,
+			}
 		}
 
 		const waiters = 4
@@ -172,9 +178,15 @@ var _ = Describe("listCache shared encode", func() {
 		cache := newListCache()
 		version := vaultapi.NewListVersion(5)
 		var builds atomic.Int32
-		staleBuild := func() ([]byte, int, uint64, int64, bool) {
+		staleBuild := func() listPartResult {
 			builds.Add(1)
-			return []byte(`[{"id":"old"}]`), 1, 4, 1, true
+			return listPartResult{
+				body:       []byte(`[{"id":"old"}]`),
+				total:      1,
+				generation: 4,
+				partAge:    1,
+				ok:         true,
+			}
 		}
 
 		body, _, _, ok := cache.getOrBuild(context.Background(), "k\x000", version, staleBuild)
@@ -191,13 +203,25 @@ var _ = Describe("listCache shared encode", func() {
 		started := make(chan struct{})
 		release := make(chan struct{})
 		var builds atomic.Int32
-		build := func() ([]byte, int, uint64, int64, bool) {
+		build := func() listPartResult {
 			if builds.Add(1) == 1 {
 				close(started)
 				<-release
-				return []byte(`[{"id":"old"}]`), 1, 4, 1, true
+				return listPartResult{
+					body:       []byte(`[{"id":"old"}]`),
+					total:      1,
+					generation: 4,
+					partAge:    1,
+					ok:         true,
+				}
 			}
-			return []byte(`[{"id":"new"}]`), 1, 5, 2, true
+			return listPartResult{
+				body:       []byte(`[{"id":"new"}]`),
+				total:      1,
+				generation: 5,
+				partAge:    2,
+				ok:         true,
+			}
 		}
 
 		leaderResult := make(chan partResult, 1)
@@ -238,10 +262,16 @@ var _ = Describe("listCache shared encode", func() {
 				context.Background(),
 				"k\x000",
 				vaultapi.NewListVersion(4),
-				func() ([]byte, int, uint64, int64, bool) {
+				func() listPartResult {
 					close(started)
 					<-release
-					return []byte(`[{"id":"old"}]`), 1, 4, 1, true
+					return listPartResult{
+						body:       []byte(`[{"id":"old"}]`),
+						total:      1,
+						generation: 4,
+						partAge:    1,
+						ok:         true,
+					}
 				},
 			)
 			oldResult <- partResult{body: body, total: total, age: age, ok: ok}
@@ -252,8 +282,14 @@ var _ = Describe("listCache shared encode", func() {
 			context.Background(),
 			"k\x000",
 			vaultapi.NewListVersion(5),
-			func() ([]byte, int, uint64, int64, bool) {
-				return []byte(`[{"id":"new"}]`), 1, 5, 2, true
+			func() listPartResult {
+				return listPartResult{
+					body:       []byte(`[{"id":"new"}]`),
+					total:      1,
+					generation: 5,
+					partAge:    2,
+					ok:         true,
+				}
 			},
 		)
 		Expect(ok).To(BeTrue())
@@ -275,11 +311,17 @@ var _ = Describe("listCache shared encode", func() {
 		started := make(chan struct{})
 		release := make(chan struct{})
 		var builds atomic.Int32
-		build := func() ([]byte, int, uint64, int64, bool) {
+		build := func() listPartResult {
 			builds.Add(1)
 			close(started)
 			<-release
-			return []byte(`[{"id":"shared"}]`), 1, 9, 4, true
+			return listPartResult{
+				body:       []byte(`[{"id":"shared"}]`),
+				total:      1,
+				generation: 9,
+				partAge:    4,
+				ok:         true,
+			}
 		}
 
 		leaderCtx, cancelLeader := context.WithCancel(context.Background())
@@ -314,11 +356,17 @@ var _ = Describe("listCache shared encode", func() {
 		cache := newListCache()
 		version := vaultapi.NewListVersion(7)
 		var builds atomic.Int32
-		build := func() ([]byte, int, uint64, int64, bool) {
+		build := func() listPartResult {
 			if builds.Add(1) == 1 {
 				panic("encode exploded")
 			}
-			return []byte(`[{"id":"recovered"}]`), 1, 7, 2, true
+			return listPartResult{
+				body:       []byte(`[{"id":"recovered"}]`),
+				total:      1,
+				generation: 7,
+				partAge:    2,
+				ok:         true,
+			}
 		}
 
 		body, total, age, ok := cache.getOrBuild(context.Background(), "k\x000", version, build)
@@ -336,11 +384,17 @@ var _ = Describe("listCache shared encode", func() {
 		cache := newListCache()
 		version := vaultapi.NewListVersion(7)
 		var builds atomic.Int32
-		build := func() ([]byte, int, uint64, int64, bool) {
+		build := func() listPartResult {
 			if builds.Add(1) == 1 {
-				return nil, 0, 0, 0, false
+				return listPartResult{}
 			}
-			return []byte(`[{"id":"own"}]`), 1, 7, 2, true
+			return listPartResult{
+				body:       []byte(`[{"id":"own"}]`),
+				total:      1,
+				generation: 7,
+				partAge:    2,
+				ok:         true,
+			}
 		}
 
 		body, _, _, ok := cache.getOrBuild(context.Background(), "k\x000", version, build)

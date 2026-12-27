@@ -464,10 +464,7 @@ func (i *Index) installSnapshot(snap *IndexSnapshot, build string) {
 	for idx, item := range body.Topics {
 		registerTopicKeys(topicByID, item, idx)
 	}
-	seen := make(map[changedPage]struct{}, len(body.RefreshSeen))
-	for _, page := range body.RefreshSeen {
-		seen[i.snapshotChangedPage(page.Dir, page.Name)] = struct{}{}
-	}
+	seen := i.snapshotRefreshSeen(body.RefreshSeen)
 	archiveByPath := restoreArchive(body.Archive)
 
 	i.mu.Lock()
@@ -476,6 +473,7 @@ func (i *Index) installSnapshot(snap *IndexSnapshot, build string) {
 	// these rows and announce only what changed, exactly as after a cold build.
 	i.publishes++
 	i.tasks = body.Tasks
+	i.resetTaskChangesLocked()
 	i.taskByID = taskByID
 	i.taskSets = sets
 	i.invalidTasks = nonNilStringMap(body.InvalidTasks)
@@ -516,6 +514,15 @@ func (i *Index) installSnapshot(snap *IndexSnapshot, build string) {
 // snapshot's distinct entries.
 func restoreArchive(entries []ArchiveEntry) map[string]ArchiveEntry {
 	return archiveByPathOf(entries)
+}
+
+// snapshotRefreshSeen rebuilds the RefreshSeen map from a snapshot's entries.
+func (i *Index) snapshotRefreshSeen(pages []IndexSnapshotPage) map[changedPage]struct{} {
+	seen := make(map[changedPage]struct{}, len(pages))
+	for _, page := range pages {
+		seen[i.snapshotChangedPage(page.Dir, page.Name)] = struct{}{}
+	}
+	return seen
 }
 
 // snapshotChangedPage rebuilds a RefreshSeen map key from a snapshot entry,
