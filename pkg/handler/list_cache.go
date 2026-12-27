@@ -140,6 +140,47 @@ type listCache struct {
 	// the row cache, so tests can observe reuse.
 	rowMarshals atomic.Int64
 	rowReuses   atomic.Int64
+
+	// superseded holds the last snapshot dropped from entries, keyed by part
+	// key, so the next generation can splice only the changed rows into the
+	// previous body instead of walking every row. Guarded by mu, bounded by
+	// supersededOrder and supersededBytes.
+	superseded      map[string]*partSnapshot
+	supersededOrder []string
+	supersededBytes int
+	// partRebuilds and partSplices count full part rebuilds (every row walked)
+	// and incremental updates (only changed rows re-encoded), so tests can
+	// assert a burst of generation changes does not rebuild from scratch.
+	partRebuilds atomic.Int64
+	partSplices  atomic.Int64
+}
+
+// partRow is one row of a cached list part: its cache key and the byte span of
+// its JSON object inside the part body.
+type partRow struct {
+	key      string
+	start    int
+	end      int
+	fromPrev bool
+	body     []byte
+}
+
+// partSnapshot is the row-level state behind one cached part body. The rows are
+// the part's JSON objects in body order; a later generation updates the body by
+// re-encoding only the rows the index reports as changed instead of walking and
+// hashing every row. A stored snapshot is immutable.
+type partSnapshot struct {
+	taskGen      uint64
+	generation   uint64
+	archiveGen   uint64
+	archiveState vaultapi.ArchiveState
+	rows         []partRow
+	keyIndex     map[string]int
+	body         []byte
+	total        int
+	// incremental is false when this snapshot cannot seed an incremental update
+	// (archived rows, rows without a key, duplicate keys or a failed encode).
+	incremental bool
 }
 
 // listFlight is one in-progress encode of a cache part, shared by every caller
@@ -165,9 +206,10 @@ type listFlight struct {
 
 // listCacheEntry is one cached items payload and the version it was built from.
 type listCacheEntry struct {
-	version vaultapi.ListVersion
-	body    []byte
-	total   int
+	version  vaultapi.ListVersion
+	body     []byte
+	total    int
+	snapshot *partSnapshot
 }
 
 // cachedRow is one task row's encoded JSON plus the content hash it was encoded
@@ -289,6 +331,7 @@ func newListCache() *listCache {
 		maxRowSets:    listCacheMaxRowSets,
 		rowSeed:       maphash.MakeSeed(),
 		rowSeedReady:  true,
+		superseded:    make(map[string]*partSnapshot),
 	}
 }
 
@@ -324,6 +367,18 @@ func (c *listCache) get(key string, version vaultapi.ListVersion) ([]byte, int, 
 // oldest entries until the count and byte budgets hold. A payload larger than the
 // per-entry budget is not stored.
 func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, total int) {
+	c.putPart(key, version, body, total, nil)
+}
+
+// putPart is put plus the row snapshot that produced body, so the next
+// generation can update the part incrementally.
+func (c *listCache) putPart(
+	key string,
+	version vaultapi.ListVersion,
+	body []byte,
+	total int,
+	snapshot *partSnapshot,
+) {
 	if len(body) > c.maxEntryBytes {
 		return
 	}
@@ -344,9 +399,80 @@ func (c *listCache) put(key string, version vaultapi.ListVersion, body []byte, t
 	if c.totalBytes+len(body) > c.maxTotalBytes {
 		return
 	}
-	c.entries[key] = listCacheEntry{version: version, body: body, total: total}
+	c.entries[key] = listCacheEntry{
+		version:  version,
+		body:     body,
+		total:    total,
+		snapshot: snapshot,
+	}
 	c.order = append(c.order, key)
 	c.totalBytes += len(body)
+	// The stored entry's snapshot supersedes any stashed snapshot for key.
+	if stale, ok := c.superseded[key]; ok {
+		c.supersededBytes -= len(stale.body)
+		delete(c.superseded, key)
+		c.dropSupersededOrderLocked(key)
+	}
+}
+
+// previousSnapshot returns the most recent snapshot for key — from the current
+// entry or from a superseded one — so a rebuild can splice only the changed
+// rows into the previous body.
+func (c *listCache) previousSnapshot(key string) *partSnapshot {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var best *partSnapshot
+	if entry, ok := c.entries[key]; ok && entry.snapshot != nil {
+		best = entry.snapshot
+	}
+	if stale, ok := c.superseded[key]; ok && stale != nil {
+		if best == nil || stale.generation > best.generation {
+			best = stale
+		}
+	}
+	return best
+}
+
+// stashSnapshotLocked keeps entry's snapshot for the next incremental rebuild
+// and bounds the stashed snapshots by count and bytes. The caller holds c.mu.
+func (c *listCache) stashSnapshotLocked(key string, entry listCacheEntry) {
+	if entry.snapshot == nil {
+		return
+	}
+	if c.superseded == nil {
+		c.superseded = make(map[string]*partSnapshot)
+	}
+	if existing, ok := c.superseded[key]; ok {
+		c.supersededBytes -= len(existing.body)
+		delete(c.superseded, key)
+		c.dropSupersededOrderLocked(key)
+	}
+	c.superseded[key] = entry.snapshot
+	c.supersededOrder = append(c.supersededOrder, key)
+	c.supersededBytes += len(entry.snapshot.body)
+	for len(c.supersededOrder) > 0 &&
+		(len(c.supersededOrder) > listCacheMaxEntries ||
+			c.supersededBytes > c.maxTotalBytes) {
+		oldest := c.supersededOrder[0]
+		c.supersededOrder = c.supersededOrder[1:]
+		stale, ok := c.superseded[oldest]
+		if !ok {
+			continue
+		}
+		c.supersededBytes -= len(stale.body)
+		delete(c.superseded, oldest)
+	}
+}
+
+// dropSupersededOrderLocked removes key from the stashed-snapshot order. The
+// caller holds c.mu for writing.
+func (c *listCache) dropSupersededOrderLocked(key string) {
+	for i, entry := range c.supersededOrder {
+		if entry == key {
+			c.supersededOrder = append(c.supersededOrder[:i], c.supersededOrder[i+1:]...)
+			return
+		}
+	}
 }
 
 // admitGenerationLocked records version as the current generation for key's
@@ -402,9 +528,21 @@ func (c *listCache) evictLocked(bodyLen int) {
 	}
 }
 
+// listPartResult is the outcome of one cache part build: the serialised rows,
+// the generation and index age they were read at, and the row snapshot that
+// lets a later generation update the part incrementally.
+type listPartResult struct {
+	body       []byte
+	total      int
+	generation uint64
+	partAge    int64
+	ok         bool
+	snapshot   *partSnapshot
+}
+
 // listPartBuild builds one cache part: the rows of one index for the query,
 // serialised, with the generation and index age they were read at.
-type listPartBuild func() (body []byte, total int, generation uint64, partAge int64, ok bool)
+type listPartBuild func() listPartResult
 
 // retain records the current generation of every served index position and
 // drops cached bodies from any other generation. A body already handed to an
@@ -449,6 +587,7 @@ func (c *listCache) dropSupersededLocked(pos int, gen uint64) {
 		if has && entryGen == gen {
 			continue
 		}
+		c.stashSnapshotLocked(key, entry)
 		c.dropEntryLocked(key, entry)
 	}
 }
@@ -495,11 +634,17 @@ func (c *listCache) getOrBuild(
 	}
 	requested, single := version.Generation()
 	if !single {
-		body, total, generation, partAge, ok := build()
-		if ok {
-			c.put(key, vaultapi.NewListVersion(generation), body, total)
+		result := build()
+		if result.ok {
+			c.putPart(
+				key,
+				vaultapi.NewListVersion(result.generation),
+				result.body,
+				result.total,
+				result.snapshot,
+			)
 		}
-		return body, total, partAge, ok
+		return result.body, result.total, result.partAge, result.ok
 	}
 	c.flightsMu.Lock()
 	if flight, running := c.flights[key]; running && flight.requested >= requested {
@@ -539,12 +684,18 @@ func (c *listCache) getOrBuild(
 			}
 			close(flight.done)
 		}()
-		body, total, generation, partAge, ok := build()
-		if ok && generation >= requested {
-			c.put(key, vaultapi.NewListVersion(generation), body, total)
+		result := build()
+		if result.ok && result.generation >= requested {
+			c.putPart(
+				key,
+				vaultapi.NewListVersion(result.generation),
+				result.body,
+				result.total,
+				result.snapshot,
+			)
 		}
-		flight.body, flight.total = body, total
-		flight.generation, flight.partAge, flight.ok = generation, partAge, ok
+		flight.body, flight.total = result.body, result.total
+		flight.generation, flight.partAge, flight.ok = result.generation, result.partAge, result.ok
 	}()
 	return c.awaitFlight(ctx, flight, requested, key, build)
 }
@@ -574,12 +725,18 @@ func (c *listCache) awaitFlight(
 	// The shared flight failed or read rows older than the generation this caller
 	// asked for; build for itself, and refuse the result too if the rows are
 	// still older than requested so a caller never receives stale rows.
-	body, total, generation, partAge, ok := build()
-	if !ok || generation < requested {
+	result := build()
+	if !result.ok || result.generation < requested {
 		return nil, 0, 0, false
 	}
-	c.put(key, vaultapi.NewListVersion(generation), body, total)
-	return body, total, partAge, true
+	c.putPart(
+		key,
+		vaultapi.NewListVersion(result.generation),
+		result.body,
+		result.total,
+		result.snapshot,
+	)
+	return result.body, result.total, result.partAge, true
 }
 
 // dropOrderLocked removes key from the insertion-order list. The caller holds
@@ -635,21 +792,8 @@ func writeCachedTaskList(
 			ctx,
 			partKey,
 			vaultapi.NewListVersion(version.Generation),
-			func() ([]byte, int, uint64, int64, bool) {
-				tasks, indexes, partAge, gen, ok := index.TaskPartRows(buildCtx, filter, pos)
-				if !ok {
-					return nil, 0, 0, 0, false
-				}
-				body, ok := cache.marshalTaskPartRows(
-					taskRowCacheKey(pos, fields),
-					tasks,
-					indexes,
-					fields,
-				)
-				if !ok {
-					return nil, 0, 0, 0, false
-				}
-				return body, len(indexes), gen, partAge, true
+			func() listPartResult {
+				return cache.buildTaskPart(buildCtx, index, filter, pos, fields, partKey)
 			},
 		)
 		if !ok {
@@ -750,8 +894,25 @@ func (c *listCache) marshalTaskPartRows(
 	indexes []int,
 	fields map[string]struct{},
 ) ([]byte, bool) {
+	body, _, ok := c.marshalTaskPartSnapshot(key, tasks, indexes, fields)
+	return body, ok
+}
+
+// marshalTaskPartSnapshot is marshalTaskPartRows plus the row snapshot the
+// incremental update reads: every row's key and byte span inside the body.
+func (c *listCache) marshalTaskPartSnapshot(
+	key string,
+	tasks []vaultapi.TaskItem,
+	indexes []int,
+	fields map[string]struct{},
+) ([]byte, *partSnapshot, bool) {
+	c.partRebuilds.Add(1)
 	if len(indexes) == 0 {
-		return []byte("[]"), true
+		snapshot := &partSnapshot{
+			body:        []byte("[]"),
+			incremental: true,
+		}
+		return snapshot.body, snapshot, true
 	}
 	rowPlan := newRowEncodePlan(fields)
 	previous := c.previousRowSet(key)
@@ -760,18 +921,31 @@ func (c *listCache) marshalTaskPartRows(
 	buf := make([]byte, 0, partBufferCapacity(tasks, indexes, previous, rowPlan))
 	buf = append(buf, '[')
 	var encoded map[string]cachedRow
+	rows := make([]partRow, 0, len(indexes))
+	keyIndex := make(map[string]int, len(indexes))
+	incremental := true
 	for n, idx := range indexes {
 		if n > 0 {
 			buf = append(buf, ',')
 		}
+		start := len(buf)
 		var result rowAppend
 		var ok bool
 		buf, result, ok = c.appendRow(
 			buf, rowPlan, previous, &hasher, values.Index(idx), &tasks[idx],
 		)
 		if !ok {
-			return nil, false
+			return nil, nil, false
 		}
+		if result.rowKey == "" {
+			incremental = false
+		} else {
+			if _, duplicate := keyIndex[result.rowKey]; duplicate {
+				incremental = false
+			}
+			keyIndex[result.rowKey] = len(rows)
+		}
+		rows = append(rows, partRow{key: result.rowKey, start: start, end: len(buf)})
 		if result.encoded {
 			if encoded == nil {
 				encoded = make(map[string]cachedRow)
@@ -785,10 +959,378 @@ func (c *listCache) marshalTaskPartRows(
 		// exactly these rows, so the rebuild stores nothing and allocates no
 		// map — only its eviction order is refreshed, as a store would.
 		c.touchRowSet(key)
-		return buf, true
+	} else {
+		c.storeRowSet(key, previous.withEncoded(encoded))
 	}
-	c.storeRowSet(key, previous.withEncoded(encoded))
-	return buf, true
+	snapshot := &partSnapshot{
+		rows:        rows,
+		keyIndex:    keyIndex,
+		body:        buf,
+		total:       len(indexes),
+		incremental: incremental,
+	}
+	return buf, snapshot, true
+}
+
+// buildTaskPart builds one part of a task list query for the index at position
+// pos. It reuses the previous snapshot when no task row changed, and splices
+// only the rows the index reports as changed when the change log covers the
+// gap; otherwise it falls back to the full row walk.
+func (c *listCache) buildTaskPart(
+	ctx context.Context,
+	index *vaultapi.Index,
+	filter vaultapi.TaskFilter,
+	pos int,
+	fields map[string]struct{},
+	partKey string,
+) listPartResult {
+	prev := c.previousSnapshot(partKey)
+	if prev == nil || !prev.incremental {
+		return c.coldTaskPart(ctx, index, filter, pos, fields)
+	}
+	if state, ok := index.TaskPartState(pos); ok && partStateUnchanged(state, prev) {
+		// No task row changed since the part was built (a goal or topic change
+		// moved the generation only): the body is byte-identical and is re-keyed
+		// to the current generation without reading any row.
+		snapshot := *prev
+		snapshot.generation = state.Generation
+		return listPartResult{
+			body:       snapshot.body,
+			total:      snapshot.total,
+			generation: state.Generation,
+			partAge:    state.AgeSeconds,
+			ok:         true,
+			snapshot:   &snapshot,
+		}
+	}
+	update := index.TaskPartUpdate(ctx, filter, pos, prev.taskGen)
+	if !update.OK {
+		return listPartResult{ok: false}
+	}
+	splices := update.Covered &&
+		update.ArchiveGen == prev.archiveGen &&
+		update.ArchiveState == prev.archiveState &&
+		!update.HasArchiveRows
+	if splices {
+		if body, snapshot, ok := c.applyPartChanges(prev, update, fields); ok {
+			c.partSplices.Add(1)
+			return listPartResult{
+				body:       body,
+				total:      len(update.Indexes),
+				generation: update.Generation,
+				partAge:    update.AgeSeconds,
+				ok:         true,
+				snapshot:   snapshot,
+			}
+		}
+	}
+	return c.fullTaskPart(update, fields, pos)
+}
+
+// partStateUnchanged reports whether the index's task rows and archive view
+// still match the snapshot's, so its body can be reused without reading rows.
+func partStateUnchanged(state vaultapi.TaskPartState, prev *partSnapshot) bool {
+	return state.TaskGen == prev.taskGen &&
+		state.ArchiveGen == prev.archiveGen &&
+		state.ArchiveState == prev.archiveState &&
+		!state.HasArchiveRows
+}
+
+// coldTaskPart builds a part with no usable snapshot: it reads the rows and
+// walks every one of them.
+func (c *listCache) coldTaskPart(
+	ctx context.Context,
+	index *vaultapi.Index,
+	filter vaultapi.TaskFilter,
+	pos int,
+	fields map[string]struct{},
+) listPartResult {
+	update := index.TaskPartUpdate(ctx, filter, pos, math.MaxUint64)
+	if !update.OK {
+		return listPartResult{ok: false}
+	}
+	return c.fullTaskPart(update, fields, pos)
+}
+
+// fullTaskPart builds a part from every matching row (the cold path) and
+// attaches the snapshot that lets a later generation splice it.
+func (c *listCache) fullTaskPart(
+	update vaultapi.TaskPartUpdate,
+	fields map[string]struct{},
+	pos int,
+) listPartResult {
+	body, snapshot, ok := c.marshalTaskPartSnapshot(
+		taskRowCacheKey(pos, fields), update.Tasks, update.Indexes, fields,
+	)
+	if !ok {
+		return listPartResult{ok: false}
+	}
+	snapshot.taskGen = update.TaskGen
+	snapshot.generation = update.Generation
+	snapshot.archiveGen = update.ArchiveGen
+	snapshot.archiveState = update.ArchiveState
+	if update.HasArchiveRows {
+		snapshot.incremental = false
+	}
+	return listPartResult{
+		body:       body,
+		total:      len(update.Indexes),
+		generation: update.Generation,
+		partAge:    update.AgeSeconds,
+		ok:         true,
+		snapshot:   snapshot,
+	}
+}
+
+// applyPartChanges rebuilds a part body from its previous snapshot and the
+// index's change set, encoding only the rows the index reports as changed. It
+// returns false when the change set does not account for the new matching set
+// exactly, so the caller falls back to a full rebuild rather than serve a body
+// that could be stale or torn.
+func (c *listCache) applyPartChanges(
+	prev *partSnapshot,
+	update vaultapi.TaskPartUpdate,
+	fields map[string]struct{},
+) ([]byte, *partSnapshot, bool) {
+	if len(prev.rows) != prev.total || len(prev.keyIndex) != len(prev.rows) {
+		return nil, nil, false
+	}
+	changed, inserts, ok := partChangeInserts(update, fields)
+	if !ok {
+		return nil, nil, false
+	}
+	newRows, ok := mergePartRows(prev, changed, inserts, len(update.Indexes))
+	if !ok {
+		return nil, nil, false
+	}
+	buf, keyIndex := renderPartBody(prev, newRows, changed, len(inserts))
+	snapshot := &partSnapshot{
+		taskGen:      update.TaskGen,
+		generation:   update.Generation,
+		archiveGen:   update.ArchiveGen,
+		archiveState: update.ArchiveState,
+		rows:         newRows,
+		keyIndex:     keyIndex,
+		body:         buf,
+		total:        len(newRows),
+		incremental:  true,
+	}
+	return buf, snapshot, true
+}
+
+// partChangeInserts resolves the last change per key and encodes every changed
+// row that still matches the query, keyed by its rank in the new matching
+// order. A changed row that no longer matches leaves the part and is not
+// inserted.
+func partChangeInserts(
+	update vaultapi.TaskPartUpdate,
+	fields map[string]struct{},
+) (map[string]vaultapi.TaskRowChange, map[int]partRow, bool) {
+	// The last change per key wins: a row changed twice in the window is
+	// encoded once from its final state.
+	changed := make(map[string]vaultapi.TaskRowChange, len(update.Changes))
+	for _, change := range update.Changes {
+		if change.Key == "" {
+			return nil, nil, false
+		}
+		changed[change.Key] = change
+	}
+	rowPlan := newRowEncodePlan(fields)
+	inserts := make(map[int]partRow, len(changed))
+	for key, change := range changed {
+		if change.Removed {
+			continue
+		}
+		idx := change.Index
+		if idx < 0 || idx >= len(update.Tasks) {
+			return nil, nil, false
+		}
+		item := &update.Tasks[idx]
+		if vaultapi.TaskRowKey(*item) != key {
+			return nil, nil, false
+		}
+		rank := sort.SearchInts(update.Indexes, idx)
+		if rank >= len(update.Indexes) || update.Indexes[rank] != idx {
+			continue
+		}
+		if _, duplicate := inserts[rank]; duplicate {
+			return nil, nil, false
+		}
+		body, ok := encodeTaskRowItem(rowPlan, item)
+		if !ok {
+			return nil, nil, false
+		}
+		inserts[rank] = partRow{key: key, body: body}
+	}
+	return changed, inserts, true
+}
+
+// mergePartRows merges the previous rows that stayed in the part with the
+// inserted changed rows at their new ranks, refusing when the counts do not
+// account for the new matching set exactly.
+func mergePartRows(
+	prev *partSnapshot,
+	changed map[string]vaultapi.TaskRowChange,
+	inserts map[int]partRow,
+	want int,
+) ([]partRow, bool) {
+	unchanged := 0
+	for _, row := range prev.rows {
+		if _, isChanged := changed[row.key]; !isChanged {
+			unchanged++
+		}
+	}
+	if unchanged+len(inserts) != want {
+		return nil, false
+	}
+	newRows := make([]partRow, want)
+	pos := 0
+	for _, old := range prev.rows {
+		if _, isChanged := changed[old.key]; isChanged {
+			continue
+		}
+		for {
+			inserted, ok := inserts[pos]
+			if !ok {
+				break
+			}
+			if pos >= len(newRows) {
+				return nil, false
+			}
+			newRows[pos] = inserted
+			pos++
+		}
+		if pos >= len(newRows) {
+			return nil, false
+		}
+		newRows[pos] = partRow{key: old.key, start: old.start, end: old.end, fromPrev: true}
+		pos++
+	}
+	for pos < len(newRows) {
+		inserted, ok := inserts[pos]
+		if !ok {
+			return nil, false
+		}
+		newRows[pos] = inserted
+		pos++
+	}
+	return newRows, true
+}
+
+// renderPartBody copies the merged rows into one JSON array, reusing the
+// previous body's bytes for contiguous runs of unchanged rows, and returns the
+// row-key index for the new body.
+func renderPartBody(
+	prev *partSnapshot,
+	newRows []partRow,
+	changed map[string]vaultapi.TaskRowChange,
+	inserted int,
+) ([]byte, map[string]int) {
+	capacity := 2
+	for _, row := range newRows {
+		if row.fromPrev {
+			capacity += row.end - row.start
+		} else {
+			capacity += len(row.body)
+		}
+		capacity++
+	}
+	buf := make([]byte, 0, capacity)
+	buf = append(buf, '[')
+	for i := 0; i < len(newRows); {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		if newRows[i].fromPrev {
+			var next int
+			buf, next = appendPrevRowRun(buf, prev, newRows, i)
+			i = next
+			continue
+		}
+		start := len(buf)
+		buf = append(buf, newRows[i].body...)
+		newRows[i].start = start
+		newRows[i].end = len(buf)
+		newRows[i].body = nil
+		i++
+	}
+	buf = append(buf, ']')
+	return buf, partKeyIndex(prev, newRows, changed, inserted)
+}
+
+// appendPrevRowRun copies a contiguous run of previous rows starting at i as
+// one segment of prev's body (the body already carries the commas between
+// them), rewrites the run's spans for the new body and returns the next row.
+func appendPrevRowRun(
+	buf []byte,
+	prev *partSnapshot,
+	newRows []partRow,
+	i int,
+) ([]byte, int) {
+	runStart := newRows[i].start
+	runEnd := newRows[i].end
+	j := i + 1
+	for j < len(newRows) && newRows[j].fromPrev && newRows[j].start == runEnd+1 {
+		runEnd = newRows[j].end
+		j++
+	}
+	base := len(buf)
+	buf = append(buf, prev.body[runStart:runEnd]...)
+	for k := i; k < j; k++ {
+		newRows[k].start = base + (newRows[k].start - runStart)
+		newRows[k].end = base + (newRows[k].end - runStart)
+		newRows[k].fromPrev = false
+	}
+	return buf, j
+}
+
+// partKeyIndex returns the row-key index for the new rows: the previous index
+// is shared when the update only replaced rows in place, otherwise rebuilt.
+func partKeyIndex(
+	prev *partSnapshot,
+	newRows []partRow,
+	changed map[string]vaultapi.TaskRowChange,
+	inserted int,
+) map[string]int {
+	if len(prev.rows) == len(newRows) && inserted == len(changed) &&
+		allKeysInIndex(prev.keyIndex, changed) {
+		return prev.keyIndex
+	}
+	keyIndex := make(map[string]int, len(newRows))
+	for i := range newRows {
+		keyIndex[newRows[i].key] = i
+	}
+	return keyIndex
+}
+
+// allKeysInIndex reports whether every changed key was already a row of the
+// previous part.
+func allKeysInIndex(
+	keyIndex map[string]int,
+	changed map[string]vaultapi.TaskRowChange,
+) bool {
+	for key := range changed {
+		if _, ok := keyIndex[key]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// encodeTaskRowItem encodes one task row with the part's projection, byte for
+// byte the same JSON appendRow writes for a freshly encoded row.
+func encodeTaskRowItem(plan rowEncodePlan, item *vaultapi.TaskItem) ([]byte, bool) {
+	var body []byte
+	var ok bool
+	if plan.fields != nil {
+		body, ok = appendTaskRowJSON(make([]byte, 0, 256), item, plan.selectedSorted)
+	} else {
+		body, ok = appendTaskRowJSON(make([]byte, 0, 1024), item, nil)
+	}
+	if !ok {
+		glog.Warningf("task list cache encode failed for row %q", vaultapi.TaskRowKey(*item))
+	}
+	return body, ok
 }
 
 // touchRowSet moves key to the end of the row-set eviction order without
@@ -892,10 +1434,7 @@ func (c *listCache) appendRow(
 // rowCacheKey is the row's identity inside its row set: the page path, or the
 // row id when the path is empty. A row with neither is never cached.
 func rowCacheKey(item *vaultapi.TaskItem) string {
-	if item.Path != "" {
-		return item.Path
-	}
-	return item.ID
+	return vaultapi.TaskRowKey(*item)
 }
 
 // newCachedRow wraps one encoded row, locating the span of its updated_at value

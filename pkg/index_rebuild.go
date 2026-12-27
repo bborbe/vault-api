@@ -170,6 +170,7 @@ func (i *Index) adopt(replacement *Index, generation uint64) bool {
 	i.generation++
 	i.publishes++
 	i.tasks = replacement.tasks
+	i.resetTaskChangesLocked()
 	i.taskByID = replacement.taskByID
 	i.taskSets = replacement.taskSets
 	i.invalidTasks = replacement.invalidTasks

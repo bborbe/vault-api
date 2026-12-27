@@ -7,6 +7,7 @@ package vaultapi
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -255,6 +256,20 @@ type Index struct {
 	// reading and refuses its own swap if a write committed in between; without it
 	// a slow rebuild would silently undo a create that landed while it was reading.
 	generation uint64
+	// taskGen counts task-row commits only: a full build swap, a snapshot
+	// restore, and every incremental task upsert or removal. It is the version
+	// the list cache's incremental part update keys on, separate from generation
+	// (which also moves for goal and topic changes that leave the task rows
+	// alone). Guarded by mu.
+	taskGen uint64
+	// taskChanges is a bounded log of the task rows changed after
+	// taskChangesFloor: one entry per (task generation, row key) the list cache
+	// needs to update a part incrementally. It describes the task slice named by
+	// taskChangesSlice; a full swap clears it and raises the floor so an older
+	// part falls back to a full rebuild. Guarded by mu.
+	taskChanges      []taskRowChangeEntry
+	taskChangesFloor uint64
+	taskChangesSlice sliceIdentity
 	// publishes counts builds that actually swapped their set in. Build returns nil
 	// both when it published and when it abandoned (a write committed while it read,
 	// or the tree moved), so this counter is the only signal that separates them:
@@ -931,6 +946,7 @@ func (i *Index) publishIfUnmoved(snap *buildSnapshot, result *buildResult) bool 
 	i.appliedFingerprintAt = time.Time{}
 	i.appliedFingerprintSet = false
 	i.tasks = result.tasks
+	i.resetTaskChangesLocked()
 	i.invalidTasks = result.invalidTasks
 	i.taskWarnings = result.taskWarnings
 	i.taskByID = result.taskByID
@@ -1600,6 +1616,7 @@ func (i *Index) upsertTaskItem(item TaskItem) {
 	registerTaskKeepingLater(byID, sets, item, at)
 	i.generation++
 	i.tasks = tasks
+	i.bumpTaskChangesLocked([]TaskRowChange{{Key: TaskRowKey(item), Index: at}})
 	// A page that previously failed to parse is indexed now, so its warning entry
 	// has to go: leaving it would keep a healthy task reported as invalid, and
 	// leaving the count alone would keep /readiness reporting a warning that no
@@ -1657,6 +1674,7 @@ func (i *Index) RemoveTask(path string) (TaskItem, bool) {
 	}
 	i.generation++
 	i.tasks = tasks
+	i.bumpTaskChangesLocked([]TaskRowChange{{Key: TaskRowKey(removed), Index: -1, Removed: true}})
 	i.taskByID = byID
 	i.taskSets = sets
 	counts := openTasksByState(tasks)
@@ -2740,66 +2758,15 @@ func (i *Index) TaskPartRows(
 	filter TaskFilter,
 	pos int,
 ) ([]TaskItem, []int, int64, uint64, bool) {
-	if pos < 0 {
+	// The cached live rows stay served during an archive gap and the gap is
+	// named in excluded/warnings per request; the task list never answers 503
+	// because of the archive (spec 003 Desired Behavior 4). Recovery bumps the
+	// generation (retryArchiveScan), which invalidates this cached part.
+	update := i.TaskPartUpdate(ctx, filter, pos, math.MaxUint64)
+	if !update.OK {
 		return nil, nil, 0, 0, false
 	}
-	target := i
-	if pos > 0 {
-		extras := i.attachedIndexes()
-		if pos > len(extras) {
-			return nil, nil, 0, 0, false
-		}
-		target = extras[pos-1]
-	}
-	target.mu.RLock()
-	liveTasks := target.tasks
-	indexes := target.matchingTaskIndexes(filter)
-	entries := target.nonTerminalArchiveEntriesLocked()
-	age := ageSeconds(target.verifiedAt)
-	gen := target.generation
-	archiveReady := target.archiveState == ArchiveReady
-	target.mu.RUnlock()
-	if !archiveReady {
-		// The cached live rows stay served and the archive gap is named in
-		// excluded/warnings per request; the task list never answers 503 because
-		// of the archive (spec 003 Desired Behavior 4). Recovery bumps the
-		// generation (retryArchiveScan), which invalidates this cached part.
-		return liveTasks, indexes, age, gen, true
-	}
-	if len(entries) == 0 {
-		return liveTasks, indexes, age, gen, true
-	}
-	archived, failed, complete := target.archiveListItems(ctx, entries, filter)
-	if len(failed) > 0 || !complete {
-		if ctx.Err() != nil {
-			// A cancelled read is not a gap: do not cache a row set cut short.
-			return nil, nil, 0, 0, false
-		}
-		// The readable rows stay cached and the unreadable archived entry is
-		// named in excluded/warnings per request (archiveGaps bumps the
-		// generation when the gap changes, invalidating this cached part).
-		combined := make([]TaskItem, 0, len(liveTasks)+len(archived))
-		combined = append(combined, liveTasks...)
-		combined = append(combined, archived...)
-		allIndexes := make([]int, 0, len(indexes)+len(archived))
-		allIndexes = append(allIndexes, indexes...)
-		for idx := range archived {
-			allIndexes = append(allIndexes, len(liveTasks)+idx)
-		}
-		return combined, allIndexes, age, gen, true
-	}
-	if len(archived) == 0 {
-		return liveTasks, indexes, age, gen, true
-	}
-	combined := make([]TaskItem, 0, len(liveTasks)+len(archived))
-	combined = append(combined, liveTasks...)
-	combined = append(combined, archived...)
-	allIndexes := make([]int, 0, len(indexes)+len(archived))
-	allIndexes = append(allIndexes, indexes...)
-	for idx := range archived {
-		allIndexes = append(allIndexes, len(liveTasks)+idx)
-	}
-	return combined, allIndexes, age, gen, true
+	return update.Tasks, update.Indexes, update.AgeSeconds, update.Generation, true
 }
 
 // QueryTaskPart returns the matching rows of the served index at position pos
