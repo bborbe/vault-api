@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.99.4
 
 - perf: **the task-list cache updates a cached part by splicing only the task rows the index reports as changed instead of walking, hashing and re-encoding every row on each generation bump.** The index keeps a bounded task-row change log keyed on a task-only generation (`pkg/task_changes.go`): `UpsertTask`, `RemoveTask` and a refresh batch record each changed row's key and final position, while a goal/topic-only bump leaves the task generation untouched. A part rebuild (`pkg/handler/list_cache.go` `buildTaskPart`) reuses the previous snapshot body unchanged when no task row changed (goal/topic bumps), splices changed rows into the stored body using per-row byte spans when the log covers the gap (encoding only those rows and copying the body once), and falls back to the full row walk when the log is stale or does not account for the new matching set exactly. Freshness is unchanged: a read after a generation bump still returns rows from that generation or newer (no coalescing window). Change set: `pkg/task_changes.go`, `pkg/index.go`, `pkg/refresh_batch.go`, `pkg/index_rebuild.go`, `pkg/index_snapshot.go`, `pkg/handler/list_cache.go`, `pkg/handler/list_cache_incremental_internal_test.go`, `pkg/task_changes_test.go`, `pkg/task_changes_internal_test.go`, `pkg/handler/list_cache_internal_test.go`, `CHANGELOG.md`. Task: 6AC76FB0-D199-45B6-917B-10D5305B5C4D
 
