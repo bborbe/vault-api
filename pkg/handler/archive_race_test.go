@@ -406,7 +406,12 @@ var _ = Describe("Archived reopen from another cluster", func() {
 			t.Fatalf("read missing reopened content: %s", read.Body.String())
 		}
 
-		patch := postJSON(router, http.MethodPatch, "/api/v1/tasks/Delta", `{"assignee":"operator"}`)
+		patch := postJSON(
+			router,
+			http.MethodPatch,
+			"/api/v1/tasks/Delta",
+			`{"assignee":"operator"}`,
+		)
 		if patch.Code != http.StatusOK {
 			t.Fatalf("patch status=%d body=%s", patch.Code, patch.Body.String())
 		}

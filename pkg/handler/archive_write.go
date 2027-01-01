@@ -183,7 +183,9 @@ func archiveSweepCopyQualifies(
 // archiveSweepIdentifierMatches reports whether the archived copy's identifier
 // matches the live page's current identifier or the identifier it carried before
 // an identity-changing write (readdress), so a failed-delete leftover is swept.
-func archiveSweepIdentifierMatches(archivedIdentifier, taskIdentifier, previousIdentifier string) bool {
+func archiveSweepIdentifierMatches(
+	archivedIdentifier, taskIdentifier, previousIdentifier string,
+) bool {
 	if archivedIdentifier == taskIdentifier {
 		return true
 	}
