@@ -50,8 +50,31 @@ func applyPatchGuards(
 	if !guardCompleteGate(w, request, *doc) {
 		return false
 	}
+	applySessionHostRule(request, doc.frontmatter["claude_session_id"], doc.clear)
 	applyFlagRule(request, doc.frontmatter["status"], doc.clear, now)
 	return true
+}
+
+// applySessionHostRule keeps `claude_session_host` describing the session the page
+// names. A PATCH that changes `claude_session_id` without naming the new host
+// removes the recorded one in the same write, because it describes the session
+// being replaced; blanking the id removes the host whatever the request says.
+// Shared by the task and entity guards. Writing the same id again keeps the host.
+func applySessionHostRule(request map[string]any, pageSessionID any, clearFn func(key string)) {
+	raw, present := request["claude_session_id"]
+	if !present {
+		return
+	}
+	next, _ := raw.(string)
+	current, _ := pageSessionID.(string)
+	if next == "" {
+		delete(request, "claude_session_host")
+		clearFn("claude_session_host")
+		return
+	}
+	if _, supplied := request["claude_session_host"]; !supplied && next != current {
+		clearFn("claude_session_host")
+	}
 }
 
 // applyFlagRule completes a PATCH that carries `flag`, so that everything the

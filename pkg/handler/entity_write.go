@@ -40,6 +40,7 @@ const (
 // has no meaning for.
 var entityAllowedFields = map[string]bool{
 	"status": true, "phase": true, "assignee": true, "claude_session_id": true,
+	"claude_session_host":    true,
 	"claude_session_started": true, "flag": true, "defer_date": true,
 	"due_date": true, "target_date": true, "planned_date": true, "start_date": true,
 	"priority": true, "category": true, "themes": true, "page_type": true,
@@ -402,7 +403,7 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		clearKeyAndFlagProvenance(document.clear, key)
+		clearKeyAndCompanions(document.clear, key)
 		if !document.persist(ctx, w) {
 			return
 		}
@@ -432,6 +433,7 @@ func applyEntityGuards(
 	if !resolveDeferHold(w, request, doc.path, now) {
 		return false
 	}
+	applySessionHostRule(request, doc.frontmatter["claude_session_id"], doc.clear)
 	applyFlagRule(request, doc.frontmatter["status"], doc.clear, now)
 	return true
 }

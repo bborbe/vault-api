@@ -173,6 +173,9 @@ var taskRowFieldEncoders = map[string]func([]byte, *vaultapi.TaskItem) ([]byte, 
 	"claude_session_id": func(buf []byte, item *vaultapi.TaskItem) ([]byte, bool) {
 		return appendJSONStringPtr(buf, item.ClaudeSessionID)
 	},
+	"claude_session_host": func(buf []byte, item *vaultapi.TaskItem) ([]byte, bool) {
+		return appendJSONString(buf, item.ClaudeSessionHost), item.ClaudeSessionHost == ""
+	},
 	"jira": func(buf []byte, item *vaultapi.TaskItem) ([]byte, bool) {
 		return appendJSONStringPtr(buf, item.Jira)
 	},
