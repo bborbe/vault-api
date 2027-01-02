@@ -156,6 +156,11 @@ type TaskItem struct {
 	// ClaudeSessionID is the page's recorded session, null when it carries none.
 	// The board's live-session badge resolves liveness from it.
 	ClaudeSessionID *string `json:"claude_session_id"`
+	// ClaudeSessionHost is the page's `claude_session_host`: the machine that
+	// created the session, a short host name or `k8s/<cluster>`. Omitted when the
+	// page names none, which means unknown. It explains why a session cannot be
+	// resumed elsewhere and never decides it.
+	ClaudeSessionHost string `json:"claude_session_host,omitempty"`
 	// Jira is the page's own `jira:` value, carried verbatim — in the vaults it is
 	// as often a bare key as a browse URL — and null when absent.
 	Jira *string `json:"jira"`
@@ -401,6 +406,9 @@ type GoalItem struct {
 	// consumer resolving a subject's live manager needs the recorded session, and
 	// this is the only field that carries it.
 	SessionID string `json:"claude_session_id"`
+	// SessionHost is the page's `claude_session_host`, on the same terms as
+	// TaskItem.ClaudeSessionHost.
+	SessionHost string `json:"claude_session_host,omitempty"`
 	// The five fields below exist so a goal or topic can be enriched from this
 	// projection alone. A consumer that selects flagged rows needs the same
 	// per-kind facts a task's frontmatter carries — role, mode, due date,
@@ -517,9 +525,12 @@ type TopicItem struct {
 	Running    bool   `json:"running"`
 	RunningSet bool   `json:"running_set"`
 	SessionID  string `json:"claude_session_id"`
-	Role       string `json:"role"`
-	Mode       string `json:"mode"`
-	DeferDate  string `json:"defer_date,omitempty"`
+	// SessionHost is the page's `claude_session_host`, on the same terms as
+	// TaskItem.ClaudeSessionHost.
+	SessionHost string `json:"claude_session_host,omitempty"`
+	Role        string `json:"role"`
+	Mode        string `json:"mode"`
+	DeferDate   string `json:"defer_date,omitempty"`
 	// Completed is the topic's `completed:` value, on the same terms as
 	// GoalItem.Completed.
 	Completed string   `json:"completed,omitempty"`

@@ -64,6 +64,7 @@ var _ = Describe("listCache task row encoder", func() {
 			DueDate:                ptr("2026-12-25"),
 			PlannedDate:            ptr("2026-12-24"),
 			ClaudeSessionID:        ptr("4d0d3dc4"),
+			ClaudeSessionHost:      "büro & <k8s>",
 			Jira:                   ptr("BRO-1"),
 			Mode:                   ptr("headless"),
 			Role:                   ptr("agent"),

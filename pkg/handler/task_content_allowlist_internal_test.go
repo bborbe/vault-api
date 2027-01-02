@@ -56,6 +56,7 @@ import (
 var controllerEmittedFrontmatterKeys = []string{
 	"aborted_reason",
 	"assignee",
+	"claude_session_host",
 	"claude_session_id",
 	"completed_date",
 	"created_by",

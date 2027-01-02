@@ -174,6 +174,14 @@ func mergeKeys(
 	kept := make([]string, 0, len(keys))
 
 	for _, key := range keys {
+		if key == sessionHostKey &&
+			!equalNodes(ours.values[sessionIDKey], theirs.values[sessionIDKey]) {
+			if value := mergedSessionHost(base, ours, theirs, oursSide, theirsSide); value != nil {
+				merged[key] = value
+				kept = append(kept, key)
+			}
+			continue
+		}
 		value, keep, reason := mergeKey(
 			key,
 			base.values[key],
@@ -192,6 +200,30 @@ func mergeKeys(
 		kept = append(kept, key)
 	}
 	return merged, kept, ""
+}
+
+const (
+	sessionIDKey   = "claude_session_id"
+	sessionHostKey = "claude_session_host"
+)
+
+// mergedSessionHost resolves claude_session_host when the sides name different
+// sessions. The host describes the session, so it comes from the side whose id the
+// merge keeps, including that side having none. Resolving the two keys on their own
+// could pair one side's id with the other side's host.
+func mergedSessionHost(base, ours, theirs *file, oursSide, theirsSide Side) *yaml.Node {
+	id, _, _ := mergeKey(
+		sessionIDKey,
+		base.values[sessionIDKey],
+		ours.values[sessionIDKey],
+		theirs.values[sessionIDKey],
+		oursSide,
+		theirsSide,
+	)
+	if equalNodes(id, ours.values[sessionIDKey]) {
+		return ours.values[sessionHostKey]
+	}
+	return theirs.values[sessionHostKey]
 }
 
 // mergeKey resolves one key. keep is false when the key is absent from the

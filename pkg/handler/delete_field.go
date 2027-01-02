@@ -44,11 +44,11 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 		// Deleting an absent key is a no-op, not a write: the board's unflag
 		// sends flag_set_by/flag_set_at after `flag` already cascaded them away,
 		// and a second commit for a key that is not there would be noise.
-		if _, present := document.frontmatter[key]; !present {
+		if !clearTouchesPage(key, document.frontmatter) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		clearKeyAndFlagProvenance(document.clear, key)
+		clearKeyAndCompanions(document.clear, key)
 		if !document.persist(ctx, w, deps) {
 			return
 		}
@@ -78,7 +78,7 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 // sets it must be able to take it back: unflagging is how a row stops being
 // picked, and without the clear the operator can set a flag from the board but
 // never remove it. Clearing it removes its provenance in the same write (see
-// clearKeyAndFlagProvenance) — the three keys describe one act, and a reader
+// clearKeyAndCompanions) — the three keys describe one act, and a reader
 // that saw flag_set_by without a flag would attribute a writer to a flag that is
 // no longer set.
 //
@@ -137,16 +137,30 @@ func flagTruthy(value any) bool {
 	}
 }
 
-// clearKeyAndFlagProvenance removes key, and with `flag` also its provenance.
+// clearTouchesPage reports whether clearing key changes the page. A session reset
+// also counts when only the host is left, so a stray host can always be removed.
+func clearTouchesPage(key string, frontmatter map[string]any) bool {
+	if _, present := frontmatter[key]; present {
+		return true
+	}
+	_, hostPresent := frontmatter["claude_session_host"]
+	return key == "claude_session_id" && hostPresent
+}
+
+// clearKeyAndCompanions removes key, with `flag` also its provenance, and with
+// `claude_session_id` also the host that described that session.
 // One clear is one act: vault-cli's ClearField("flag") already keeps this
 // contract on disk, and the API is the single writer, so it must keep it too.
 // clearFn is each document type's own removal verb (both record a frontmatter key
 // removal the same way), passed in so the task and goal/topic handlers share one
 // implementation without an interface of their own.
-func clearKeyAndFlagProvenance(clearFn func(key string), key string) {
+func clearKeyAndCompanions(clearFn func(key string), key string) {
 	clearFn(key)
 	if key == "flag" {
 		clearFn("flag_set_by")
 		clearFn("flag_set_at")
+	}
+	if key == "claude_session_id" {
+		clearFn("claude_session_host")
 	}
 }

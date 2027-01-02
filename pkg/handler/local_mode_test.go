@@ -132,6 +132,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 			"due_date: \"2026-12-01\"\n" +
 			"planned_date: \"2026-11-24\"\n" +
 			"claude_session_id: 78027d5c-e97e-466d-a653-38b3d644ee18\n" +
+			"claude_session_host: burn\n" +
 			"jira: BRO-123\n" +
 			"mode: local\n" +
 			"role: human\n" +
@@ -165,6 +166,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 		Expect(board["planned_date"]).To(Equal("2026-11-24"))
 		Expect(board["claude_session_id"]).
 			To(Equal("78027d5c-e97e-466d-a653-38b3d644ee18"))
+		Expect(board["claude_session_host"]).To(Equal("burn"))
 		Expect(board["jira"]).To(Equal("BRO-123"))
 		Expect(board["mode"]).To(Equal("local"))
 		Expect(board["role"]).To(Equal("human"))
@@ -187,6 +189,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 		Expect(bare["priority"]).To(BeNumerically("==", 0))
 		Expect(bare["due_date"]).To(BeNil())
 		Expect(bare["claude_session_id"]).To(BeNil())
+		Expect(bare).NotTo(HaveKey("claude_session_host"))
 	})
 
 	It("refuses a malformed flag or due value instead of widening the result", func() {
@@ -241,7 +244,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 	It("serves the enrichment fields on /api/v1/goals", func() {
 		goalsDir := filepath.Join(vaultPath, "24 Goals")
 		write(goalsDir, "Flagged Goal", "status: in_progress\nflag: true\n"+
-			"claude_session_id: 11111111-1111-1111-1111-111111111111\n"+
+			"claude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: k8s/nukedev\n"+
 			"role: manager\nmode: headless\ndefer_date: \"2999-01-01\"\n"+
 			"flag_set_by: operator\njira: BRO-22521\n"+
 			"blocked_by:\n  - '[[Some Blocker]]'\n")
@@ -285,13 +288,14 @@ var _ = Describe("Local-mode read endpoints", func() {
 		}
 		Expect(quiet).NotTo(BeNil())
 		Expect(quiet).To(HaveKey("jira"))
+		Expect(quiet).NotTo(HaveKey("claude_session_host"))
 		Expect(quiet["jira"]).To(BeNil())
 	})
 
 	It("serves the flag filter and the session id on /api/v1/goals", func() {
 		goalsDir := filepath.Join(vaultPath, "24 Goals")
 		write(goalsDir, "Flagged Goal", "status: in_progress\nflag: true\n"+
-			"claude_session_id: 11111111-1111-1111-1111-111111111111\n")
+			"claude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: k8s/nukedev\n")
 		write(goalsDir, "Quiet Goal", "status: in_progress\n")
 		Expect(index.Build(ctx, store())).To(Succeed())
 
@@ -307,6 +311,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 		Expect(item["flag"]).To(Equal(true))
 		Expect(item["claude_session_id"]).
 			To(Equal("11111111-1111-1111-1111-111111111111"))
+		Expect(item["claude_session_host"]).To(Equal("k8s/nukedev"))
 
 		all := decode(call("/api/v1/goals"))
 		Expect(all["total"]).To(BeNumerically("==", 2))
@@ -338,7 +343,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 
 	It("serves the flag filter on /api/v1/topics and one topic by id", func() {
 		write(topicsDir, "Flagged Topic", "page_type: topic\nstatus: in_progress\nflag: true\n"+
-			"claude_session_id: 22222222-2222-2222-2222-222222222222\njira: BRO-22051\n")
+			"claude_session_id: 22222222-2222-2222-2222-222222222222\nclaude_session_host: burn\njira: BRO-22051\n")
 		write(topicsDir, "Quiet Topic", "page_type: topic\nstatus: in_progress\n")
 		Expect(index.Build(ctx, store())).To(Succeed())
 
@@ -352,6 +357,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 		Expect(item["flag"]).To(Equal(true))
 		Expect(item["claude_session_id"]).
 			To(Equal("22222222-2222-2222-2222-222222222222"))
+		Expect(item["claude_session_host"]).To(Equal("burn"))
 		// Topics carry the key on the same terms as goals, even though no page in
 		// the vaults declares one today: a consumer's card slot is already wired
 		// to it, and an absent key would read as a build without the field.
