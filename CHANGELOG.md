@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.100.0
 
 - feat: accept and serve `claude_session_host`, the machine that created a page's `claude_session_id`, on tasks, goals and topics. A PATCH that changes the id without naming the new host removes the recorded one, blanking or resetting the id removes it with the session, and writing the same id again keeps it. List rows carry `claude_session_host` when the page names one. Deploy this version before any task controller, executor, vault-cli or vault-ui that writes the field: an older API refuses the whole request. Change set: `pkg/model.go`, `pkg/index.go`, `pkg/handler/patch_guards.go`, `pkg/handler/entity_write.go`, `pkg/handler/delete_field.go`, `pkg/handler/list_cache_row_encode.go`, `go.mod`, `CHANGELOG.md`. Task: 8f46f9fd-0394-4bc2-9bfd-46078640db6e
 - chore: update github.com/bborbe/agent to v0.160.0
