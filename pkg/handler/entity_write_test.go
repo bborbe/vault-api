@@ -209,23 +209,34 @@ var _ = Describe("Entity write routes", func() {
 
 	It("writes a session and its host on a goal", func() {
 		seedGoal("status: next\n")
-		recorder := call(http.MethodPatch, goalPath,
-			`{"claude_session_id":"33333333-3333-3333-3333-333333333333","claude_session_host":"burn"}`)
+		recorder := call(
+			http.MethodPatch,
+			goalPath,
+			`{"claude_session_id":"33333333-3333-3333-3333-333333333333","claude_session_host":"burn"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 		Expect(writer.calls[0].content).To(ContainSubstring("claude_session_host: burn"))
 	})
 
 	It("drops a goal's old host when the id changes without one", func() {
-		seedGoal("status: next\nclaude_session_id: Display Name\nclaude_session_host: k8s/nukeprod\n")
-		recorder := call(http.MethodPatch, goalPath, `{"claude_session_id":"33333333-3333-3333-3333-333333333333"}`)
+		seedGoal(
+			"status: next\nclaude_session_id: Display Name\nclaude_session_host: k8s/nukeprod\n",
+		)
+		recorder := call(
+			http.MethodPatch,
+			goalPath,
+			`{"claude_session_id":"33333333-3333-3333-3333-333333333333"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls[0].content).To(ContainSubstring("33333333-3333-3333-3333-333333333333"))
 		Expect(writer.calls[0].content).NotTo(ContainSubstring("claude_session_host"))
 	})
 
 	It("clears a goal's host with its session", func() {
-		seedGoal("status: next\nclaude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n")
+		seedGoal(
+			"status: next\nclaude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n",
+		)
 		recorder := call(http.MethodDelete, goalPath+"/fields/claude_session_id?reset=true", "")
 		Expect(recorder.Code).To(Equal(http.StatusNoContent))
 		Expect(writer.calls[0].content).NotTo(ContainSubstring("claude_session"))
@@ -233,23 +244,34 @@ var _ = Describe("Entity write routes", func() {
 
 	It("writes a session and its host on a topic", func() {
 		seedTopic("status: next\n")
-		recorder := call(http.MethodPatch, topicPath,
-			`{"claude_session_id":"33333333-3333-3333-3333-333333333333","claude_session_host":"burn"}`)
+		recorder := call(
+			http.MethodPatch,
+			topicPath,
+			`{"claude_session_id":"33333333-3333-3333-3333-333333333333","claude_session_host":"burn"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 		Expect(writer.calls[0].content).To(ContainSubstring("claude_session_host: burn"))
 	})
 
 	It("drops a topic's old host when the id changes without one", func() {
-		seedTopic("status: next\nclaude_session_id: Display Name\nclaude_session_host: k8s/nukeprod\n")
-		recorder := call(http.MethodPatch, topicPath, `{"claude_session_id":"33333333-3333-3333-3333-333333333333"}`)
+		seedTopic(
+			"status: next\nclaude_session_id: Display Name\nclaude_session_host: k8s/nukeprod\n",
+		)
+		recorder := call(
+			http.MethodPatch,
+			topicPath,
+			`{"claude_session_id":"33333333-3333-3333-3333-333333333333"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls[0].content).To(ContainSubstring("33333333-3333-3333-3333-333333333333"))
 		Expect(writer.calls[0].content).NotTo(ContainSubstring("claude_session_host"))
 	})
 
 	It("clears a topic's host with its session", func() {
-		seedTopic("status: next\nclaude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n")
+		seedTopic(
+			"status: next\nclaude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n",
+		)
 		recorder := call(http.MethodDelete, topicPath+"/fields/claude_session_id?reset=true", "")
 		Expect(recorder.Code).To(Equal(http.StatusNoContent))
 		Expect(writer.calls[0].content).NotTo(ContainSubstring("claude_session"))

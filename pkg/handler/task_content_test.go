@@ -573,15 +573,17 @@ var _ = Describe("Task content endpoints", func() {
 				// current_job with it — measured 2026-11-12 on
 				// agent-task-controller-personal-0: 22 refusals, every one
 				// naming this key and none naming current_job.
-				"claude_session_id":  `"63e6b2c7-81a6-4624-bc3d-a5cc5699bac2"`,
-				"job_started_at":     `"2026-10-28T10:00:00Z"`,
-				"spawn_notification": `true`,
-				"queued_at":          `"2026-10-28T10:00:00Z"`,
-				"aborted_reason":     `"cap reached"`,
-				"gate_successor":     `"none"`,
-				"target_vault":       `"personal"`,
-				"previous_assignee":  `"bborbe"`,
-				"retry_count":        `0`,
+				"claude_session_id": `"63e6b2c7-81a6-4624-bc3d-a5cc5699bac2"`,
+				// Sent with its id: a host on a page without a session is dropped.
+				"claude_session_host": `"k8s/nukedev","claude_session_id":"63e6b2c7-81a6-4624-bc3d-a5cc5699bac2"`,
+				"job_started_at":      `"2026-10-28T10:00:00Z"`,
+				"spawn_notification":  `true`,
+				"queued_at":           `"2026-10-28T10:00:00Z"`,
+				"aborted_reason":      `"cap reached"`,
+				"gate_successor":      `"none"`,
+				"target_vault":        `"personal"`,
+				"previous_assignee":   `"bborbe"`,
+				"retry_count":         `0`,
 				// The run's outcome, cleared at spawn in the SAME
 				// update-frontmatter patch as current_job and
 				// claude_session_id. Its absence refused that patch whole —

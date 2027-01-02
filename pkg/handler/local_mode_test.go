@@ -288,6 +288,7 @@ var _ = Describe("Local-mode read endpoints", func() {
 		}
 		Expect(quiet).NotTo(BeNil())
 		Expect(quiet).To(HaveKey("jira"))
+		Expect(quiet).NotTo(HaveKey("claude_session_host"))
 		Expect(quiet["jira"]).To(BeNil())
 	})
 

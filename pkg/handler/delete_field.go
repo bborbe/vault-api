@@ -44,7 +44,7 @@ func handleDeleteField(deps writeDeps) http.HandlerFunc {
 		// Deleting an absent key is a no-op, not a write: the board's unflag
 		// sends flag_set_by/flag_set_at after `flag` already cascaded them away,
 		// and a second commit for a key that is not there would be noise.
-		if _, present := document.frontmatter[key]; !present {
+		if !clearTouchesPage(key, document.frontmatter) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -135,6 +135,16 @@ func flagTruthy(value any) bool {
 	default:
 		return true
 	}
+}
+
+// clearTouchesPage reports whether clearing key changes the page. A session reset
+// also counts when only the host is left, so a stray host can always be removed.
+func clearTouchesPage(key string, frontmatter map[string]any) bool {
+	if _, present := frontmatter[key]; present {
+		return true
+	}
+	_, hostPresent := frontmatter["claude_session_host"]
+	return key == "claude_session_id" && hostPresent
 }
 
 // clearKeyAndCompanions removes key, with `flag` also its provenance, and with

@@ -232,7 +232,11 @@ var _ = Describe("Patch and delete guards", func() {
 	})
 	It("writes the executor's spawn patch with the session host", func() {
 		seed("status: in_progress\nphase: execution\n", taskBody)
-		recorder := call(http.MethodPatch, taskPath, `{"claude_session_id":"33333333-3333-3333-3333-333333333333","claude_session_host":"k8s/nukedev","current_job":"job-1","job_started_at":"2027-01-02T10:00:00Z"}`)
+		recorder := call(
+			http.MethodPatch,
+			taskPath,
+			`{"claude_session_id":"33333333-3333-3333-3333-333333333333","claude_session_host":"k8s/nukedev","current_job":"job-1","job_started_at":"2027-01-02T10:00:00Z"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 		Expect(writer.calls[0].content).To(ContainSubstring("claude_session_host: k8s/nukedev"))
@@ -241,35 +245,90 @@ var _ = Describe("Patch and delete guards", func() {
 	})
 
 	It("drops the old host when the id changes without one", func() {
-		seed("status: in_progress\nphase: execution\nclaude_session_id: Display Name\nclaude_session_host: k8s/nukeprod\n", taskBody)
-		recorder := call(http.MethodPatch, taskPath, `{"claude_session_id":"33333333-3333-3333-3333-333333333333"}`)
+		seed(
+			"status: in_progress\nphase: execution\nclaude_session_id: Display Name\nclaude_session_host: k8s/nukeprod\n",
+			taskBody,
+		)
+		recorder := call(
+			http.MethodPatch,
+			taskPath,
+			`{"claude_session_id":"33333333-3333-3333-3333-333333333333"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 		Expect(writer.calls[0].content).NotTo(ContainSubstring("claude_session_host"))
 	})
 
 	It("drops the host when the id is blanked, whatever the request names", func() {
-		seed("status: in_progress\nphase: execution\nclaude_session_id: Display Name\nclaude_session_host: burn\n", taskBody)
-		recorder := call(http.MethodPatch, taskPath, `{"claude_session_id":"","claude_session_host":"burn"}`)
+		seed(
+			"status: in_progress\nphase: execution\nclaude_session_id: Display Name\nclaude_session_host: burn\n",
+			taskBody,
+		)
+		recorder := call(
+			http.MethodPatch,
+			taskPath,
+			`{"claude_session_id":"","claude_session_host":"burn"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 		Expect(writer.calls[0].content).NotTo(ContainSubstring("claude_session_host"))
 	})
 
 	It("keeps the host when the same id is written again", func() {
-		seed("status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n", taskBody)
-		recorder := call(http.MethodPatch, taskPath, `{"claude_session_id":"11111111-1111-1111-1111-111111111111"}`)
+		seed(
+			"status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n",
+			taskBody,
+		)
+		recorder := call(
+			http.MethodPatch,
+			taskPath,
+			`{"claude_session_id":"11111111-1111-1111-1111-111111111111"}`,
+		)
 		Expect(recorder.Code).To(Equal(http.StatusOK))
 		Expect(writer.calls).To(HaveLen(1))
 		Expect(writer.calls[0].content).To(ContainSubstring("claude_session_host: burn"))
 	})
 
 	It("clears the host with the session", func() {
-		seed("status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n", taskBody)
+		seed(
+			"status: in_progress\nphase: execution\nclaude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n",
+			taskBody,
+		)
 		recorder := call(http.MethodDelete, taskPath+"/fields/claude_session_id?reset=true", "")
 		Expect(recorder.Code).To(Equal(http.StatusNoContent))
 		Expect(writer.calls).To(HaveLen(1))
 		Expect(writer.calls[0].content).NotTo(ContainSubstring("claude_session"))
+	})
+
+	DescribeTable(
+		"never leaves a host that describes no session",
+		func(frontmatter, body string) {
+			seed("status: in_progress\nphase: execution\n"+frontmatter, taskBody)
+			recorder := call(http.MethodPatch, taskPath, body)
+			Expect(recorder.Code).To(Equal(http.StatusOK))
+			Expect(writer.calls).To(HaveLen(1))
+			Expect(writer.calls[0].content).NotTo(ContainSubstring("claude_session_host"))
+		},
+		Entry(
+			"blank host",
+			"claude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n",
+			`{"claude_session_host":"","priority":2}`,
+		),
+		Entry(
+			"null host",
+			"claude_session_id: 11111111-1111-1111-1111-111111111111\nclaude_session_host: burn\n",
+			`{"claude_session_host":null,"priority":2}`,
+		),
+		Entry("host on a page without a session", "",
+			`{"claude_session_host":"burn","priority":2}`),
+	)
+
+	It("removes a stray host when the session is reset", func() {
+		seed("status: in_progress\nphase: execution\nclaude_session_host: burn\n", taskBody)
+		recorder := call(http.MethodDelete, taskPath+"/fields/claude_session_id?reset=true", "")
+		Expect(recorder.Code).To(Equal(http.StatusNoContent))
+		Expect(writer.calls).To(HaveLen(1))
+		Expect(writer.calls[0].content).NotTo(ContainSubstring("claude_session_host"))
 	})
 
 	It("admits claude_session_started on the PATCH path", func() {

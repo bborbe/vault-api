@@ -399,7 +399,7 @@ func handleDeleteEntityField(deps writeDeps, kind entityKind) http.HandlerFunc {
 			writeRefusalError(w, rules.RefuseSessionResetRequired(), document.path)
 			return
 		}
-		if _, present := document.frontmatter[key]; !present {
+		if !clearTouchesPage(key, document.frontmatter) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

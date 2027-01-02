@@ -56,23 +56,33 @@ func applyPatchGuards(
 }
 
 // applySessionHostRule keeps `claude_session_host` describing the session the page
-// names. A PATCH that changes `claude_session_id` without naming the new host
-// removes the recorded one in the same write, because it describes the session
-// being replaced; blanking the id removes the host whatever the request says.
-// Shared by the task and entity guards. Writing the same id again keeps the host.
-func applySessionHostRule(request map[string]any, pageSessionID any, clearFn func(key string)) {
-	raw, present := request["claude_session_id"]
-	if !present {
-		return
-	}
-	next, _ := raw.(string)
-	current, _ := pageSessionID.(string)
-	if next == "" {
-		delete(request, "claude_session_host")
+// names, in the same write as the change that would break the pair:
+//
+//   - a blank or null host is a removal, because an unknown host is an absent key;
+//   - a page left without a session id carries no host, whatever the request says;
+//   - a changed id drops the recorded host unless the request names the new one.
+//
+// Writing the same id again keeps the host. Shared by the task and entity guards
+// and by create, which has no page yet and passes a nil session id.
+func applySessionHostRule(fields map[string]any, pageSessionID any, clearFn func(key string)) {
+	host, hostSupplied := fields["claude_session_host"]
+	if hostSupplied && (host == nil || host == "") {
+		delete(fields, "claude_session_host")
 		clearFn("claude_session_host")
-		return
+		hostSupplied = false
 	}
-	if _, supplied := request["claude_session_host"]; !supplied && next != current {
+	current, _ := pageSessionID.(string)
+	next := current
+	if raw, present := fields["claude_session_id"]; present {
+		next, _ = raw.(string)
+	}
+	switch {
+	case next == "":
+		if hostSupplied || current != "" {
+			delete(fields, "claude_session_host")
+			clearFn("claude_session_host")
+		}
+	case next != current && !hostSupplied:
 		clearFn("claude_session_host")
 	}
 }

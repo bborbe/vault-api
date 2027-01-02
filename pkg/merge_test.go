@@ -90,6 +90,38 @@ var _ = Describe("MergeFile", func() {
 		Expect(frontmatter(result.Content)["cluster"]).To(Equal("sun"))
 	})
 
+	DescribeTable("takes the session host from the side whose session id wins",
+		func(ours, theirs string, theirsTime time.Time, wantID, wantHost string) {
+			page := func(session string) []byte {
+				return []byte("---\npriority: 1\n" + session + "---\nb\n")
+			}
+			result := MergeFile(
+				Side{
+					Content:       page("claude_session_id: a\nclaude_session_host: burn\n"),
+					CommitterTime: earlier,
+				},
+				Side{Content: page(ours), CommitterTime: earlier},
+				Side{Content: page(theirs), CommitterTime: theirsTime},
+			)
+
+			merged := frontmatter(result.Content)
+			Expect(merged["claude_session_id"]).To(Equal(wantID))
+			Expect(merged["claude_session_host"]).To(Equal(wantHost))
+			if wantHost == "" {
+				Expect(merged).NotTo(HaveKey("claude_session_host"))
+			}
+		},
+		Entry("theirs is newer and runs on the base's host",
+			"claude_session_id: b\nclaude_session_host: k8s/nukedev\n",
+			"claude_session_id: c\nclaude_session_host: burn\n", later, "c", "burn"),
+		Entry("theirs is newer and names no host",
+			"claude_session_id: b\nclaude_session_host: k8s/nukedev\n",
+			"claude_session_id: c\n", later, "c", ""),
+		Entry("only ours changed the session",
+			"claude_session_id: b\nclaude_session_host: k8s/nukedev\n",
+			"claude_session_id: a\nclaude_session_host: burn\n", later, "b", "k8s/nukedev"),
+	)
+
 	It("resolves a committer-time tie to ours", func() {
 		result := MergeFile(
 			Side{Content: []byte("---\nassignee: base\n---\nb\n"), CommitterTime: earlier},

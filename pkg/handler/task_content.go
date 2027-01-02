@@ -1194,6 +1194,7 @@ func prepareCreateFrontmatter(
 	// A create with an operator flag is a flag being set, so it follows the same
 	// rule as a PATCH. Provenance is the caller's here: nothing is stamped.
 	setRunningIfOperatorFlagged(frontmatter, nil)
+	applySessionHostRule(frontmatter, nil, func(key string) { delete(frontmatter, key) })
 	// A caller-supplied identifier is accepted only when nothing answers to it. Two
 	// pages sharing one identifier make one of them unaddressable: the index
 	// resolves whichever it saw last, so the other silently disappears.
